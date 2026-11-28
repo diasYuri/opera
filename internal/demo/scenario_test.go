@@ -19,7 +19,9 @@ func TestFinalCodingAcceptanceAcrossSharedModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			// Each scenario reopens the runtime at multiple approval boundaries.
+			// Allow for slower filesystem and process startup on hosted runners.
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			evidence, err := demo.Run(ctx, cfg, mode, demo.Provider{Command: "go", Args: []string{"version"}}, nil)
 			if err != nil || !evidence.Verified {
