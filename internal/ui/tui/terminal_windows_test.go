@@ -29,6 +29,12 @@ func TestConPTYChild(t *testing.T) {
 	if err != nil {
 		os.Exit(24)
 	}
+	// Bubble Tea selects its cancellable Windows console reader only for
+	// standard input. Bind both Win32 and Go stdin in this isolated child.
+	if err := windows.SetStdHandle(windows.STD_INPUT_HANDLE, windows.Handle(input.Fd())); err != nil {
+		os.Exit(26)
+	}
+	os.Stdin = input
 	output, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
 	if err != nil {
 		os.Exit(25)
@@ -39,7 +45,7 @@ func TestConPTYChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err = Chat(ctx, terminalExecutor{}, input, output, execution.Request{Prompt: "fixture"}, true)
+	_, err = Chat(ctx, terminalExecutor{}, os.Stdin, output, execution.Request{Prompt: "fixture"}, true)
 	if err != nil {
 		_, _ = fmt.Fprintln(output, err)
 		os.Exit(22)
@@ -136,12 +142,17 @@ func TestWindowsConPTYRestoresConsoleAndAlternateScreen(t *testing.T) {
 	if err := windows.ResizePseudoConsole(console, windows.Coord{X: 100, Y: 28}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(inputWrite, "\x04"); err != nil {
+	// ConPTY's Win32 input records carry the key-down and key-up events for
+	// Ctrl+D, including the virtual key, scan code, and left Ctrl modifier.
+	const ctrlD = "\x1b[68;32;4;1;8;1_\x1b[68;32;4;0;8;1_"
+	if _, err := io.WriteString(inputWrite, ctrlD); err != nil {
 		t.Fatal(err)
 	}
 	status, err := windows.WaitForSingleObject(process.Process, 15000)
 	if err != nil || status != windows.WAIT_OBJECT_0 {
-		t.Fatal("ConPTY child failed to exit", status, err)
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("ConPTY child failed to exit (wait status %d, error %v): %q", status, err, captured.String())
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(process.Process, &code); err != nil || code != 0 {
