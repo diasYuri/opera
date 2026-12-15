@@ -12,7 +12,10 @@ The existing Bubbles conversation viewport owns history navigation; the existing
 textarea owns editing, cursor and internal scrolling. The composer and all its
 auxiliary blocks reserve rows first; the viewport receives the remaining height.
 Small terminals reduce auxiliary rows and history before editable input. Temporary
-viewers borrow focus and Esc restores editing. No new layout framework is needed.
+viewers, selectors and forms use the terminal rows between their header and
+shortcut footer. On very small terminals the body takes priority over the
+persistent header. Esc restores editing and the chat keeps its draft and history
+position. No new layout framework is needed.
 
 Page keys navigate history independently of editing. Mouse wheel events target
 history only inside its rows. Incoming messages follow the bottom only when the

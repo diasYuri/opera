@@ -11,7 +11,7 @@ Use esta skill ao criar, alterar, revisar ou reorganizar telas, componentes, flu
 
 ## Direção
 
-Adote da interface SwiftUI/iPhone os princípios de composição declarativa, hierarquia clara, estado explícito, componentes focados e design tokens consistentes. Traduza esses princípios para uma interface de terminal com prioridade para teclado, texto, scrollback nativo, adaptação a dimensões variáveis e acessibilidade. Não imite controles, cartões, navegação por toque ou animações móveis quando não se encaixarem no terminal.
+Adote da interface SwiftUI/iPhone os princípios de composição declarativa, hierarquia clara, estado explícito, componentes focados e design tokens consistentes. Traduza esses princípios para uma interface de terminal com prioridade para teclado, texto, viewport de histórico, adaptação a dimensões variáveis e acessibilidade. Não imite controles, cartões, navegação por toque ou animações móveis quando não se encaixarem no terminal.
 
 Antes de decidir o desenho, consulte `DESIGN.md` e os componentes já existentes em `internal/ui/tui`. `DESIGN.md` define a direção visual do Opera e prevalece sobre referências genéricas; a implementação em Go e as bibliotecas Charm determinam como compor a interface.
 

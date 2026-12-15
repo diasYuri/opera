@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/list"
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -59,8 +60,7 @@ func (m *model) openLoginProviders() {
 }
 
 func (m *model) openSelector(title string, items []list.Item, delegate list.DefaultDelegate) {
-	m.overlay.modelMenu = false
-	m.overlay.selector = list.New(items, delegate, max(1, m.contentWidth()-4), m.viewerHeight())
+	m.overlay.selector = list.New(items, delegate, m.contentWidth(), m.surfaceBodyHeight())
 	m.overlay.selector.Title = title
 	m.overlay.selector.Styles = list.DefaultStyles(m.dark)
 	m.overlay.selector.Styles.Title = m.theme().accent.Bold(true)
@@ -98,6 +98,7 @@ func (m *model) startLoginFlow(name string, chooseModel bool, run func(context.C
 	flow := &loginFlow{ctx: ctx, cancel: cancel, events: make(chan loginEvent, 1), name: name, searchOnly: !chooseModel}
 	m.login = flow
 	m.overlay.selecting = false
+	m.overlay.panel = viewport.New()
 	m.actionPending = true
 	m.composer.editor.Blur()
 	m.status = "Connecting to " + name + "…"
@@ -149,7 +150,7 @@ func (m model) updateLogin(event loginEvent) (tea.Model, tea.Cmd) {
 					}
 					return nil
 				})
-				form := huh.NewForm(huh.NewGroup(input)).WithShowHelp(true)
+				form := huh.NewForm(huh.NewGroup(input))
 				cmd := m.openForm(m.loginPrompt.Title, form, "login-secret", "", "")
 				m.status = event.notice.Message
 				return m, tea.Batch(awaitLogin(event.flow), cmd)
@@ -176,6 +177,11 @@ func (m model) updateLogin(event loginEvent) (tea.Model, tea.Cmd) {
 		return m, awaitLogin(event.flow)
 	}
 	m.login.cancel()
+	if m.loginPrompt != nil && m.loginPrompt.Kind == "secret" {
+		m.approvalForm = nil
+		m.formKind = ""
+		m.overlay.dismissPanel()
+	}
 	m.login = nil
 	m.loginPrompt = nil
 	m.overlay.selecting = false
@@ -219,7 +225,6 @@ func (m model) updateLoginPrompt(message tea.Msg, key tea.KeyPressMsg) (tea.Mode
 			m.approvalForm = nil
 			m.loginPrompt = nil
 			m.formKind = ""
-			m.formHeight = 0
 			m.overlay.dismissPanel()
 			m.resize()
 			return m, m.composer.editor.Focus()
@@ -239,7 +244,6 @@ func (m model) updateLoginPrompt(message tea.Msg, key tea.KeyPressMsg) (tea.Mode
 			m.approvalForm = nil
 			m.loginPrompt = nil
 			m.formKind = ""
-			m.formHeight = 0
 			m.overlay.dismissPanel()
 			m.resize()
 			return m, m.composer.editor.Focus()

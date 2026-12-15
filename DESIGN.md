@@ -64,7 +64,7 @@ The composer grows from one to five rows, further constrained by terminal height
 
 ## Elevation & Depth
 
-Everything shares the native terminal plane. No shadows, painted surfaces or overlay depth. Temporary lists and viewers replace the live composer region while open; titles, whitespace and keyboard hints establish their context.
+Everything shares the native terminal plane. No shadows, painted surfaces or overlay depth. Temporary lists, viewers and forms use the full terminal, with their content between the title and keyboard shortcuts. Closing them restores the chat's focus and draft.
 
 ## Shapes
 
@@ -79,7 +79,7 @@ The composer has thin horizontal rules above and below, without side borders or 
 - **Activity status:** words identify running/tool/approval/failure states. During execution only, a spinner and Harmonica spring drive an indeterminate trace at 20 frames per second. `--no-motion` removes both; idle chat has no activity timer or blinking cursor. Never add simulated typing delays.
 - **Activity display:** Full keeps the detailed transcript. Auto keeps authored comments and responses in the conversation, with subdued `Thought` and tool-count rows in chronological order. The live `Thinking…` indicator appears inline in the conversation as work begins below the user's message. Other live updates appear in the status row. Ctrl+O opens activity details. Hidden uses a generic running status. Responses, approval requests and run errors keep their normal presentation.
 - **Cancellation:** `Esc` in the main composer cancels an active response. In temporary selectors and viewers it closes the current surface and restores composer focus.
-- **Model selector and detail viewer:** Bubbles list/viewport, keyboard focus, bounded height of at most 12 rows. Arrows navigate or scroll; Esc restores the composer. Review approval arguments and changes before closing details and using `/approve` or `/deny`.
+- **Model selector and detail viewer:** Bubbles list/viewport fill the available rows. Arrows and page keys navigate or scroll; Esc restores the composer. Review approval arguments and changes before closing details and using `/approve` or `/deny`.
 - **Error summary:** short recovery text in the conversation; `/details` retains full diagnostics and available run/state/checkpoint metadata. Prefer useful provider messages over transport noise.
 - **Accessible chat:** append-only canonical input without raw-mode cursor movement or periodic redraw. Use `--accessible --no-motion`; preserve the documented command alternatives in [accessibility.md](docs/accessibility.md).
 

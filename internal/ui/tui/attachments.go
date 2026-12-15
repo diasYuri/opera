@@ -181,23 +181,6 @@ func (m model) attachmentInlineAllowed() bool {
 	return false
 }
 
-func (m model) attachmentStackHeight() int {
-	if len(m.attachments) == 0 && len(m.pastedImages) == 0 {
-		return 0
-	}
-	height := 1 + min(3, len(m.attachments))
-	if len(m.attachments) == 0 && len(m.pastedImages) > 0 {
-		height = 1
-	}
-	if len(m.attachments) > 3 {
-		height++
-	}
-	if m.attachmentInlineAllowed() {
-		height += 6
-	}
-	return height
-}
-
 func (m *model) prepareAttachmentPreviews() {
 	used := false
 	for i := range m.attachments {

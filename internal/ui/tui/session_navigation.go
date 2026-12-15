@@ -320,7 +320,7 @@ func (m *model) openBranchConfirmation(summary SessionSummary, version uint64) t
 	m.navigation.checkpoint = version
 	form := huh.NewForm(huh.NewGroup(
 		huh.NewConfirm().Key("confirm").Title(fmt.Sprintf("Create a new branch from run %s at checkpoint %d?", summary.ID, version)).Description("This writes a new session record. The source session and its effects are not changed.").Affirmative("Create branch").Negative("Cancel"),
-	)).WithWidth(max(1, m.contentWidth()-4)).WithHeight(7).WithShowHelp(true).WithTheme(approvalTheme(m.dark))
+	))
 	return m.openForm("Create session branch", form, "branch-confirm", "", "")
 }
 

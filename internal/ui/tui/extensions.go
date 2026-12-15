@@ -104,23 +104,6 @@ func (m model) extensionWidgets() string {
 	return m.extensionLines(ExtensionWidget, 3)
 }
 
-func (m model) extensionReservedHeight() int {
-	return m.extensionLineCount(ExtensionHeader, 2) + m.extensionLineCount(ExtensionWidget, 3) + m.extensionLineCount(ExtensionFooter, 1)
-}
-
-func (m model) extensionLineCount(kind ExtensionContributionKind, limit int) int {
-	count := 0
-	for _, item := range m.extensionContributions {
-		if ExtensionContributionKind(item.Kind) == kind {
-			count++
-			if count == limit {
-				break
-			}
-		}
-	}
-	return count
-}
-
 func (m model) extensionLines(kind ExtensionContributionKind, maxLines int) string {
 	var rows []string
 	t := m.theme()

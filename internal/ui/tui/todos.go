@@ -65,10 +65,6 @@ func (m model) isTaskToolCompletion(event *execution.Event) bool {
 	return strings.HasPrefix(payload.ToolResult.ToolName, "task_")
 }
 
-func (m model) todoListHeight() int {
-	return len(m.todoLines())
-}
-
 func (m model) todoLines() []string {
 	if m.run.stream == nil || len(m.todoTasks) == 0 {
 		return nil

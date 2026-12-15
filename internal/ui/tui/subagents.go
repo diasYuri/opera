@@ -84,27 +84,6 @@ func (m model) isSubagentToolCompletion(event *execution.Event) bool {
 	return strings.HasPrefix(payload.ToolResult.ToolName, "subagent_")
 }
 
-func (m model) subagentListHeight() int {
-	if m.run.stream == nil {
-		return 0
-	}
-	count := 0
-	for _, item := range m.subagents {
-		if item.Status == "running" {
-			count++
-		}
-	}
-	if count == 0 {
-		return 0
-	}
-	visible := min(count, max(1, m.height-12))
-	height := 1 + visible
-	if visible < count {
-		height++
-	}
-	return height
-}
-
 func (m model) subagentListView() string {
 	if m.run.stream == nil {
 		return ""

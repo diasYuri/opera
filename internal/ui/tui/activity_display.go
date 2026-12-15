@@ -163,8 +163,8 @@ func (m *model) openActivitySetting() tea.Cmd {
 			huh.NewOption("Full · thinking, comments and tool details", "full"),
 			huh.NewOption("Auto · comments and collapsed activity", "auto"),
 			huh.NewOption("Hidden · responses and essential notices", "hidden"),
-		).Value(&value).Height(4)
-	form := huh.NewForm(huh.NewGroup(field)).WithShowHelp(true)
+		).Value(&value)
+	form := huh.NewForm(huh.NewGroup(field))
 	return m.openForm("Activity display", form, "activity-display", "ui.activity", value)
 }
 

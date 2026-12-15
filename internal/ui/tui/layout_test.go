@@ -7,14 +7,16 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/huh/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
 )
 
 func TestLayoutFitsTerminalAcrossStates(t *testing.T) {
 	for _, size := range [][2]int{{120, 30}, {80, 24}, {40, 12}, {20, 8}, {5, 3}} {
-		for _, state := range []string{"idle", "streaming", "error", "approval", "models", "login-menu", "login-progress"} {
+		for _, state := range []string{"idle", "streaming", "error", "approval", "models", "activity-form", "login-menu", "login-progress", "login-secret"} {
 			t.Run(fmt.Sprintf("%dx%d/%s", size[0], size[1], state), func(t *testing.T) {
 				m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 				updated, _ := m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
@@ -39,10 +41,17 @@ func TestLayoutFitsTerminalAcrossStates(t *testing.T) {
 					m.login = &loginFlow{name: "OpenAI"}
 					m.actionPending = true
 					m.status = "Finish sign-in in your browser. The authorization link is above."
+				case "login-secret":
+					m.login = &loginFlow{name: "OpenAI"}
+					m.loginPrompt = &execution.LoginPrompt{Kind: "secret"}
+					m.openForm("Credential", huh.NewForm(huh.NewGroup(huh.NewInput().Title("Enter your API key").EchoMode(huh.EchoModePassword))), "login-secret", "", "")
+				case "activity-form":
+					m.openActivitySetting()
 				case "models":
 					updated, _ = m.Update(choicesMsg{values: []string{strings.Repeat("model", 100), "another model"}})
 					m = updated.(model)
 				}
+				m.resize()
 				view := m.View()
 				if !view.AltScreen {
 					t.Fatal("fullscreen must use alternate screen")
@@ -58,6 +67,149 @@ func TestLayoutFitsTerminalAcrossStates(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type memoryPanelExecutor struct{ terminalExecutor }
+
+func (memoryPanelExecutor) Command(context.Context, string) (string, error) {
+	var lines []string
+	for i := 1; i <= 65; i++ {
+		lines = append(lines, fmt.Sprintf("memory row %02d · 界🙂", i))
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func TestMemoryPanelFillsTerminalAndPreservesHistory(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), memoryPanelExecutor{}, execution.Request{}, true)
+	for i := 0; i < 40; i++ {
+		m.appendUser(fmt.Sprintf("history %d", i), "You")
+	}
+	m.conversation.SetYOffset(8)
+	m.composer.editor.SetValue("/memory")
+	next, command := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if command == nil {
+		t.Fatal("memory command did not open a panel")
+	}
+	next, _ = next.Update(command())
+	m = next.(model)
+	m.composer.editor.SetValue("draft while panel is open")
+	for _, size := range [][2]int{{100, 48}, {32, 12}, {100, 48}} {
+		next, _ = m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		m = next.(model)
+		lines := strings.Split(m.View().Content, "\n")
+		if len(lines) != size[1] || strings.TrimSpace(lines[1]) != "memory" || !strings.Contains(lines[len(lines)-1], "Esc back") {
+			t.Fatalf("missing panel chrome at %v: %q", size, lines)
+		}
+		if want := fmt.Sprintf("memory row %02d", size[1]-3); !strings.Contains(lines[len(lines)-2], want) {
+			t.Fatalf("last available row at %v should show %q: %q", size, want, lines[len(lines)-2])
+		}
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	m = next.(model)
+	if !strings.Contains(m.View().Content, "memory row 65") {
+		t.Fatal("last row is unreachable from the panel")
+	}
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 72})
+	m = next.(model)
+	if m.overlay.panel.YOffset() != 0 || !strings.Contains(m.View().Content, "memory row 01") {
+		t.Fatal("growing past the content did not clamp the scroll position")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(model)
+	if m.overlay.panelOpen || !m.composer.editor.Focused() || m.composer.editor.Value() != "draft while panel is open" || m.conversation.YOffset() != 8 {
+		t.Fatal("closing the panel did not restore the chat position and draft")
+	}
+}
+
+func TestFullHeightSelectorKeepsSelectionOnResize(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	var items []list.Item
+	for i := 1; i <= 40; i++ {
+		items = append(items, choice(fmt.Sprintf("setting %02d", i)))
+	}
+	m.openSelector("Workspace settings", items, m.modelDelegate())
+	m.overlay.selector.Select(15)
+	for _, height := range []int{48, 10, 48} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		m = next.(model)
+		lines := strings.Split(m.View().Content, "\n")
+		if !strings.Contains(lines[len(lines)-1], "Esc back") || m.overlay.selector.Height() != height-3 {
+			t.Fatalf("selector missed available terminal rows at height %d", height)
+		}
+		if m.overlay.selector.SelectedItem() != items[15] || !strings.Contains(m.View().Content, "setting 16") {
+			t.Fatalf("selection lost at height %d", height)
+		}
+		if height == 48 && !strings.Contains(m.View().Content, "setting 20") {
+			t.Fatal("tall selector did not display the additional items")
+		}
+	}
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m = next.(model); m.overlay.selecting || !m.composer.editor.Focused() {
+		t.Fatal("closing the selector did not restore composer focus")
+	}
+}
+
+func TestFormShowsMoreOptionsWhenTerminalGrows(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	var options []huh.Option[string]
+	for i := 1; i <= 32; i++ {
+		label := fmt.Sprintf("option %02d", i)
+		options = append(options, huh.NewOption(label, label))
+	}
+	field := huh.NewSelect[string]().Key("value").Title("Available values").Options(options...)
+	m.openForm("Configuration", huh.NewForm(huh.NewGroup(field)), "search-option", "", "")
+	for _, height := range []int{12, 42, 12, 42} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		m = next.(model)
+		lines := strings.Split(m.View().Content, "\n")
+		if !strings.Contains(lines[1], "Configuration") || !strings.Contains(lines[len(lines)-1], "Esc back") {
+			t.Fatalf("form chrome not visible at height %d", height)
+		}
+		if visible := strings.Contains(m.View().Content, "option 32"); visible != (height == 42) {
+			t.Fatalf("form options did not respond to height %d", height)
+		}
+		if field.GetValue() != "option 01" {
+			t.Fatal("resizing changed the selected option")
+		}
+	}
+}
+
+func TestLoginProgressScrollsWrappedInstructionsAboveFooter(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.login = &loginFlow{name: "Provider"}
+	m.status = "Follow the sign-in instructions\n" + strings.Repeat("Sign-in link 界🙂\n", 20) + "End of instructions"
+	m.extensionContributions = []ExtensionContribution{{Kind: string(ExtensionHeader), Text: "Extension header"}}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 44, Height: 8})
+	m = next.(model)
+	lines := strings.Split(m.View().Content, "\n")
+	if !strings.Contains(lines[1], "Extension header") || !strings.Contains(lines[3], "Follow the sign-in") || !strings.Contains(lines[7], "Esc cancel") {
+		t.Fatalf("login progress missed the shared layout: %q", lines)
+	}
+	for !m.overlay.panel.AtBottom() {
+		next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+		scrolled := next.(model)
+		if scrolled.overlay.panel.YOffset() <= m.overlay.panel.YOffset() {
+			t.Fatal("PageDown did not scroll login instructions")
+		}
+		m = scrolled
+	}
+	if !strings.Contains(m.View().Content, "End of instructions") {
+		t.Fatal("login instructions did not expose their last row")
+	}
+}
+
+func TestFormKeepsValidationAboveShortcutFooter(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	field := huh.NewInput().Key("path").Title("Path").Validate(func(string) error {
+		return errors.New("a context path is required")
+	})
+	m.openForm("Attach context", huh.NewForm(huh.NewGroup(field)), "context-add", "context.add", "")
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	lines := strings.Split(next.View().Content, "\n")
+	if !strings.Contains(lines[len(lines)-2], "a context path is required") || !strings.Contains(lines[len(lines)-1], "Esc back") {
+		t.Fatalf("form validation or shortcuts were clipped: %q", lines)
 	}
 }
 

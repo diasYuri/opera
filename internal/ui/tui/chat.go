@@ -77,7 +77,6 @@ type model struct {
 	login             *loginFlow
 	formKind, formKey string
 	formValue         string
-	formHeight        int
 	selectedProvider  string
 
 	completions             []completionItem
@@ -247,11 +246,8 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		delegate := m.modelDelegate()
 		delegate.ShowDescription = false
 		delegate.SetHeight(1)
-		m.openSelector("", items, delegate)
-		m.overlay.modelMenu = true
+		m.openSelector("Models", items, delegate)
 		m.overlay.selectionKind = "model-menu"
-		m.overlay.selector.SetSize(max(1, m.contentWidth()-4), min(m.viewerHeight(), len(items)))
-		m.resize()
 		return m, nil
 	case modelSelectionMsg:
 		m.actionPending = false
@@ -402,7 +398,23 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshConversation()
 		return m, nil
 	case tea.MouseWheelMsg:
-		if m.overlay.panelOpen {
+		if m.overlay.selecting || m.overlay.panelOpen || m.loginInProgress() {
+			top := m.surfaceBodyTop()
+			if msg.Y < top || msg.Y >= top+m.surfaceBodyHeight() {
+				return m, nil
+			}
+			if m.overlay.selecting {
+				switch msg.Button {
+				case tea.MouseWheelUp:
+					m.overlay.selector.CursorUp()
+				case tea.MouseWheelDown:
+					m.overlay.selector.CursorDown()
+				}
+				return m, nil
+			}
+			if m.approvalForm != nil {
+				return m, nil
+			}
 			var cmd tea.Cmd
 			m.overlay.panel, cmd = m.overlay.panel.Update(msg)
 			return m, cmd
@@ -419,6 +431,10 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.resize()
+		if m.overlay.panelOpen && m.approvalForm != nil {
+			_, cmd := m.approvalForm.Update(tea.WindowSizeMsg{Width: m.contentWidth(), Height: m.surfaceBodyHeight()})
+			return m, cmd
+		}
 		return m, nil
 	case tea.KeyPressMsg:
 		if msg.String() == "super+v" || msg.String() == "meta+v" {
@@ -432,8 +448,11 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if keyMatches(msg, keys.cancel) || keyMatches(msg, keys.quit) {
 				m.login.cancel()
 				m.status = "Cancelling login…"
+				return m, nil
 			}
-			return m, nil
+			var cmd tea.Cmd
+			m.overlay.panel, cmd = m.overlay.panel.Update(msg)
+			return m, cmd
 		}
 		if nextModel, cmd, handled := m.updateApprovalKey(msg); handled {
 			return nextModel, cmd
@@ -462,7 +481,6 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.approvalForm = nil
 					m.overlay.dismissPanel()
 					m.formKind = ""
-					m.formHeight = 0
 					m.resize()
 					return m, m.composer.editor.Focus()
 				}
@@ -478,17 +496,8 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				m.overlay.dismissPanel()
 				m.approvalForm = nil
 				m.formKind = ""
-				m.formHeight = 0
 				m.resize()
 				return m, m.composer.editor.Focus()
-			}
-			if keyMatches(msg, keys.pageUp) {
-				m.overlay.panel.PageUp()
-				return m, nil
-			}
-			if keyMatches(msg, keys.pageDown) {
-				m.overlay.panel.PageDown()
-				return m, nil
 			}
 			if m.approvalForm != nil {
 				form := m.approvalForm
@@ -523,11 +532,18 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.approvalForm = nil
 					m.overlay.dismissPanel()
 					m.formKind = ""
-					m.formHeight = 0
 					m.resize()
 					return m, m.composer.editor.Focus()
 				}
 				return m, cmd
+			}
+			if keyMatches(msg, keys.pageUp) {
+				m.overlay.panel.PageUp()
+				return m, nil
+			}
+			if keyMatches(msg, keys.pageDown) {
+				m.overlay.panel.PageDown()
+				return m, nil
 			}
 			var cmd tea.Cmd
 			m.overlay.panel, cmd = m.overlay.panel.Update(message)
@@ -908,6 +924,13 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.start(request)
 		}
 	}
+	if m.overlay.panelOpen && m.approvalForm != nil {
+		_, cmd := m.approvalForm.Update(message)
+		if m.approvalForm.State == huh.StateCompleted {
+			return m.finishForm()
+		}
+		return m, cmd
+	}
 	var command tea.Cmd
 	m.composer.editor, command = m.composer.editor.Update(message)
 	m.styleEditor()
@@ -1076,24 +1099,9 @@ func (m *model) openMessagePicker() {
 }
 
 func (m *model) openForm(title string, form *huh.Form, kind, keyName, value string) tea.Cmd {
-	panel := viewport.New(viewport.WithWidth(max(1, m.contentWidth()-4)), viewport.WithHeight(m.viewerHeight()))
-	panel.SetContent("")
-	m.overlay.showPanel(title, panel)
-	m.formHeight = m.viewerHeight()
-	switch kind {
-	case "thinking":
-		m.formHeight = min(m.formHeight, 10)
-	case "policy-select", "activity-display":
-		m.formHeight = min(m.formHeight, 8)
-	case "context-add":
-		m.formHeight = min(m.formHeight, 6)
-	case "branch-confirm", "policy-confirm":
-		m.formHeight = min(m.formHeight, 7)
-	}
-	m.approvalForm = form.WithWidth(max(1, m.contentWidth()-4)).WithHeight(m.formHeight).WithTheme(approvalTheme(m.dark))
+	m.overlay.showPanel(title, viewport.New())
+	m.approvalForm = form.WithShowHelp(false).WithTheme(approvalTheme(m.dark))
 	m.formKind, m.formKey, m.formValue = kind, keyName, value
-	m.overlay.panelOpen = true
-	m.overlay.selecting = false
 	m.composer.editor.Blur()
 	m.resize()
 	return m.approvalForm.Init()
@@ -1122,14 +1130,14 @@ func (m *model) openSetting(setting SettingItem) tea.Cmd {
 			huh.NewOption("Brave Search · requires an API key", "brave"),
 			huh.NewOption("Disabled", "disabled"),
 		}
-		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Web search provider").Description("Automatic follows the selected model provider when hosted search is available.").Options(options...).Value(&setting.Value).Height(5))).WithWidth(max(1, m.contentWidth()-4)).WithHeight(8).WithShowHelp(true)
+		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Web search provider").Description("Automatic follows the selected model provider when hosted search is available.").Options(options...).Value(&setting.Value)))
 		return m.openForm("Web search provider", form, "search-provider", setting.Key, setting.Value)
 	case "thinking":
 		options := []huh.Option[string]{
 			huh.NewOption("Off", "off"), huh.NewOption("Minimal", "minimal"), huh.NewOption("Low", "low"),
 			huh.NewOption("Medium", "medium"), huh.NewOption("High", "high"), huh.NewOption("Extra high", "xhigh"), huh.NewOption("Maximum", "max"),
 		}
-		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Reasoning level").Description("Some models do not support every level.").Options(options...).Value(&setting.Value).Height(8))).WithWidth(max(1, m.contentWidth()-4)).WithHeight(10).WithShowHelp(true)
+		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Reasoning level").Description("Some models do not support every level.").Options(options...).Value(&setting.Value)))
 		return m.openForm("Thinking settings", form, "thinking", setting.Key, setting.Value)
 	case "ui.theme":
 		options := []themeChoice{
@@ -1155,7 +1163,7 @@ func (m *model) openSetting(setting SettingItem) tea.Cmd {
 			huh.NewOption("Ask · request approval for effects", "ask"),
 			huh.NewOption("Trusted · allow effects without per-operation approval", "trusted"),
 		}
-		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Workspace tool policy").Description("Changing this affects which tool effects can run.").Options(options...).Value(&setting.Value).Height(5))).WithWidth(max(1, m.contentWidth()-4)).WithHeight(8).WithShowHelp(true)
+		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Workspace tool policy").Description("Changing this affects which tool effects can run.").Options(options...).Value(&setting.Value)))
 		return m.openForm("Policy settings", form, "policy-select", setting.Key, setting.Value)
 	case "context":
 		return m.openContextInput()
@@ -1174,7 +1182,7 @@ func (m *model) openWebSearchOption(setting SettingItem) tea.Cmd {
 			}
 			options = append(options, huh.NewOption(label, value))
 		}
-		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title(setting.Label).Description(setting.Description).Options(options...).Value(&setting.Value).Height(min(8, len(options))))).WithWidth(max(1, m.contentWidth()-4)).WithHeight(10).WithShowHelp(true)
+		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title(setting.Label).Description(setting.Description).Options(options...).Value(&setting.Value)))
 		return m.openForm("Web search · "+setting.Label, form, "search-option", setting.Key, setting.Value)
 	}
 	input := huh.NewInput().Key("value").Title(setting.Label).Description(setting.Description).Value(&setting.Value)
@@ -1188,7 +1196,7 @@ func (m *model) openWebSearchOption(setting SettingItem) tea.Cmd {
 	case strings.HasSuffix(setting.Key, ".allowed_domains"), strings.HasSuffix(setting.Key, ".excluded_domains"):
 		input = input.Placeholder("example.com, docs.example.com")
 	}
-	form := huh.NewForm(huh.NewGroup(input)).WithWidth(max(1, m.contentWidth()-4)).WithHeight(7).WithShowHelp(true)
+	form := huh.NewForm(huh.NewGroup(input))
 	return m.openForm("Web search · "+setting.Label, form, "search-option", setting.Key, setting.Value)
 }
 
@@ -1248,14 +1256,14 @@ func (m *model) openPolicyConfirmation(value string) tea.Cmd {
 	confirm := true
 	form := huh.NewForm(huh.NewGroup(
 		huh.NewConfirm().Key("confirm").Value(&confirm).Title("Apply workspace policy: " + value + "?").Description("The new policy controls tool effects in future executions.").Affirmative("Apply policy").Negative("Cancel"),
-	)).WithWidth(max(1, m.contentWidth()-4)).WithHeight(7).WithShowHelp(true)
+	))
 	return m.openForm("Confirm policy change", form, "policy-confirm", "policy", value)
 }
 
 func (m *model) openContextInput() tea.Cmd {
 	form := huh.NewForm(huh.NewGroup(
 		huh.NewInput().Key("path").Title("Workspace file to attach").Description("Use a path relative to the workspace. The file is validated before use."),
-	)).WithWidth(max(1, m.contentWidth()-4)).WithHeight(6).WithShowHelp(true)
+	))
 	return m.openForm("Attach context", form, "context-add", "context.add", "")
 }
 
@@ -1264,7 +1272,6 @@ func (m model) finishForm() (tea.Model, tea.Cmd) {
 	m.approvalForm = nil
 	m.overlay.dismissPanel()
 	m.formKind, m.formKey, m.formValue = "", "", ""
-	m.formHeight = 0
 	m.resize()
 	switch kind {
 	case "login-secret":
@@ -1319,7 +1326,6 @@ func (m model) finishSelectSetting(value string) (tea.Model, tea.Cmd) {
 	m.approvalForm = nil
 	m.overlay.dismissPanel()
 	m.formKind, m.formKey, m.formValue = "", "", ""
-	m.formHeight = 0
 	m.resize()
 	cmd := m.applySetting(keyName, value)
 	return m, cmd
@@ -1330,7 +1336,6 @@ func (m model) finishPolicySelection(value string) (tea.Model, tea.Cmd) {
 	m.approvalForm = nil
 	m.overlay.dismissPanel()
 	m.formKind, m.formKey, m.formValue = "", "", ""
-	m.formHeight = 0
 	m.resize()
 	if value == current {
 		m.status = "Policy is unchanged"
@@ -1344,7 +1349,6 @@ func (m model) finishPolicyConfirmation(confirmed bool) (tea.Model, tea.Cmd) {
 	m.approvalForm = nil
 	m.overlay.dismissPanel()
 	m.formKind, m.formKey, m.formValue = "", "", ""
-	m.formHeight = 0
 	m.resize()
 	if confirmed {
 		return m, m.applySetting(keyName, value)
@@ -1370,7 +1374,6 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 	item := m.overlay.selector.SelectedItem()
 	kind := m.overlay.selectionKind
 	m.overlay.selecting = false
-	m.overlay.modelMenu = false
 	m.overlay.selectionKind = ""
 	m.resize()
 	if cmd, handled := m.selectSession(item, kind); handled {

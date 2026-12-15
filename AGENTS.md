@@ -175,8 +175,9 @@ paralelo. Veja o mapeamento detalhado em `docs/tui-development.md`.
 - Layout usa largura de colunas Unicode/ANSI, clipping/wrap e dimensões atuais.
   Renderize o conteúdo visível; reutilize renderizadores caros com invalidação
   explícita por conteúdo/largura/tema. Não otimize sem custo conhecido.
-- Preserve chat em scrollback nativo, coluna única e sem alternate screen.
-  Temporários devolvem foco ao composer. Teclado é o caminho principal.
+- Preserve chat interativo em alternate screen, com coluna única, viewport de
+  histórico independente e composer fixo. Temporários devolvem foco ao composer.
+  Teclado é o caminho principal.
 - Respeite NO_COLOR por presença, inclusive vazio, --no-motion, resize e modo
   acessível. Estado é compreensível por texto sem cor ou movimento. Não anime idle
   nem mantenha cursor piscando. Caminho acessível é append-only sem raw-mode.

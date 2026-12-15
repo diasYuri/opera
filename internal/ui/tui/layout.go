@@ -73,44 +73,15 @@ func (m *model) refreshContext() {
 }
 
 func (m model) contentWidth() int { return max(1, m.width-4) }
-func (m model) viewerHeight() int { return max(1, min(12, m.height-8)) }
+
 func (m *model) resize() {
 	following := m.conversation.AtBottom()
 	offset := m.conversation.YOffset()
 	m.composer.editor.SetWidth(max(1, m.contentWidth()))
 	m.sizeEditor()
 	m.conversation.SetWidth(max(1, m.conversationWidth()))
-	menuHeight := 0
-	if m.overlay.selecting {
-		menuHeight = m.overlay.selector.Height() + 1
-	}
-	if m.approvalForm != nil && m.formKind != "approval" {
-		menuHeight += m.formHeight + 2
-	}
-	if m.overlay.selecting {
-		rowHeight := 2
-		if m.overlay.modelMenu {
-			rowHeight = 1
-		}
-		height := min(m.viewerHeight(), min(4, len(m.overlay.selector.Items()))*rowHeight+2, max(1, m.height-m.composer.editor.Height()-10))
-		m.overlay.selector.SetSize(max(1, m.contentWidth()-4), height)
-	}
-	if m.overlay.panelOpen {
-		m.overlay.panel.SetWidth(max(1, m.contentWidth()-4))
-		m.overlay.panel.SetHeight(m.viewerHeight())
-	}
-	if m.approvalForm != nil {
-		height := 5
-		if m.formKind != "approval" {
-			height = min(m.formHeight, max(1, m.height-m.composer.editor.Height()-10))
-		}
-		m.approvalForm.WithWidth(max(1, m.contentWidth()-4)).WithHeight(height)
-	}
-	if !m.overlay.panelOpen && m.login == nil {
-		m.conversation.SetHeight(max(0, m.height-m.historyTop()-blockRows(m.defaultFixedParts())-historyComposerGap()))
-	} else {
-		m.conversation.SetHeight(max(0, m.height-m.composer.editor.Height()-8-m.queuedStackHeight()-m.attachmentStackHeight()-m.extensionReservedHeight()-m.todoListHeight()-m.subagentListHeight()-menuHeight))
-	}
+	m.resizeSurface()
+	m.conversation.SetHeight(max(0, m.height-m.historyTop()-blockRows(m.defaultFixedParts())-historyComposerGap()))
 
 	m.refreshConversation()
 	if following {
@@ -189,7 +160,7 @@ func (m model) banner() string {
 }
 
 func (m *model) openPanel(title, text string) {
-	panel := viewport.New(viewport.WithWidth(max(1, m.contentWidth()-4)), viewport.WithHeight(m.viewerHeight()))
+	panel := viewport.New(viewport.WithWidth(m.contentWidth()), viewport.WithHeight(m.surfaceBodyHeight()))
 	panel.SoftWrap = true
 	panel.SetContent(safeText(text))
 	m.overlay.showPanel(title, panel)
@@ -422,12 +393,6 @@ func (m model) defaultFixedParts() []string {
 	if subagents := m.subagentListView(); subagents != "" {
 		parts = append(parts, subagents)
 	}
-	if m.overlay.selecting {
-		if !m.overlay.modelMenu && m.overlay.selector.Title != "" {
-			parts = append(parts, t.accent.Bold(true).Render(safeText(m.overlay.selector.Title)))
-		}
-		parts = append(parts, m.overlay.selector.View(), t.muted.Render("↑↓ scroll · Enter select · Esc close"))
-	}
 	if len(m.completions) > 0 {
 		parts = append(parts, m.completionView())
 	}
@@ -443,59 +408,9 @@ func (m model) defaultFixedParts() []string {
 
 func (m model) View() tea.View {
 	width := m.contentWidth()
-	t := m.theme()
 	var parts []string
-	if m.login != nil && m.loginPrompt == nil {
-		keys := m.keyBindings()
-		parts = []string{m.header(), t.accent.Bold(true).Render("Connect to " + safeText(m.login.name)), ansi.Hardwrap(safeText(m.status), width, true), t.muted.Render(keyLabel(keys.cancel, "Esc") + " or " + keyLabel(keys.quit, "Ctrl+C") + " cancel · session stays open")}
-	} else if m.overlay.panelOpen && m.approvalForm != nil && m.formKind != "approval" {
-		if header := m.extensionHeader(); header != "" {
-			parts = append(parts, header)
-		}
-		if content := m.conversationView(); content != "" {
-			parts = append(parts, content)
-		}
-		if m.showFixedStatus() {
-			parts = append(parts, m.statusLine())
-		}
-		composer := lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, true, false).BorderForeground(t.border.GetForeground())
-		parts = append(parts, composer.Render(m.composer.editor.View()))
-		parts = append(parts, t.accent.Bold(true).Render(safeText(m.overlay.panelTitle)), m.approvalForm.View())
-		keys := m.keyBindings()
-		parts = append(parts, t.muted.Render(keyLabel(keys.submit, "Enter")+" select · "+keyLabel(keys.cancel, "Esc")+" back"))
-		if session := m.sessionLine(); session != "" {
-			parts = append(parts, ansi.Truncate(session, width, "…"))
-		}
-		parts = append(parts, ansi.Truncate(m.renderHelpLine(), width, "…"))
-	} else if m.overlay.panelOpen {
-		title, body := m.overlay.panelTitle, m.overlay.panel.View()
-		keys := m.keyBindings()
-		hint := "↑↓ scroll · " + keyLabel(keys.cancel, "Esc") + " back"
-		if m.approval != nil {
-			hint = "Esc back · then /approve or /deny · ↑↓ scroll"
-		}
-		if m.overlay.selecting {
-			hint = "/ filter · type to search · ↑↓ select · " + keyLabel(keys.submit, "Enter") + " open · " + keyLabel(keys.cancel, "Esc") + " back"
-			if m.width < 48 {
-				hint = "/ filter · ↑↓ · Enter · Esc"
-			}
-			title, body = m.overlay.selector.Title, m.overlay.selector.View()
-		}
-		parts = []string{m.header(), t.accent.Bold(true).Render(title), body, t.muted.Render(hint)}
-		if m.approvalForm != nil {
-			formHint := keyLabel(keys.submit, "Enter") + " select · " + keyLabel(keys.cancel, "Esc") + " back"
-			switch m.formKind {
-			case "approval":
-				formHint = "Select allow or deny · Esc returns to the pending review"
-			case "branch-confirm", "policy-confirm":
-				formHint = keyLabel(keys.submit, "Enter") + " confirm · " + keyLabel(keys.cancel, "Esc") + " cancel"
-			}
-			parts = []string{m.header(), t.accent.Bold(true).Render(title)}
-			if m.formKind == "approval" {
-				parts = append(parts, body)
-			}
-			parts = append(parts, m.approvalForm.View(), t.muted.Render(formHint))
-		}
+	if m.loginInProgress() || m.overlay.selecting || m.overlay.panelOpen {
+		parts = m.surfaceParts()
 	} else {
 		if m.historyTop() > 0 {
 			parts = append(parts, m.header())
