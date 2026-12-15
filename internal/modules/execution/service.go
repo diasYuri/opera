@@ -3,10 +3,8 @@ package execution
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -29,7 +27,6 @@ type Service struct {
 	ToolGenerationSource             func() string
 	LegacyToolGenerationSource       func() string
 	reconfiguring                    bool
-	contexts                         map[string]context.Context
 	Records                          Records
 	Work                             *Work
 	QuestionBroker                   *QuestionBroker
@@ -41,9 +38,11 @@ type Service struct {
 	Backstage                        *Backstage
 	ContextBudget                    int
 	activeMu                         sync.Mutex
-	active                           map[string]context.CancelFunc
+	active                           map[string]activeOperation
 	activeWG                         sync.WaitGroup
 	closed                           bool
+	observers                        context.Context
+	stopObservers                    context.CancelFunc
 	Runner                           Runner
 	Orchestrators                    map[OrchestrationProfile]RuntimeModeOrchestrator
 	Store                            ExecutionStore
@@ -89,26 +88,51 @@ func (s *Service) saveMetadata(ctx context.Context, id string, value Metadata) e
 	return s.Store.PutMetadata(ctx, "run:"+id, raw)
 }
 
-func (s *Service) Execute(ctx context.Context, request Request, emit func(Event) error) (result Result, runErr error) {
+func (s *Service) Execute(ctx context.Context, request Request, emit func(Event) error) (Result, error) {
+	var deliver func(context.Context, Event) error
+	if emit != nil {
+		deliver = func(_ context.Context, event Event) error { return emit(event) }
+	}
+	return s.executeForeground(ctx, request, deliver)
+}
+
+func (s *Service) executeForeground(ctx context.Context, request Request, emit func(context.Context, Event) error) (Result, error) {
 	if request.Approve != "" && request.Deny != "" {
 		return Result{ExitCode: 2}, errors.New("choose either approve or deny")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var observation contextObservation
-	if s.Backstage != nil {
-		ctx = context.WithValue(ctx, contextObservationKey{}, &observation)
 	}
 	id := request.ID
 	if id == "" {
 		id = rand.Text()
 	}
-	result = Result{ID: id, SessionID: request.SessionID}
-	if err := s.register(id, cancel, ctx, false); err != nil {
-		result.ExitCode = 1
-		return result, err
+	ctx, cancel, observation, err := s.beginRun(ctx, id)
+	if err != nil {
+		return Result{ID: id, SessionID: request.SessionID, ExitCode: 1}, err
 	}
-	defer s.unregister(id, false)
+	defer cancel()
+	defer s.unregister(id, nil)
+	var deliver func(Event) error
+	if emit != nil {
+		deliver = func(event Event) error { return emit(ctx, event) }
+	}
+	return s.executeRun(ctx, cancel, id, request, observation, deliver, nil)
+}
+
+// beginRun admits product work before it starts using the runner or stores.
+func (s *Service) beginRun(scope context.Context, id string) (context.Context, context.CancelFunc, *contextObservation, error) {
+	ctx, cancel := context.WithCancel(scope)
+	observation := new(contextObservation)
+	if s.Backstage != nil {
+		ctx = context.WithValue(ctx, contextObservationKey{}, observation)
+	}
+	if err := s.register(id, cancel, ctx, ""); err != nil {
+		cancel()
+		return nil, nil, nil, err
+	}
+	return ctx, cancel, observation, nil
+}
+
+func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id string, request Request, observation *contextObservation, emit func(Event) error, managed *ManagedRun) (result Result, runErr error) {
+	result = Result{ID: id, SessionID: request.SessionID}
 	defer func() {
 		if s.Backstage != nil && (runErr != nil || result.ExitCode != 0 || ctx.Err() != nil) {
 			s.Backstage.cancelRun(id)
@@ -123,31 +147,10 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 		result.ExitCode = 1
 		return result, err
 	}
-	modeID := request.RuntimeMode
-	if metadata.RuntimeMode != "" {
-		modeID = metadata.RuntimeMode
-	}
-	mode, err := ResolveRuntimeMode(modeID)
+	mode, profile, strategy, err := s.resolveStrategy(request, metadata)
 	if err != nil {
 		result.ExitCode = 2
 		return result, err
-	}
-	profileID := request.AgentProfile
-	if metadata.AgentProfile != "" {
-		profileID = metadata.AgentProfile
-	}
-	profile, err := ResolveAgentProfile(profileID)
-	if err != nil {
-		result.ExitCode = 2
-		return result, err
-	}
-	if metadata.ProfileDigest != "" && metadata.ProfileDigest != profile.Digest() {
-		result.ExitCode = 2
-		return result, errors.New("agent profile differs from checkpoint; restore the original profile before resume")
-	}
-	if metadata.RuntimeModeDigest != "" && metadata.RuntimeModeDigest != mode.Digest() {
-		result.ExitCode = 2
-		return result, errors.New("runtime mode differs from checkpoint; restore the original runtime mode before resume")
 	}
 	if s.Guard == nil && (requiresCapabilityGuard(mode.Tools) || requiresCapabilityGuard(profile.Tools)) {
 		result.ExitCode = 1
@@ -173,6 +176,14 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 		return Result{ID: id, ExitCode: 2}, errors.New("completed execution is immutable; use run --continue to add a new message")
 	}
 	result.SessionID = metadata.SessionID
+	if managed != nil {
+		unsubscribe, err := managed.trackEvents(ctx, request.ID != "" && !request.newRun)
+		if err != nil {
+			result.ExitCode = 1
+			return result, err
+		}
+		defer unsubscribe()
+	}
 	if s.Work != nil && metadata.ParentID != "" {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -194,53 +205,14 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	if request.Prompt == "" && len(state.Agent.Transcript) == 0 {
 		request.Prompt = metadata.InitialPrompt
 	}
-	ops, err := s.Store.Operations(ctx, id)
+	ops, err := s.checkRunRecovery(ctx, state.Version, &result)
 	if err != nil {
-		result.ExitCode = 1
 		return result, err
-	}
-	for _, op := range ops {
-		if op.State == agent.OperationPending {
-			result.ExitCode = 4
-			result.State = "in_doubt"
-			return result, fmt.Errorf("operation %s has an uncertain effect; reconcile it explicitly before resume", op.IdempotencyKey)
-		}
-	}
-	if s.Records != nil && state.Version > 0 {
-		if _, err := s.Records.Get(ctx, "boundaries", fmt.Sprintf("%s:%d", id, state.Version)); errors.Is(err, sql.ErrNoRows) {
-			if err := s.Boundary(ctx, id); err != nil {
-				return Result{ID: id, ExitCode: 1}, err
-			}
-		} else if err != nil {
-			return Result{ID: id, ExitCode: 1}, err
-		}
 	}
 	if s.Work != nil {
 		if request.ID != "" && !request.newRun {
-			decision := request.Approve
-			if decision == "" {
-				decision = request.Deny
-			}
-			consumed := false
-			children, e := s.Work.Children(ctx, id)
-			if e != nil {
-				return Result{ID: id, ExitCode: 1}, e
-			}
-			for _, child := range children {
-				if child.Outcome.Approval != nil && child.Outcome.Approval.ID == decision {
-					consumed = true
-				}
-			}
-			if childResult, handled, err := s.resumeChildren(ctx, id, request); handled || err != nil {
-				return childResult, err
-			}
-			if consumed {
-				request.Approve = ""
-				request.Deny = ""
-			}
-			if err := s.Work.Recover(ctx, id); err != nil {
-				result.ExitCode = 1
-				return result, err
+			if outcome, stop, err := s.recoverChildRuns(ctx, id, &request, result); stop {
+				return outcome, err
 			}
 		}
 		if err := s.index(ctx, id, metadata, Result{State: "running", Checkpoint: state.Version}); err != nil {
@@ -253,86 +225,37 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	if state.Status == agent.RunRecoverable || state.Agent.PendingApproval != nil {
 		repairTranscript(&state, ops)
 	}
-	var resolution *policy.ApprovalResolution
-	if state.Agent.PendingApproval != nil {
-		view, err := approvalFor(ctx, s.Workspace, s.Mode, state.Agent.PendingApproval, s.ReadApprovalFile)
-		if err != nil {
-			result.ExitCode = 1
-			return result, err
-		}
-		decision := request.Approve
-		if decision == "" {
-			decision = request.Deny
-		}
-		if decision == "" || metadata.Pending == nil || decision != metadata.Pending.ID || decision != view.ID {
-			if view != nil {
-				view.Agent = id
-				view.TaskID = metadata.TaskID
-			}
-			metadata.Pending = view
-			if err := s.saveMetadata(ctx, id, metadata); err != nil {
-				result.ExitCode = 1
-				return result, err
-			}
-			result.State = "awaiting_approval"
-			result.ExitCode = 3
-			result.Approval = view
-			result.Checkpoint = state.Version
-			if err := s.index(ctx, id, metadata, result); err != nil {
-				return Result{ID: id, ExitCode: 1}, err
-			}
-			return result, nil
-		}
-		resolution = approvedRequest(view, request.Deny != "")
-		s.Guard.Set(id, view)
-		defer s.Guard.Set(id, nil)
-	} else if request.Approve != "" || request.Deny != "" {
-		result.ExitCode = 2
-		return result, errors.New("run has no pending approval")
+	resolution, approval, stop, err := s.authorizeResume(ctx, request, state, metadata, &result)
+	if stop {
+		return result, err
 	}
-	var eventMu sync.Mutex
-	var eventErr error
-	unsubscribe := s.Runner.Subscribe(func(envelope agent.EventEnvelope) {
-		if envelope.RunID != id && (s.Work == nil || !s.Work.Descendant(ctx, envelope.RunID, id)) {
-			return
-		}
-		eventMu.Lock()
-		defer eventMu.Unlock()
-		if eventErr != nil {
-			return
-		}
-		var payload struct {
-			Text string `json:"text_delta"`
-			Tool struct {
-				Name string `json:"name"`
-			} `json:"tool_call"`
-		}
-		_ = json.Unmarshal(envelope.Payload, &payload)
-		if emit != nil {
-			parentRun := ""
-			if envelope.RunID != id {
-				parentRun = id
-			}
-			eventErr = emit(Event{ParentRunID: parentRun, SchemaVersion: 1, Type: string(envelope.Type), RunID: envelope.RunID, SessionID: metadata.SessionID, Sequence: envelope.Sequence, Timestamp: envelope.Timestamp, Text: payload.Text, Tool: payload.Tool.Name, Data: envelope.Payload})
-			if eventErr != nil {
-				cancel()
-			}
-		}
-	})
+	if approval != nil {
+		s.Guard.Set(id, approval)
+		defer s.Guard.Set(id, nil)
+	}
+	streamError, unsubscribe := s.foregroundEvents(ctx, cancel, id, metadata.SessionID, emit)
 	defer unsubscribe()
+	run, code, err := s.buildRunRequest(ctx, id, request, metadata, state, initial, mode, profile, paths, resolution)
+	if err != nil {
+		result.ExitCode = code
+		return result, err
+	}
+	response, runErr := strategy.Run(ctx, s.Runner, run)
+	return s.finalizeRun(ctx, result, metadata, state.Version, response, runErr, observation, streamError)
+}
+
+func (s *Service) buildRunRequest(ctx context.Context, id string, request Request, metadata Metadata, state agent.Snapshot, initial bool, mode RuntimeMode, profile AgentProfile, paths []string, resolution *policy.ApprovalResolution) (agent.RunRequest, int, error) {
 	if metadata.Worker && s.Work != nil {
 		if err := s.Work.EnsurePlan(ctx, id, metadata.InitialPrompt); err != nil {
-			result.ExitCode = 1
-			return result, err
+			return agent.RunRequest{}, 1, err
 		}
 	}
 	if s.LoadContext == nil {
-		return result, errors.New("context loader is unavailable")
+		return agent.RunRequest{}, 0, errors.New("context loader is unavailable")
 	}
 	bundle, contextErr := s.LoadContext(ctx, s.Workspace, paths, s.ContextBudget)
 	if contextErr != nil {
-		result.ExitCode = 2
-		return result, contextErr
+		return agent.RunRequest{}, 2, contextErr
 	}
 	var skillCatalog, skillInstructions string
 	if s.Skills != nil {
@@ -349,7 +272,7 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	if s.SessionMemory != nil {
 		owner, err := s.contextOwner(ctx, metadata)
 		if err != nil {
-			return Result{ID: id, ExitCode: 1}, err
+			return agent.RunRequest{}, 1, err
 		}
 		s.materializeContext(ctx, owner.SessionID)
 	}
@@ -357,11 +280,11 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	run := agent.RunRequest{RunID: id, SessionID: metadata.SessionID, WorkspaceID: s.Workspace, WorkspaceRoot: s.Workspace, Identity: policy.Identity{CallerID: "opera", WorkspaceID: s.Workspace, SessionID: metadata.SessionID}, Model: ai.Model{ID: s.Model, Provider: ai.ProviderID(s.Provider)}, Prompt: modePrompt, Approval: resolution, PolicyVersion: "opera:" + s.Mode, SystemPrompt: builtPrompt.SystemPrompt}
 	if len(request.ImagePaths) > 0 {
 		if s.LoadImages == nil {
-			return result, errors.New("image input is unavailable")
+			return agent.RunRequest{}, 0, errors.New("image input is unavailable")
 		}
 		_, imageErr := s.LoadImages(ctx, request.ImagePaths)
 		if imageErr != nil {
-			return result, imageErr
+			return agent.RunRequest{}, 0, imageErr
 		}
 		content := []ai.ContentBlock{{Type: ai.ContentText, Text: modePrompt}}
 		for _, path := range request.ImagePaths {
@@ -392,7 +315,11 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 			}
 		}
 	}
-	response, runErr := s.runMode(ctx, mode, run)
+	return run, 0, nil
+}
+
+func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metadata, priorVersion uint64, response agent.RunResponse, runErr error, observation *contextObservation, streamError func() error) (Result, error) {
+	id := result.ID
 	result.Checkpoint = response.Snapshot.Version
 	result.State = string(response.Snapshot.Status)
 	result.Text = lastText(response.Result.Messages)
@@ -447,9 +374,7 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	if err := s.saveMetadata(cleanupCtx, id, metadata); err != nil {
 		return Result{ID: id, ExitCode: 1}, err
 	}
-	eventMu.Lock()
-	streamErr := eventErr
-	eventMu.Unlock()
+	streamErr := streamError()
 	expectedCancellation := errors.Is(streamErr, context.Canceled) && errors.Is(runErr, context.Canceled)
 	if streamErr != nil && !expectedCancellation {
 		return Result{ID: id, ExitCode: 1}, streamErr
@@ -467,8 +392,8 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 		}
 	}
 	done()
-	if completed && response.Snapshot.Version != state.Version {
-		s.finishContext(ctx, id, metadata, response.Snapshot.Agent.Transcript, observation)
+	if completed && response.Snapshot.Version != priorVersion {
+		s.finishContext(ctx, id, metadata, response.Snapshot.Agent.Transcript, *observation)
 	}
 
 	return result, runErr
@@ -476,117 +401,6 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 
 func requiresCapabilityGuard(access ToolAccess) bool {
 	return len(access.AllowedTools) > 0 || len(access.DeniedTools) > 0 || !access.AllowMutations || !access.AllowDelegation || !access.AllowTaskManagement
-}
-
-func (s *Service) runMode(ctx context.Context, mode RuntimeMode, request agent.RunRequest) (agent.RunResponse, error) {
-	if orchestrator := s.Orchestrators[mode.Orchestration]; orchestrator != nil {
-		return orchestrator.Run(ctx, s.Runner, request)
-	}
-	return s.Runner.Run(ctx, request)
-}
-
-func (s *Service) prepare(ctx context.Context, id string, request Request) (agent.Snapshot, Metadata, bool, error) {
-	if request.ID != "" && !request.newRun {
-		metadata, err := s.Metadata(ctx, id)
-		if err != nil {
-			return agent.Snapshot{}, metadata, false, err
-		}
-		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
-			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
-			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")
-		}
-		if metadata.Workspace != s.Workspace || metadata.Provider != s.Provider || metadata.Model != s.Model || metadata.HarnessVersion != HarnessVersion {
-			return agent.Snapshot{}, metadata, false, errors.New("resume workspace, provider, model or harness version does not match checkpoint")
-		}
-		if s.Skills != nil {
-			skills := s.Skills.CatalogFor(id)
-			if metadata.SkillGeneration != skills.Digest {
-				if skills.LegacyDigest == nil || metadata.SkillGeneration != *skills.LegacyDigest {
-					return agent.Snapshot{}, metadata, false, errors.New("skill catalog differs from checkpoint; restore the original skills before resume")
-				}
-				metadata.SkillGeneration = skills.Digest
-				if err := s.saveMetadata(ctx, id, metadata); err != nil {
-					return agent.Snapshot{}, metadata, false, fmt.Errorf("pin built-in skills for resumed execution: %w", err)
-				}
-			}
-		}
-		state, err := s.Store.Load(ctx, id)
-		if errors.Is(err, agent.ErrStateNotFound) {
-			return agent.NewSnapshot(id, agent.AgentSnapshot{RunID: id}), metadata, true, nil
-		}
-		if err != nil {
-			return state, metadata, false, err
-		}
-		if err := s.recoverControls(ctx, id, &state); err != nil {
-			return state, metadata, false, err
-		}
-		if state.Status != agent.RunCompleted && state.Status != agent.RunWaitingApproval {
-			state.Owner = ""
-			state.LeaseExpiresAt = time.Time{}
-			state.Result = nil
-			state.Status = agent.RunRecoverable
-			state.Agent.State = agent.StateIdle
-			state.Agent.RecoverableErrMsg = ""
-		}
-		return state, metadata, true, nil
-	}
-	skillGeneration := ""
-	if s.Skills != nil {
-		skillGeneration = s.Skills.CatalogFor(id).Digest
-	}
-	skillActivations := []string(nil)
-	if s.Skills != nil {
-		skillActivations = s.Skills.ExplicitNames(id, request.Prompt)
-	}
-	mode, err := ResolveRuntimeMode(request.RuntimeMode)
-	if err != nil {
-		return agent.Snapshot{}, Metadata{}, false, err
-	}
-	profile, err := ResolveAgentProfile(request.AgentProfile)
-	if err != nil {
-		return agent.Snapshot{}, Metadata{}, false, err
-	}
-	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
-	if metadata.SessionID == "" {
-		metadata.SessionID = id
-	}
-	state := agent.NewSnapshot(id, agent.AgentSnapshot{RunID: id})
-	if request.ContinueFrom != "" {
-		prior, err := s.Metadata(ctx, request.ContinueFrom)
-		if err != nil || prior.Workspace != s.Workspace {
-			return state, metadata, false, errors.New("conversation workspace does not match")
-		}
-		previous, err := s.Store.Load(ctx, request.ContinueFrom)
-		if err != nil {
-			return state, metadata, false, err
-		}
-		if previous.Status != agent.RunCompleted {
-			return state, metadata, false, errors.New("resume the pending run before continuing the conversation")
-		}
-		if s.SessionMemory != nil && prior.ParentID == "" {
-			if err := s.useCompletedHead(ctx, request.ContinueFrom, prior); err != nil {
-				return state, metadata, false, err
-			}
-		}
-		metadata.ContinuedFrom = request.ContinueFrom
-		state.Agent = previous.Agent
-		state.Agent.RunID = id
-		state.Agent.RunNonce = ""
-		state.Agent.RuntimeViewInstanceID = ""
-		state.Agent.State = agent.StateIdle
-		state.Agent.PolicyIdentity = policy.Identity{}
-		state.Agent.IdempotencyKey = ""
-		state.Agent.PendingApproval = nil
-		state.Agent.RecoverableErrMsg = ""
-		metadata.SessionID = prior.SessionID
-	}
-	if err := s.saveMetadata(ctx, id, metadata); err != nil {
-		return state, metadata, true, err
-	}
-	if err := s.index(ctx, id, metadata, Result{State: "created"}); err != nil {
-		return state, metadata, true, err
-	}
-	return state, metadata, true, nil
 }
 
 func lastText(messages []ai.Message) string {
@@ -605,40 +419,6 @@ func lastText(messages []ai.Message) string {
 		}
 	}
 	return ""
-}
-
-func repairTranscript(state *agent.Snapshot, operations []agent.OperationRecord) {
-	// An interrupted assistant tool call is never executed implicitly on resume.
-	// Pending operation records block Execute before the runner is invoked.
-	seen := map[string]bool{}
-	for _, message := range state.Agent.Transcript {
-		if message.ToolResult != nil {
-			seen[message.ToolResult.ToolCallID] = true
-		}
-	}
-	var missing []ai.Message
-	for _, message := range state.Agent.Transcript {
-		for _, call := range message.ToolCalls {
-			if !seen[call.ID] {
-				if state.Agent.PendingApproval != nil && call.ID == state.Agent.PendingApproval.ToolCall.ID {
-					continue
-				}
-				result := &ai.ToolResult{ToolCallID: call.ID, ToolName: call.Name, IsError: true, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Execution was interrupted. Do not repeat an uncertain effect; ask the user before retrying."}}}
-				for _, operation := range operations {
-					if operation.ToolCallID == call.ID && operation.ToolName == call.Name && operation.State != agent.OperationPending && operation.Response != nil {
-						result.IsError = operation.Response.IsError || operation.Error != nil
-						result.Content = nil
-						for _, block := range operation.Response.Content {
-							result.Content = append(result.Content, ai.ContentBlock{Type: ai.ContentType(block.Type), Text: block.Text})
-						}
-					}
-				}
-				missing = append(missing, ai.Message{Role: ai.RoleToolResult, ToolResult: result})
-				seen[call.ID] = true
-			}
-		}
-	}
-	state.Agent.Transcript = append(state.Agent.Transcript, missing...)
 }
 
 func (s *Service) currentContextPaths() []string {

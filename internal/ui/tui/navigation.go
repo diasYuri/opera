@@ -279,24 +279,6 @@ var _ list.Item = providerChoice{}
 var _ list.Item = modelChoice{}
 var _ list.Item = messageChoice{}
 
-type sessionsMsg struct {
-	values []SessionSummary
-	err    error
-	tree   bool
-}
-
-type sessionViewMsg struct {
-	value SessionView
-	err   error
-	mode  string
-}
-
-type branchMsg struct {
-	id      string
-	version uint64
-	err     error
-}
-
 type settingsMsg struct{ values []SettingItem }
 type modelCatalogMsg struct {
 	provider string

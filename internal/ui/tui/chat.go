@@ -21,11 +21,6 @@ import (
 	app "github.com/diasYuri/opera/internal/modules/execution"
 )
 
-type Executor interface {
-	Start(context.Context, app.Request) *app.Execution
-	FollowUp(string, string) error
-	Steer(string, string) error
-}
 type ImageFollowUp interface {
 	FollowUpWithImages(string, string, []string) error
 }
@@ -56,63 +51,52 @@ type model struct {
 	attachments            []AttachmentPreview
 	pastedImages           []string
 	activeImagePaths       []string
-	runGeneration          uint64
-	assistantSegment       uint64
-	currentAssistantID     string
-	todoTasks              []TaskItem
-	todoRunID              string
-	todoGeneration         uint64
-	subagents              []SubagentItem
-	subagentRunID          string
-	subagentGeneration     uint64
-	newConversationItems   bool
-	toolDetailsExpanded    bool
 
-	stream            *app.Execution
+	assistantSegment     uint64
+	currentAssistantID   string
+	todoTasks            []TaskItem
+	todoRunID            string
+	todoGeneration       uint64
+	subagents            []SubagentItem
+	subagentRunID        string
+	subagentGeneration   uint64
+	newConversationItems bool
+	toolDetailsExpanded  bool
+
+	run               runObservation
+	navigation        sessionNavigation
 	approval          *app.Approval
 	approvalSelection int
 	resume            app.Request
-	lastSequence      uint64
-	code              int
-	width, height     int
 
-	retryPrevious                     bool
-	loginPrompt                       *app.LoginPrompt
-	login                             *loginFlow
-	formKind, formKey                 string
-	formValue                         string
-	formHeight                        int
-	selectedProvider                  string
-	selectedSession                   *SessionSummary
-	selectedCheckpoint                uint64
-	treeSelection                     bool
-	completions                       []completionItem
-	completionGeneration              uint64
-	extensionContributions            []ExtensionContribution
-	completionIndex                   int
-	actionPending, quitting, followUp bool
-	dark, noMotion                    bool
-	systemDark                        bool
-	themeMode                         string
-	activity                          activityModel
+	code          int
+	width, height int
+
+	retryPrevious     bool
+	loginPrompt       *app.LoginPrompt
+	login             *loginFlow
+	formKind, formKey string
+	formValue         string
+	formHeight        int
+	selectedProvider  string
+
+	completions             []completionItem
+	completionGeneration    uint64
+	extensionContributions  []ExtensionContribution
+	completionIndex         int
+	actionPending, quitting bool
+	dark, noMotion          bool
+	systemDark              bool
+	themeMode               string
+	activity                activityModel
 }
 
-type started struct{ execution *app.Execution }
 type frameMsg struct{ generation uint64 }
 type taskSnapshotMsg struct {
 	runID      string
 	generation uint64
 	snapshot   TaskSnapshot
 	err        error
-}
-type updateMsg struct {
-	update app.Update
-	open   bool
-}
-type actionError struct{ err error }
-type followUpResult struct {
-	text string
-	err  error
 }
 type clipboardImageMsg struct {
 	data []byte
@@ -155,24 +139,16 @@ type ProviderModelChooser interface {
 	ModelCatalogProvider
 }
 type panelMsg struct {
-	text  string
-	err   error
-	title string
+	text          string
+	err           error
+	title         string
+	runGeneration uint64
 }
 type Commander interface {
 	Command(context.Context, string) (string, error)
 }
 type ShellExecutor interface {
 	RunShell(context.Context, string) (string, error)
-}
-type SessionLifecycle interface {
-	NewSession(context.Context) error
-	ForkSession(context.Context, string) (string, error)
-}
-type sessionLifecycleMsg struct {
-	command string
-	id      string
-	err     error
 }
 type shellResultMsg struct {
 	command string
@@ -193,12 +169,12 @@ func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writ
 	final, err := program.Run()
 	if err != nil {
 		if finished, ok := final.(model); ok {
-			removePastedImages(append(finished.pastedImages, finished.activeImagePaths...), finished.workspaceRoot)
+			removePastedImages(finished.pastedImages, finished.workspaceRoot)
 		}
 		return 1, err
 	}
 	finished := final.(model)
-	removePastedImages(append(finished.pastedImages, finished.activeImagePaths...), finished.workspaceRoot)
+	removePastedImages(finished.pastedImages, finished.workspaceRoot)
 	return finished.code, nil
 }
 func (m model) Init() tea.Cmd {
@@ -211,7 +187,7 @@ func (m model) Init() tea.Cmd {
 		background = append(background, cmd)
 	}
 	if m.resume.ID != "" || m.resume.Prompt != "" {
-		commands = append(commands, m.start(m.resume))
+		commands = append(commands, m.openRun(m.resume))
 	} else {
 		commands = append(commands, m.composer.editor.Focus())
 	}
@@ -220,24 +196,6 @@ func (m model) Init() tea.Cmd {
 		return sequence
 	}
 	return tea.Batch(sequence, tea.Batch(background...))
-}
-
-func (m model) start(request app.Request) tea.Cmd {
-	return func() tea.Msg { return started{m.service.Start(m.ctx, request)} }
-}
-func next(execution *app.Execution) tea.Cmd {
-	return func() tea.Msg { value, ok := <-execution.Updates; return updateMsg{value, ok} }
-}
-
-func (m model) assistantTextForCurrentRun(runID string) string {
-	baseID := fmt.Sprintf("assistant:%s:%d", runID, m.runGeneration)
-	var text strings.Builder
-	for _, entry := range m.conversation.entries {
-		if entry.kind == conversationAssistant && (entry.id == baseID || strings.HasPrefix(entry.id, baseID+":")) {
-			text.WriteString(entry.text)
-		}
-	}
-	return text.String()
 }
 
 // Update settles dimensions after every transition, including paste, completions
@@ -251,85 +209,20 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	return settled, cmd
 }
 
+func (m model) busy() bool {
+	return m.actionPending || m.navigation.pending() || m.run.opening || m.run.terminal != nil
+}
+
 func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
+	case sessionNavigationResult:
+		return m.updateSessionNavigation(msg)
+	case runOpened, runUpdateMsg, runControlMsg, taskSnapshotMsg, subagentSnapshotMsg, subagentTickMsg:
+		return m.updateRun(msg)
 	case completionsMsg:
 		m.receiveCompletions(msg)
 		m.resize()
 		return m, nil
-	case sessionsMsg:
-		m.actionPending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			m.status = summarizeError(msg.err.Error())
-			return m, m.composer.editor.Focus()
-		}
-		m.treeSelection = msg.tree
-		items := make([]list.Item, 0, len(msg.values))
-		for _, value := range msg.values {
-			items = append(items, sessionChoice{value})
-		}
-		if len(items) == 0 {
-			m.status = "No sessions are available for this workspace"
-			return m, m.composer.editor.Focus()
-		}
-		kind, title := "session-resume", "Resume a session"
-		if msg.tree {
-			kind, title = "session-tree", "Session branches and checkpoints"
-		}
-		if m.workspace != "" {
-			title += " · " + m.workspace
-		}
-		m.openSelector(title, items, m.modelDelegate())
-		m.overlay.selectionKind = kind
-		return m, nil
-	case sessionViewMsg:
-		m.actionPending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			m.status = summarizeError(msg.err.Error())
-			return m, m.composer.editor.Focus()
-		}
-		m.loadSessionView(msg.value)
-		switch msg.mode {
-		case "resume":
-			m.previous = msg.value.Summary.ID
-			m.retryPrevious = msg.value.Summary.State != "completed"
-			m.resume = app.Request{ID: msg.value.Summary.ID}
-			switch msg.value.Summary.State {
-			case "in_doubt":
-				m.retryPrevious = false
-				m.status = "Outcome uncertain · inspect and reconcile before resuming"
-			case "completed":
-				m.status = "Session ready · the next message continues from this checkpoint"
-			default:
-				m.status = "Resuming saved checkpoint · browsing does not replay completed effects"
-				m.actionPending = true
-				return m, m.start(app.Request{ID: msg.value.Summary.ID})
-			}
-		case "branch-ready":
-			m.previous = msg.value.Summary.ID
-			m.retryPrevious = true
-			m.resume = app.Request{ID: msg.value.Summary.ID}
-			m.status = "Branch ready · enter a message to continue from the selected checkpoint"
-			m.appendVisualEvent("branch:"+msg.value.Summary.ID, visualBranch, "Session branch", fmt.Sprintf("Created from checkpoint %d", msg.value.Summary.Checkpoint), "Ready")
-			m.refreshConversation()
-		default:
-			m.previous = ""
-			m.retryPrevious = false
-			m.resume = app.Request{}
-			m.status = fmt.Sprintf("Viewing %s · checkpoint %d", msg.value.Summary.SessionID, msg.value.Summary.Checkpoint)
-		}
-		return m, m.composer.editor.Focus()
-	case branchMsg:
-		m.actionPending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			m.status = summarizeError(msg.err.Error())
-			return m, m.composer.editor.Focus()
-		}
-		m.previous = msg.id
-		return m, m.loadSession(msg.id, 0, "branch-ready")
 	case modelCatalogMsg:
 		m.actionPending = false
 		m.status = "Ready"
@@ -386,7 +279,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.refreshConversation()
 		}
 		m.status = msg.message
-		if msg.key == "ui.activity" && m.stream != nil {
+		if msg.key == "ui.activity" && m.run.stream != nil {
 			m.status = "Running"
 		}
 		m.lastError = ""
@@ -446,6 +339,9 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case panelMsg:
 		m.actionPending = false
+		if msg.runGeneration != 0 && msg.runGeneration != m.run.generation {
+			return m, nil
+		}
 		m.refreshContext()
 		title := msg.title
 		if title == "" {
@@ -478,87 +374,8 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshConversation()
 		m.resize()
 		return m, m.composer.editor.Focus()
-	case sessionLifecycleMsg:
-		m.actionPending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			m.status = summarizeError(msg.err.Error())
-			return m, m.composer.editor.Focus()
-		}
-		m.clearConversation()
-		if msg.command == "/fork" {
-			m.previous = msg.id
-			m.resume = app.Request{ID: msg.id}
-			m.retryPrevious = true
-			return m, m.loadSession(msg.id, 0, "branch-ready")
-		}
-		m.status = "Started a new session"
-		return m, m.composer.editor.Focus()
-	case started:
-		m.actionPending = false
-		m.stream = msg.execution
-		m.todoTasks = nil
-		m.todoRunID = msg.execution.ID
-		m.subagents = nil
-		m.subagentRunID = msg.execution.ID
-		m.refreshContext()
-		m.text = ""
-		m.streamBuffer = &strings.Builder{}
-		m.lastSequence = 0
-		m.activity.Start()
-		m.conversation.activity = ""
-		m.lastError = ""
-		m.status = "Running"
-		m.runGeneration++
-		m.assistantSegment = 0
-		m.currentAssistantID = fmt.Sprintf("assistant:%s:%d", msg.execution.ID, m.runGeneration)
-		m.resize()
-		commands := []tea.Cmd{next(m.stream), m.animate()}
-		if cmd := m.loadTaskSnapshot(m.stream.ID); cmd != nil {
-			commands = append(commands, cmd)
-		}
-		if cmd := m.refreshSubagents(m.stream.ID); cmd != nil {
-			commands = append(commands, cmd)
-		}
-		return m, tea.Batch(commands...)
-	case taskSnapshotMsg:
-		if msg.runID != m.todoRunID || msg.generation != m.todoGeneration {
-			return m, nil
-		}
-		if msg.err == nil {
-			m.todoTasks = msg.snapshot.Tasks
-			m.resize()
-		}
-		return m, nil
-	case subagentSnapshotMsg:
-		if msg.runID != m.subagentRunID || msg.generation != m.subagentGeneration {
-			return m, nil
-		}
-		if msg.err == nil {
-			m.subagents = msg.items
-			m.resize()
-		}
-		if msg.err != nil || m.hasPendingSubagents() {
-			return m, m.scheduleSubagentTick()
-		}
-		return m, nil
-	case subagentTickMsg:
-		if msg.runID != m.subagentRunID || msg.generation != m.subagentGeneration {
-			return m, nil
-		}
-		reader, ok := m.service.(SubagentSnapshotReader)
-		if !ok {
-			return m, nil
-		}
-		return m, readSubagentSnapshot(m.ctx, reader, msg.runID, msg.generation)
 	case frameMsg:
 		return m.updateFrame(msg)
-	case actionError:
-		if msg.err != nil {
-			m.status = summarizeError(msg.err.Error())
-			m.lastError = msg.err.Error()
-		}
-		return m, nil
 	case clipboardImageMsg:
 		if msg.err != nil {
 			m.status = "Clipboard has no supported image"
@@ -575,145 +392,6 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = fmt.Sprintf("Image attached · %d · enter a message to send", len(m.pastedImages))
 		m.resize()
 		return m, nil
-	case followUpResult:
-		if msg.err != nil {
-			m.status = summarizeError(msg.err.Error())
-			m.lastError = msg.err.Error()
-			return m, nil
-		}
-		m.followUp = true
-		m.queuedMessages = append(m.queuedMessages, msg.text)
-		m.resize()
-		return m, nil
-	case updateMsg:
-		if !msg.open {
-			if m.stream != nil {
-				m.previous = m.stream.ID
-				m.retryPrevious = true
-				m.stream = nil
-				m.activity.Stop()
-				m.conversation.activity = ""
-				m.subagentGeneration++
-				m.subagents = nil
-				m.code = 130
-				m.status = "Execution interrupted; resume the saved run explicitly"
-			}
-			return m, nil
-		}
-		if msg.update.Event != nil {
-			event := msg.update.Event
-			if m.stream == nil {
-				return m, nil
-			}
-			if event.RunID != "" && event.RunID != m.stream.ID {
-				if event.ParentRunID == m.stream.ID {
-					m.openUserQuestion(event)
-					m.updateConversationEvent(event)
-				}
-				return m, next(m.stream)
-			}
-			if event.Sequence > 0 && event.Sequence <= m.lastSequence {
-				return m, next(m.stream)
-			}
-			m.lastSequence = event.Sequence
-			m.openUserQuestion(event)
-			m.updateConversationEvent(event)
-			commands := []tea.Cmd{next(m.stream)}
-			if event.RunID == m.stream.ID && m.isTaskToolCompletion(event) {
-				if cmd := m.loadTaskSnapshot(m.stream.ID); cmd != nil {
-					commands = append(commands, cmd)
-				}
-			}
-			if event.RunID == m.stream.ID && m.isSubagentToolCompletion(event) {
-				if cmd := m.refreshSubagents(m.stream.ID); cmd != nil {
-					commands = append(commands, cmd)
-				}
-			}
-			return m, tea.Batch(commands...)
-		}
-		if msg.update.Result != nil {
-			result := msg.update.Result
-			removePastedImages(m.activeImagePaths, m.workspaceRoot)
-			m.activeImagePaths = nil
-			m.stream = nil
-			m.subagentGeneration++
-			m.subagents = nil
-			m.activity.Stop()
-			m.conversation.activity = ""
-			if result.State != "" {
-				m.previous = result.ID
-				m.retryPrevious = result.Approval == nil && (result.State == "failed" && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
-			}
-			m.code = result.ExitCode
-			m.approval = result.Approval
-			m.resume = app.Request{ID: result.ID}
-			m.status = stateLabel(result.State)
-			m.runDetails = fmt.Sprintf("Run: %s\nState: %s\nCheckpoint: %d", result.ID, result.State, result.Checkpoint)
-			if result.State == "in_doubt" || result.ExitCode == 4 {
-				m.status = "Outcome uncertain · reconcile before retry"
-				m.runDetails += fmt.Sprintf("\n\nInspect with: opera sessions operations %s\nAfter observing the effect, reconcile with: opera reconcile %s <operation-key> <observed-result>", result.ID, result.ID)
-			}
-			text := m.text
-			if text == "" {
-				text = result.Text
-			}
-			ledgerText := m.assistantTextForCurrentRun(result.ID)
-			missingText := ""
-			if strings.HasPrefix(text, ledgerText) {
-				missingText = strings.TrimPrefix(text, ledgerText)
-			} else if ledgerText == "" {
-				missingText = text
-			}
-			m.text = ""
-			m.streamBuffer = nil
-			commands := []tea.Cmd{}
-			identity := fmt.Sprintf("%s:%d", result.ID, result.Checkpoint)
-			if m.conversation.commitCheckpoint(identity) {
-				if missingText != "" {
-					id := m.currentAssistantID
-					if id == "" {
-						id = fmt.Sprintf("assistant:%s:%d", result.ID, result.Checkpoint)
-					}
-					entry := m.entry(id, conversationEntry{id: id, kind: conversationAssistant, state: "Opera", intermediate: result.ExitCode != 0 || result.Approval != nil})
-					entry.text += missingText
-					entry.rendered = ""
-					entry.renderedWidth = 0
-					m.appendEntry(entry)
-				}
-				if msg.update.Error != nil {
-					m.appendEntry(conversationEntry{id: fmt.Sprintf("error:%s:%d", result.ID, result.Checkpoint), kind: conversationError, text: msg.update.Error.Error()})
-				}
-			}
-			if index, exists := m.conversation.entryIndexes[m.currentAssistantID]; exists && result.ExitCode == 0 && result.Approval == nil {
-				m.conversation.entries[index].awaitingClassification = false
-			}
-			if msg.update.Error != nil {
-				m.lastError = msg.update.Error.Error()
-				if result.ExitCode != 4 {
-					m.status = "Failed"
-				}
-			}
-
-			if m.approval != nil {
-				m.status = "Approval required"
-				m.appendEntry(conversationEntry{id: "approval:" + m.approval.ID, kind: conversationSystem, text: "Approval required for " + m.approval.Tool + ". Review the operation, then allow or deny it."})
-				if cmd := m.openApproval(m.approval); cmd != nil {
-					commands = append(commands, cmd)
-				}
-			}
-			m.resize()
-			if m.quitting {
-				return m, tea.Sequence(append(commands, tea.Quit)...)
-			}
-			if len(m.queuedMessages) == 0 {
-				m.followUp = false
-			} else if result.ExitCode == 0 {
-				m.commitQueuedMessages()
-				m.followUp = false
-				commands = append(commands, m.start(app.Request{ContinueFrom: m.previous}))
-			}
-			return m, tea.Sequence(commands...)
-		}
 	case tea.BackgroundColorMsg:
 		m.systemDark = msg.IsDark()
 		m.applyThemePreference()
@@ -788,11 +466,11 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.resize()
 					return m, m.composer.editor.Focus()
 				}
-				if m.stream != nil {
+				if m.run.stream != nil {
 					m.overlay.dismissPanel()
 					m.status = "Cancelling execution…"
 					m.composer.editor.Focus()
-					return m, func() tea.Msg { m.stream.Cancel(); return nil }
+					return m, m.run.cancelRun()
 				}
 				return m, tea.Quit
 			}
@@ -885,7 +563,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch {
 		case keyMatches(msg, keys.planMode):
-			if m.stream != nil || m.approval != nil {
+			if m.run.stream != nil || m.approval != nil {
 				m.status = "Resolve the active execution before changing modes"
 				return m, nil
 			}
@@ -932,28 +610,33 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.sizeEditor()
 			return m, nil
 		case keyMatches(msg, keys.cancel):
-			if m.stream != nil {
+			if m.navigation.readOnly && m.navigation.pending() {
+				m.navigation.stop()
+				m.status = "Session navigation cancelled"
+				return m, m.composer.editor.Focus()
+			}
+			if m.run.stream != nil {
 				m.status = "Cancelling execution…"
-				return m, func() tea.Msg { m.stream.Cancel(); return nil }
+				return m, m.run.cancelRun()
 			}
 			return m, nil
 		case keyMatches(msg, keys.quit):
-			if m.stream != nil {
+			if m.run.stream != nil {
 				m.status = "Cancelling execution…"
-				return m, func() tea.Msg { m.stream.Cancel(); return nil }
+				return m, m.run.cancelRun()
 			}
 			return m, tea.Quit
 		case keyMatches(msg, keys.exit):
 			if m.composer.editor.Value() == "" {
-				if m.stream != nil {
+				if m.run.stream != nil {
 					m.quitting = true
 					m.status = "Cancelling execution…"
-					return m, func() tea.Msg { m.stream.Cancel(); return nil }
+					return m, m.run.cancelRun()
 				}
 				return m, tea.Quit
 			}
 		case keyMatches(msg, keys.submit):
-			if m.actionPending {
+			if m.busy() {
 				return m, nil
 			}
 			text := strings.TrimSpace(m.composer.editor.Value())
@@ -974,7 +657,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.status = "Usage: !<bash command>"
 					return m, m.composer.editor.Focus()
 				}
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before running a shell command"
 					return m, m.composer.editor.Focus()
 				}
@@ -993,40 +676,15 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			if commandName == "/new" || commandName == "/clear" || commandName == "/fork" {
-				if text != commandName {
-					m.status = "Use the command without arguments"
-					return m, nil
-				}
-				if m.stream != nil || m.approval != nil || m.actionPending {
-					m.status = "Resolve the active action before changing sessions"
-					return m, nil
-				}
-				lifecycle, ok := m.service.(SessionLifecycle)
-				if !ok {
-					m.status = "Session commands are unavailable"
-					return m, nil
-				}
-				id := m.previous
-				if commandName == "/fork" && id == "" {
-					m.status = "There is no completed session to fork"
-					return m, nil
-				}
-				m.actionPending = true
-				if commandName == "/fork" {
-					m.status = "Summarizing the current session…"
-					return m, func() tea.Msg {
-						branch, err := lifecycle.ForkSession(m.ctx, id)
-						return sessionLifecycleMsg{command: commandName, id: branch, err: err}
-					}
-				}
-				return m, func() tea.Msg { return sessionLifecycleMsg{command: commandName, err: lifecycle.NewSession(m.ctx)} }
+				cmd := m.changeSession(text, commandName)
+				return m, cmd
 			}
 			if commandName == "/plan" {
 				if text != "/plan" {
 					m.status = "Use /plan to toggle planning mode"
 					return m, nil
 				}
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before changing modes"
 					return m, nil
 				}
@@ -1034,7 +692,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if commandName == "/mode" {
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before changing modes"
 					return m, nil
 				}
@@ -1057,18 +715,17 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.status = err.Error()
 					return m, nil
 				}
-				if m.stream != nil || m.approval != nil || m.actionPending || m.retryPrevious {
+				if m.run.stream != nil || m.approval != nil || m.actionPending || m.retryPrevious {
 					m.status = "Resolve or retry the previous execution before invoking an agent profile"
 					return m, nil
 				}
 				request := m.chatRequest(task)
 				request.AgentProfile = profile.ID
 				m.appendUser(task, "You")
-				m.actionPending = true
 				return m, m.start(request)
 			}
 			if commandName == "/login" {
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before signing in"
 					return m, nil
 				}
@@ -1080,7 +737,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if commandName == "/resume" || commandName == "/sessions" || commandName == "/tree" {
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before browsing saved sessions"
 					return m, nil
 				}
@@ -1095,31 +752,32 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if commandName == "/retry" {
-				if m.stream != nil || m.approval != nil || m.previous == "" || !m.retryPrevious {
+				if m.run.stream != nil || m.approval != nil || m.previous == "" || !m.retryPrevious {
 					m.status = "Retry requires a settled, retryable execution with no pending approval"
 					return m, nil
 				}
-				m.actionPending = true
 				return m, m.start(app.Request{ID: m.previous})
 			}
 			if commandName == "/usage" || commandName == "/compact" || commandName == "/tasks" || commandName == "/agents" {
-				if m.previous == "" && m.stream == nil {
+				if m.previous == "" && m.run.stream == nil {
 					m.status = "No session yet"
 					return m, nil
 				}
-				if m.stream != nil && commandName == "/compact" {
+				if m.run.stream != nil && commandName == "/compact" {
 					m.status = "Compaction requires idle execution"
 					return m, nil
 				}
 				if commander, ok := m.service.(Commander); ok {
 					m.actionPending = true
 					id := m.previous
-					if m.stream != nil {
-						id = m.stream.ID
+					var generation uint64
+					if m.run.stream != nil {
+						id = m.run.stream.RunID()
+						generation = m.run.generation
 					}
 					return m, func() tea.Msg {
 						v, e := commander.Command(m.ctx, commandName+" "+id)
-						return panelMsg{text: v, err: e, title: strings.TrimPrefix(commandName, "/")}
+						return panelMsg{text: v, err: e, title: strings.TrimPrefix(commandName, "/"), runGeneration: generation}
 					}
 				}
 			}
@@ -1137,7 +795,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if commandName == "/settings" && text == "/settings" || commandName == "/model" && text == "/model" || commandName == "/thinking" && text == "/thinking" || commandName == "/context" && text == "/context" {
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before changing settings"
 					return m, nil
 				}
@@ -1158,7 +816,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if commandName == "/tools" || commandName == "/mcp" || commandName == "/extensions" || commandName == "/memory" || commandName == "/help" || commandName == "/context" || commandName == "/model" || commandName == "/thinking" {
-				if m.stream != nil || m.approval != nil {
+				if m.run.stream != nil || m.approval != nil {
 					m.status = "Resolve the active execution before changing settings"
 					return m, nil
 				}
@@ -1182,7 +840,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, m.resolveApproval(text == "/approve")
 			}
-			if commandName == "/steer" && (m.stream == nil || len(strings.Fields(text)) < 2) {
+			if commandName == "/steer" && (m.run.stream == nil || len(strings.Fields(text)) < 2) {
 				m.status = "Steering requires an active execution and a message"
 				return m, nil
 			}
@@ -1193,15 +851,15 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				shown := "🖼 " + path + "\n" + prompt
-				if m.stream != nil {
+				if m.run.stream != nil {
 					imageService, supported := m.service.(ImageFollowUp)
 					if !supported {
 						m.status = "Image follow-up is unavailable"
 						return m, nil
 					}
-					return m, func() tea.Msg {
-						return followUpResult{text: shown, err: imageService.FollowUpWithImages(m.stream.ID, prompt, []string{path})}
-					}
+					return m, m.run.control(shown, func(id string) error {
+						return imageService.FollowUpWithImages(id, prompt, []string{path})
+					})
 				}
 				if m.approval != nil {
 					m.status = "Resolve the pending operation with /approve or /deny first"
@@ -1210,13 +868,14 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				request := m.chatRequest(prompt)
 				request.ImagePaths = []string{path}
 				m.appendUser(shown, "You")
-				m.actionPending = true
 				return m, m.start(request)
 			}
-			if strings.HasPrefix(text, "/steer ") && m.stream != nil {
-				return m, func() tea.Msg { return actionError{m.service.Steer(m.stream.ID, strings.TrimPrefix(text, "/steer "))} }
+			if strings.HasPrefix(text, "/steer ") && m.run.stream != nil {
+				return m, m.run.control("", func(id string) error {
+					return m.service.Steer(id, strings.TrimPrefix(text, "/steer "))
+				})
 			}
-			if m.stream != nil {
+			if m.run.stream != nil {
 				if len(m.pastedImages) > 0 {
 					imageService, supported := m.service.(ImageFollowUp)
 					if !supported {
@@ -1227,11 +886,11 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					m.activeImagePaths = append(m.activeImagePaths, paths...)
 					m.pastedImages = nil
 					shown := fmt.Sprintf("🖼 ×%d\n%s", len(paths), text)
-					return m, func() tea.Msg {
-						return followUpResult{text: shown, err: imageService.FollowUpWithImages(m.stream.ID, text, paths)}
-					}
+					return m, m.run.control(shown, func(id string) error {
+						return imageService.FollowUpWithImages(id, text, paths)
+					})
 				}
-				return m, func() tea.Msg { return followUpResult{text: text, err: m.service.FollowUp(m.stream.ID, text)} }
+				return m, m.run.control(text, func(id string) error { return m.service.FollowUp(id, text) })
 			}
 			if m.approval != nil {
 				m.status = "Resolve the pending operation with /approve or /deny first"
@@ -1246,7 +905,6 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				shown = fmt.Sprintf("🖼 ×%d\n%s", len(request.ImagePaths), text)
 			}
 			m.appendUser(shown, "You")
-			m.actionPending = true
 			return m, m.start(request)
 		}
 	}
@@ -1298,20 +956,6 @@ func (m *model) openModePicker() {
 	}
 	m.openSelector("Runtime mode", items, m.modelDelegate())
 	m.overlay.selectionKind = "agent-mode"
-}
-
-func (m *model) openSessionPicker(tree bool) tea.Cmd {
-	browser, ok := m.service.(SessionBrowser)
-	if !ok {
-		m.status = "Session navigation is unavailable in this chat"
-		return nil
-	}
-	m.actionPending = true
-	m.status = "Loading saved sessions…"
-	return func() tea.Msg {
-		values, err := browser.SessionChoices(m.ctx)
-		return sessionsMsg{values: values, err: err, tree: tree}
-	}
 }
 
 func (m *model) openSettingsPicker() tea.Cmd {
@@ -1429,120 +1073,6 @@ func (m *model) openMessagePicker() {
 	}
 	m.openSelector("Find a user message", items, m.modelDelegate())
 	m.overlay.selectionKind = "user-messages"
-}
-
-func (m *model) loadSessionView(view SessionView) {
-	m.selectedSession = &view.Summary
-	m.approval = nil
-	m.lastError = ""
-	m.runDetails = fmt.Sprintf("Session: %s\nRun: %s\nState: %s\nCheckpoint: %d", view.Summary.SessionID, view.Summary.ID, view.Summary.State, view.Summary.Checkpoint)
-	m.newConversationItems = false
-	m.conversation.resetLedger()
-	m.queuedMessages = nil
-	m.text = ""
-	m.streamBuffer = nil
-	m.currentAssistantID = ""
-	m.assistantSegment = 0
-	for _, message := range view.Messages {
-		kind, state := conversationAssistant, "Opera"
-		if message.Role == "You" {
-			kind, state = conversationUser, "You"
-		}
-		m.appendEntry(conversationEntry{id: message.ID, kind: kind, state: state, text: message.Text, intermediate: message.Intermediate})
-	}
-	if len(view.Messages) == 0 {
-		m.appendEntry(conversationEntry{id: "history-empty:" + view.Summary.ID, kind: conversationSystem, text: "No readable user or assistant messages are stored at this checkpoint."})
-	}
-	m.resize()
-	m.conversation.GotoBottom()
-}
-
-func (m *model) loadSession(id string, version uint64, mode string) tea.Cmd {
-	browser, ok := m.service.(SessionBrowser)
-	if !ok {
-		m.status = "Session navigation is unavailable in this chat"
-		return nil
-	}
-	m.overlay.selecting = false
-	m.actionPending = true
-	m.status = "Loading saved conversation…"
-	return func() tea.Msg {
-		view, err := browser.ReadSession(m.ctx, id, version)
-		return sessionViewMsg{value: view, err: err, mode: mode}
-	}
-}
-
-func (m *model) clearConversation() {
-	m.previous = ""
-	m.resume = app.Request{}
-	m.retryPrevious = false
-	m.stream = nil
-	m.approval = nil
-	m.lastError = ""
-	m.runDetails = ""
-	m.text = ""
-	m.streamBuffer = nil
-	m.conversation.resetLedger()
-	m.queuedMessages = nil
-	m.currentAssistantID = ""
-	m.assistantSegment = 0
-	m.lastSequence = 0
-	m.followUp = false
-	m.todoTasks = nil
-	m.todoRunID = ""
-	m.todoGeneration++
-	m.subagents = nil
-	m.subagentRunID = ""
-	m.subagentGeneration++
-	m.selectedSession = nil
-	m.overlay.dismissPanel()
-	m.overlay.panelTitle = ""
-	m.newConversationItems = false
-	m.composer.editor.Reset()
-	m.refreshContext()
-	m.resize()
-}
-
-func (m *model) openSessionActions(summary SessionSummary) {
-	m.selectedSession = &summary
-	items := []list.Item{
-		sessionActionChoice{key: "view", title: "View conversation history", description: "Read saved messages without resuming the run"},
-	}
-	if summary.State == "completed" {
-		items = append(items, sessionActionChoice{key: "continue", title: "Continue this session", description: "The next message starts from the selected completed checkpoint"})
-		items = append(items, sessionActionChoice{key: "branch-latest", title: fmt.Sprintf("Create branch from checkpoint %d", summary.Checkpoint), description: "Create a new durable session; the original history stays unchanged"})
-	} else if summary.State != "in_doubt" {
-		items = append(items, sessionActionChoice{key: "resume", title: "Resume saved checkpoint", description: "Resume run " + summary.ID + " using the existing recovery checks"})
-	} else {
-		items = append(items, sessionActionChoice{key: "resume", title: "Inspect recovery state", description: "Resume is blocked until uncertain operations are reconciled"})
-	}
-	if len(summary.Checkpoints) > 0 {
-		items = append(items, sessionActionChoice{key: "checkpoints", title: "Browse checkpoints", description: "Select a saved checkpoint to inspect or branch from"})
-	}
-	m.openSelector("Session · "+summary.Title, items, m.modelDelegate())
-	m.overlay.selectionKind = "session-actions"
-}
-
-func (m *model) openCheckpointPicker(summary SessionSummary) {
-	items := make([]list.Item, 0, len(summary.Checkpoints))
-	for _, version := range summary.Checkpoints {
-		items = append(items, checkpointChoice{SessionSummary: summary, Version: version})
-	}
-	if len(items) == 0 {
-		m.status = "No saved checkpoints are available for this run"
-		return
-	}
-	m.openSelector("Checkpoints · "+summary.SessionID, items, m.modelDelegate())
-	m.overlay.selectionKind = "checkpoint-list"
-}
-
-func (m *model) openBranchConfirmation(summary SessionSummary, version uint64) tea.Cmd {
-	m.selectedSession = &summary
-	m.selectedCheckpoint = version
-	form := huh.NewForm(huh.NewGroup(
-		huh.NewConfirm().Key("confirm").Title(fmt.Sprintf("Create a new branch from run %s at checkpoint %d?", summary.ID, version)).Description("This writes a new session record. The source session and its effects are not changed.").Affirmative("Create branch").Negative("Cancel"),
-	)).WithWidth(max(1, m.contentWidth()-4)).WithHeight(7).WithShowHelp(true).WithTheme(approvalTheme(m.dark))
-	return m.openForm("Create session branch", form, "branch-confirm", "", "")
 }
 
 func (m *model) openForm(title string, form *huh.Form, kind, keyName, value string) tea.Cmd {
@@ -1777,8 +1307,8 @@ func (m model) finishForm() (tea.Model, tea.Cmd) {
 	case "search-option":
 		return m, m.applySetting(keyName, form.GetString("value"))
 	case "branch-confirm":
-		if form.GetBool("confirm") && m.selectedSession != nil {
-			return m, m.branch(*m.selectedSession, m.selectedCheckpoint)
+		if form.GetBool("confirm") && m.navigation.selected != nil {
+			return m, m.branch(*m.navigation.selected, m.navigation.checkpoint)
 		}
 	}
 	return m, m.composer.editor.Focus()
@@ -1836,20 +1366,6 @@ func (m *model) applySetting(keyName, value string) tea.Cmd {
 	}
 }
 
-func (m *model) branch(summary SessionSummary, version uint64) tea.Cmd {
-	browser, ok := m.service.(SessionBrowser)
-	if !ok {
-		m.status = "Session branching is unavailable in this chat"
-		return nil
-	}
-	m.actionPending = true
-	m.status = fmt.Sprintf("Creating a branch from checkpoint %d…", version)
-	return func() tea.Msg {
-		id, err := browser.BranchSession(m.ctx, summary.ID, version)
-		return branchMsg{id: id, version: version, err: err}
-	}
-}
-
 func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 	item := m.overlay.selector.SelectedItem()
 	kind := m.overlay.selectionKind
@@ -1857,6 +1373,9 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 	m.overlay.modelMenu = false
 	m.overlay.selectionKind = ""
 	m.resize()
+	if cmd, handled := m.selectSession(item, kind); handled {
+		return m, cmd
+	}
 	switch selected := item.(type) {
 	case loginChoice:
 		return m, m.beginLogin(selected)
@@ -1917,36 +1436,7 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 				return modelSelectionMsg{err: err}
 			}
 		}
-	case sessionChoice:
-		if kind == "session-tree" {
-			m.openSessionActions(selected.SessionSummary)
-			return m, nil
-		}
-		return m, m.loadSession(selected.ID, 0, "resume")
 	case sessionActionChoice:
-		if kind == "session-actions" && m.selectedSession != nil {
-			summary := *m.selectedSession
-			switch selected.key {
-			case "view":
-				return m, m.loadSession(summary.ID, 0, "view")
-			case "continue", "resume":
-				return m, m.loadSession(summary.ID, 0, "resume")
-			case "branch-latest":
-				return m, m.openBranchConfirmation(summary, summary.Checkpoint)
-			case "checkpoints":
-				m.openCheckpointPicker(summary)
-				return m, nil
-			}
-		}
-		if kind == "checkpoint-actions" && m.selectedSession != nil {
-			summary := *m.selectedSession
-			switch selected.key {
-			case "checkpoint-view":
-				return m, m.loadSession(summary.ID, m.selectedCheckpoint, "view")
-			case "checkpoint-branch":
-				return m, m.openBranchConfirmation(summary, m.selectedCheckpoint)
-			}
-		}
 		if kind == "context-actions" {
 			if selected.key == "context-add" {
 				return m, m.openContextInput()
@@ -1959,16 +1449,6 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 			m.openWebSearchOptionsMenu()
 			return m, nil
 		}
-	case checkpointChoice:
-		m.selectedSession = &selected.SessionSummary
-		m.selectedCheckpoint = selected.Version
-		items := []list.Item{
-			sessionActionChoice{key: "checkpoint-view", title: "View this checkpoint", description: fmt.Sprintf("Read run %s at checkpoint %d without resuming", selected.ID, selected.Version)},
-			sessionActionChoice{key: "checkpoint-branch", title: "Create branch from this checkpoint", description: fmt.Sprintf("Create a new session based on run %s at checkpoint %d", selected.ID, selected.Version)},
-		}
-		m.openSelector(fmt.Sprintf("Checkpoint %d", selected.Version), items, m.modelDelegate())
-		m.overlay.selectionKind = "checkpoint-actions"
-		return m, nil
 	case messageChoice:
 		m.jumpToEntry(selected.index)
 		return m, m.composer.editor.Focus()
@@ -2021,12 +1501,15 @@ func approvalText(view *app.Approval) string {
 	return fmt.Sprintf("Tool: %s\nPath: %s\n\nArguments\n%s\n\nChanges\n%s\n\nAgent: %s\nTask: %s\nApproval: %s\n\nEsc back · /approve allow · /deny reject", view.Tool, view.Path, arguments, view.Diff, view.Agent, view.TaskID, view.ID)
 }
 
-func (m *model) openApproval(_ *app.Approval) tea.Cmd {
+func (m *model) openApproval() tea.Cmd {
 	m.approvalSelection = 0
 	m.approvalForm = nil
 	m.formKind = ""
 	m.overlay.dismissPanel()
 	m.resize()
+	if !m.overlay.selecting {
+		return m.composer.editor.Focus()
+	}
 	return nil
 }
 
@@ -2094,7 +1577,6 @@ func (m *model) resolveApproval(allow bool) tea.Cmd {
 	m.approvalForm = nil
 	m.overlay.dismissPanel()
 	m.formKind = ""
-	m.actionPending = true
 	if allow {
 		m.status = "Approval accepted · resuming operation"
 	} else {

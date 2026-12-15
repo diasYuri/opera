@@ -30,10 +30,10 @@ type compactionArchive struct {
 func (s *Service) Compact(ctx context.Context, id string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := s.register(id, cancel, ctx, true); err != nil {
+	if err := s.register(id, cancel, ctx, "compaction"); err != nil {
 		return err
 	}
-	defer s.unregister(id, true)
+	defer s.unregister(id, nil)
 	view, err := s.checkpointForCompaction(ctx, id)
 	if err != nil {
 		return err
@@ -216,9 +216,12 @@ func (s *Service) finishCompactionArchive(ctx context.Context, key string, archi
 	return nil
 }
 
-func (s *Service) checkpointForCompaction(ctx context.Context, id string) (Inspection, error) {
-	view, err := s.Inspect(ctx, id)
+func (s *Service) checkpointForCompaction(ctx context.Context, id string) (sessionCheckpoint, error) {
+	view, err := s.readCheckpoint(ctx, id)
 	if err != nil {
+		return view, err
+	}
+	if err := s.ensureSessionIndexed(ctx, id, view); err != nil {
 		return view, err
 	}
 	if view.Snapshot.Status != agent.RunCompleted || view.Metadata.ParentID != "" {
@@ -243,7 +246,7 @@ func (s *Service) waitForCompactionLane(ctx context.Context, session string) err
 }
 
 // A summary fork may use compatible coverage from the source checkpoint.
-func (s *Service) summarizeCheckpoint(ctx context.Context, id string) (Inspection, summarizer.Context, compaction.Result, error) {
+func (s *Service) summarizeCheckpoint(ctx context.Context, id string) (sessionCheckpoint, summarizer.Context, compaction.Result, error) {
 	view, err := s.checkpointForCompaction(ctx, id)
 	if err != nil {
 		return view, summarizer.Context{}, compaction.Result{}, err
@@ -266,7 +269,7 @@ func (s *Service) summarizeCheckpoint(ctx context.Context, id string) (Inspectio
 	return view, memory, compacted, err
 }
 
-func (s *Service) summarizeSnapshot(ctx context.Context, view Inspection, memory summarizer.Context) (compaction.Result, error) {
+func (s *Service) summarizeSnapshot(ctx context.Context, view sessionCheckpoint, memory summarizer.Context) (compaction.Result, error) {
 	raw := view.Snapshot.Agent.Transcript
 	if len(raw) < 2 {
 		if len(raw) == 1 {
@@ -309,4 +312,25 @@ func (s *Service) summarizeSnapshot(ctx context.Context, view Inspection, memory
 		}
 	}
 	return compaction.Result{Applied: true, Messages: messages, ArchivedMessages: raw, Metadata: meta}, nil
+}
+
+type limitedSummarizer struct {
+	service *Service
+	id      string
+	base    compaction.Summarizer
+}
+
+func (p limitedSummarizer) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	request.Options.RunID = p.id
+	request.Options.TurnID = "compaction"
+	estimated := providers.EstimateTokens(request.Context)
+	if estimated > int64(p.service.MaxTokens) {
+		return nil, errors.New("compaction input exceeds context budget")
+	}
+	if p.service.Work != nil {
+		if err := p.service.Work.Charge(ctx, p.id, estimated+request.Options.MaxTokens); err != nil {
+			return nil, err
+		}
+	}
+	return p.base.Stream(ctx, request)
 }

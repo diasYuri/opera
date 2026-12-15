@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -154,4 +155,47 @@ func readApprovalFile(ctx context.Context, read ApprovalFileReader, workspace, p
 		return "", nil, fmt.Errorf("approval file reader is unavailable")
 	}
 	return read(ctx, workspace, path)
+}
+
+// authorizeResume either grants the current operation or saves the refreshed
+// approval and returns an awaiting-approval outcome.
+func (s *Service) authorizeResume(ctx context.Context, request Request, state agent.Snapshot, metadata Metadata, result *Result) (*policy.ApprovalResolution, *Approval, bool, error) {
+	if state.Agent.PendingApproval == nil {
+		if request.Approve != "" || request.Deny != "" {
+			result.ExitCode = 2
+			return nil, nil, true, errors.New("run has no pending approval")
+		}
+		return nil, nil, false, nil
+	}
+	view, err := approvalFor(ctx, s.Workspace, s.Mode, state.Agent.PendingApproval, s.ReadApprovalFile)
+	if err != nil {
+		result.ExitCode = 1
+		return nil, nil, true, err
+	}
+	decision := request.Approve
+	if decision == "" {
+		decision = request.Deny
+	}
+	if decision != "" && metadata.Pending != nil && decision == metadata.Pending.ID && view != nil && decision == view.ID {
+		return approvedRequest(view, request.Deny != ""), view, false, nil
+	}
+	id := result.ID
+	if view != nil {
+		view.Agent = id
+		view.TaskID = metadata.TaskID
+	}
+	metadata.Pending = view
+	if err := s.saveMetadata(ctx, id, metadata); err != nil {
+		result.ExitCode = 1
+		return nil, nil, true, err
+	}
+	result.State = "awaiting_approval"
+	result.ExitCode = 3
+	result.Approval = view
+	result.Checkpoint = state.Version
+	if err := s.index(ctx, id, metadata, *result); err != nil {
+		*result = Result{ID: id, ExitCode: 1}
+		return nil, nil, true, err
+	}
+	return nil, nil, true, nil
 }

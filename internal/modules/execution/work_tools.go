@@ -65,7 +65,7 @@ func (w *Work) Register(registry *tools.Registry) error {
 			switch name {
 			case "subagent_spawn":
 				w.Service.activeMu.Lock()
-				root := w.Service.contexts[req.RunID]
+				root := w.Service.active[req.RunID].ctx
 				w.Service.activeMu.Unlock()
 				if root == nil {
 					return tools.ToolResponse{}, errors.New("parent execution is not active")

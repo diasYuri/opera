@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/credentials"
 	"github.com/diasYuri/opera/internal/adapters/platform"
@@ -73,6 +74,31 @@ func TestChatLoginRegistryAndSelection(t *testing.T) {
 	}
 	if cfg.String("provider") != "openai-compatible" {
 		t.Fatal("session mutated caller's configuration")
+	}
+}
+
+func TestChatSubscriptionLoginReachesAuthorizationOnFirstRun(t *testing.T) {
+	cfg := sessionConfig(t)
+	store := &fixtureKeyring{values: map[string]string{}}
+	s := newChatSession(App{OpenStore: func(kind, directory string) (credentials.Store, error) {
+		return store, nil
+	}}, cfg, core.Options{}, nil)
+	s.openBrowser = nil
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stopAtAuthorization := errors.New("stop before external authorization")
+	err := s.Login(ctx, "openai", func(notice execution.LoginNotice) error {
+		if notice.Prompt != nil {
+			notice.Prompt.Response <- "chatgpt"
+			return nil
+		}
+		if notice.URL == "" {
+			t.Fatal("ChatGPT login did not provide an authorization URL")
+		}
+		return stopAtAuthorization
+	})
+	if !errors.Is(err, stopAtAuthorization) {
+		t.Fatalf("ChatGPT login failed before publishing the authorization URL: %v", err)
 	}
 }
 

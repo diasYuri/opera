@@ -116,7 +116,7 @@ func TestLoginErrorsAndBusyStates(t *testing.T) {
 		t.Run(busy, func(t *testing.T) {
 			m := newModel(context.Background(), &loginExecutor{}, execution.Request{}, true)
 			if busy == "execution" {
-				m.stream = &execution.Execution{}
+				m.run.stream = testRunStream{}
 			} else {
 				m.approval = &execution.Approval{ID: "approval"}
 			}

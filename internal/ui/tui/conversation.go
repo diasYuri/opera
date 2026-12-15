@@ -368,10 +368,10 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 func (m *model) advanceAssistantSegment(event *execution.Event) {
 	m.assistantSegment++
 	runID := event.RunID
-	if runID == "" && m.stream != nil {
-		runID = m.stream.ID
+	if runID == "" && m.run.stream != nil {
+		runID = m.run.stream.RunID()
 	}
-	m.currentAssistantID = fmt.Sprintf("assistant:%s:%d:%d", runID, m.runGeneration, m.assistantSegment)
+	m.currentAssistantID = fmt.Sprintf("assistant:%s:%d:%d", runID, m.run.generation, m.assistantSegment)
 }
 
 func (m *model) markAssistantCommentary() {

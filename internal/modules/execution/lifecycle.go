@@ -2,56 +2,67 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+
+	"github.com/diasYuri/y/pkg/agent"
 )
 
-func (s *Service) register(id string, cancel context.CancelFunc, ctx context.Context, exclusive bool) error {
+type activeOperation struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	exclusive bool
+}
+
+func (s *Service) register(id string, cancel context.CancelFunc, ctx context.Context, exclusiveAction string) error {
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
 	if s.closed {
 		return errors.New("execution service is closed")
 	}
+	exclusive := exclusiveAction != ""
+	if exclusive && (s.reconfiguring || len(s.active) > 0) {
+		return errors.New(exclusiveAction + " requires idle execution")
+	}
 	if s.reconfiguring {
 		return errors.New("execution service is applying a composition change")
 	}
-	if exclusive {
-		if len(s.active) > 0 {
-			return errors.New("compaction requires idle execution")
-		}
-		s.reconfiguring = true
-	}
-	if s.active == nil {
-		s.active = map[string]context.CancelFunc{}
-	}
-	if s.active[id] != nil {
+	if _, ok := s.active[id]; ok {
 		return errors.New("run is already active")
 	}
-	if s.contexts == nil {
-		s.contexts = map[string]context.Context{}
+	if s.active == nil {
+		s.active = make(map[string]activeOperation)
 	}
-	s.contexts[id] = ctx
-	s.active[id] = cancel
+	s.active[id] = activeOperation{ctx: ctx, cancel: cancel, exclusive: exclusive}
+	if exclusive {
+		s.reconfiguring = true
+	}
 	s.activeWG.Add(1)
 	return nil
 }
-func (s *Service) unregister(id string, exclusive bool) {
+
+func (s *Service) unregister(id string, settled chan struct{}) {
 	s.activeMu.Lock()
-	delete(s.active, id)
-	delete(s.contexts, id)
-	if exclusive {
+	if s.active[id].exclusive {
 		s.reconfiguring = false
+	}
+	delete(s.active, id)
+	if settled != nil {
+		close(settled)
 	}
 	s.activeMu.Unlock()
 	s.activeWG.Done()
 }
 
-// Close drains complete application executions (including metadata writes and
-// blocked event consumers) before dependent runners, providers and stores close.
+// Close drains complete application executions and stops managed observers before dependent runners, providers and stores close.
 func (s *Service) Close(ctx context.Context) error {
 	s.activeMu.Lock()
 	s.closed = true
-	for _, cancel := range s.active {
-		cancel()
+	if s.stopObservers != nil {
+		s.stopObservers()
+	}
+	for _, operation := range s.active {
+		operation.cancel()
 	}
 	s.activeMu.Unlock()
 	var backstageDone <-chan struct{}
@@ -77,6 +88,17 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 	}
 	return workErr
+}
+
+// CancelRun cancels an admitted run in this execution service by ID.
+func (s *Service) CancelRun(id string) error {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if operation, ok := s.active[id]; ok && !operation.exclusive {
+		operation.cancel()
+		return nil
+	}
+	return agent.ErrRunNotActive
 }
 
 func (s *Service) Active() bool {
@@ -106,4 +128,31 @@ func (s *Service) AtReconfigurationPoint(ctx context.Context, exceptRun string, 
 		return err
 	}
 	return apply()
+}
+
+func (s *Service) CheckReconfiguration(ctx context.Context, exceptRun string) error {
+	s.activeMu.Lock()
+	count := len(s.active)
+	_, own := s.active[exceptRun]
+	s.activeMu.Unlock()
+	if count != 0 && (count > 1 || !own) {
+		return errors.New("reconfiguration requires an idle execution safe point")
+	}
+	documents, err := s.Records.List(ctx, "sessions")
+	if err != nil {
+		return err
+	}
+	for _, doc := range documents {
+		if doc.Key == exceptRun {
+			continue
+		}
+		var entry SessionEntry
+		if err := json.Unmarshal(doc.Data, &entry); err != nil {
+			return err
+		}
+		if entry.State == "waiting_approval" || entry.State == "awaiting_approval" || entry.State == "waiting_children" {
+			return errors.New("resolve pending approvals before changing extension generations")
+		}
+	}
+	return nil
 }

@@ -179,7 +179,13 @@ func (s *chatSession) runProviderAuthentication(ctx context.Context, action stri
 	if err != nil {
 		return err
 	}
-	io := providercatalog.AuthIO{Store: store, Reference: s.cfg.String("credential_ref"), Accessible: s.cfg.Bool("ui.accessible"), Now: time.Now}
+	io := providercatalog.AuthIO{
+		Store:         store,
+		Reference:     s.cfg.String("credential_ref"),
+		CredentialDir: s.cfg.Paths.Credentials,
+		Accessible:    s.cfg.Bool("ui.accessible"),
+		Now:           time.Now,
+	}
 	io.Prompt = func(promptCtx context.Context, p providercatalog.LoginPrompt) (string, error) {
 		options := make([]execution.LoginOption, len(p.Options))
 		for i, v := range p.Options {
@@ -979,6 +985,17 @@ func uniqueVersions(versions []uint64) []uint64 {
 	}
 	return out
 }
+
+// OpenRun adapts the foreground stream for Bubble Tea. Start retains the
+// interactive events, including child output and transient user questions.
+func (s *chatSession) OpenRun(ctx context.Context, request execution.Request) ui.RunStream {
+	return foregroundRun{s.Start(ctx, request)}
+}
+
+type foregroundRun struct{ *execution.Execution }
+
+func (r foregroundRun) RunID() string                                  { return r.ID }
+func (r foregroundRun) Events(context.Context) <-chan execution.Update { return r.Updates }
 
 func (s *chatSession) Start(ctx context.Context, request execution.Request) *execution.Execution {
 	s.mu.Lock()

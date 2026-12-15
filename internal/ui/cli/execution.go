@@ -16,6 +16,14 @@ import (
 	ui "github.com/diasYuri/opera/internal/ui/tui"
 )
 
+func (a App) providerRuntimeOptions(cfg config.Resolved) core.Options {
+	return core.Options{ProviderCatalog: a.ProviderCatalog, Credential: a.credentialLookup(cfg)}
+}
+
+func openInspection(ctx context.Context, cfg config.Resolved) (*core.Runtime, error) {
+	return core.Open(ctx, cfg, core.Options{Profile: core.ProfileInspection})
+}
+
 func (a App) execution(command string, opts options, cfg config.Resolved, jsonl bool) (code int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -71,7 +79,14 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 	if err != nil {
 		return a.fail(2, err, jsonl)
 	}
-	harnessOpts := core.Options{ProviderCatalog: a.ProviderCatalog, ResponseFormat: format, Management: opts.management, Offline: opts.offline, Secret: a.extensionSecret(cfg), Thinking: cfg.String("thinking"), ContextPaths: opts.attachments, ResumeID: request.ID, Credential: a.credentialLookup(cfg)}
+	harnessOpts := a.providerRuntimeOptions(cfg)
+	harnessOpts.ResponseFormat = format
+	harnessOpts.Management = opts.management
+	harnessOpts.Offline = opts.offline
+	harnessOpts.Secret = a.extensionSecret(cfg)
+	harnessOpts.Thinking = cfg.String("thinking")
+	harnessOpts.ContextPaths = opts.attachments
+	harnessOpts.ResumeID = request.ID
 	if command == "chat" && !jsonl {
 		return a.interactiveChat(ctx, cfg, harnessOpts, request)
 	}

@@ -47,7 +47,7 @@ func (m *model) refreshSubagents(runID string) tea.Cmd {
 	m.subagentGeneration++
 	generation := m.subagentGeneration
 	m.subagentRunID = runID
-	return readSubagentSnapshot(m.ctx, reader, runID, generation)
+	return readSubagentSnapshot(m.run.ctx, reader, runID, generation)
 }
 
 func readSubagentSnapshot(ctx context.Context, reader SubagentSnapshotReader, runID string, generation uint64) tea.Cmd {
@@ -85,7 +85,7 @@ func (m model) isSubagentToolCompletion(event *execution.Event) bool {
 }
 
 func (m model) subagentListHeight() int {
-	if m.stream == nil {
+	if m.run.stream == nil {
 		return 0
 	}
 	count := 0
@@ -106,7 +106,7 @@ func (m model) subagentListHeight() int {
 }
 
 func (m model) subagentListView() string {
-	if m.stream == nil {
+	if m.run.stream == nil {
 		return ""
 	}
 	running := make([]SubagentItem, 0, len(m.subagents))

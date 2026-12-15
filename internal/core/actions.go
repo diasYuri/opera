@@ -21,6 +21,12 @@ func (r *Runtime) SessionInfo() (workspace, provider, model string) {
 func (r *Runtime) Start(ctx context.Context, req execution.Request) *execution.Execution {
 	return r.Service.Start(ctx, req)
 }
+func (r *Runtime) StartRun(scope context.Context, req execution.Request) (*execution.ManagedRun, error) {
+	return r.Service.StartRun(scope, req)
+}
+
+func (r *Runtime) CancelRun(id string) error { return r.Service.CancelRun(id) }
+
 func (r *Runtime) FollowUp(id, text string) error { return r.Service.FollowUp(id, text) }
 func (r *Runtime) FollowUpWithImages(id, text string, paths []string) error {
 	return r.Service.FollowUpWithImages(id, text, paths)

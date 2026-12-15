@@ -170,7 +170,7 @@ func (m model) attachmentPreviewView() string {
 }
 
 func (m model) attachmentInlineAllowed() bool {
-	if m.width < 48 || m.height-m.queuedStackHeight() < 26 || m.stream != nil {
+	if m.width < 48 || m.height-m.queuedStackHeight() < 26 || m.run.stream != nil {
 		return false
 	}
 	for _, item := range m.attachments[:min(3, len(m.attachments))] {

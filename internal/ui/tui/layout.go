@@ -26,7 +26,10 @@ func newModel(ctx context.Context, service Executor, initial execution.Request, 
 	editor.KeyMap.InsertNewline = keys.newline
 	editor.Focus()
 	cwd, _ := os.Getwd()
-	m := model{ctx: ctx, service: service, composer: composerModel{editor: editor}, conversation: newConversationModel(), spinner: spinner.New(spinner.WithSpinner(spinner.Line)), keys: keys, workspace: filepath.Base(cwd), workspaceRoot: cwd, noMotion: noMotion, dark: true, systemDark: true, themeMode: "system", status: "Ready", resume: initial, runtimeMode: execution.RuntimeModeDefault, width: 80, height: 24, actionPending: initial.ID != "" || initial.Prompt != ""}
+	m := model{ctx: ctx, service: service, composer: composerModel{editor: editor}, conversation: newConversationModel(), spinner: spinner.New(spinner.WithSpinner(spinner.Line)), keys: keys, workspace: filepath.Base(cwd), workspaceRoot: cwd, noMotion: noMotion, dark: true, systemDark: true, themeMode: "system", status: "Ready", resume: initial, runtimeMode: execution.RuntimeModeDefault, width: 80, height: 24}
+	if initial.ID != "" || initial.Prompt != "" {
+		m.run.prepare(ctx)
+	}
 	if initial.RuntimeMode != "" {
 		m.runtimeMode = initial.RuntimeMode
 	}
@@ -202,7 +205,7 @@ func (m model) animate() tea.Cmd {
 }
 
 func (m model) updateFrame(msg frameMsg) (tea.Model, tea.Cmd) {
-	if m.noMotion || m.stream == nil && m.login == nil || !m.activity.Frame(msg.generation) {
+	if m.noMotion || m.run.stream == nil && m.login == nil || !m.activity.Frame(msg.generation) {
 		return m, nil
 	}
 	m.spinner, _ = m.spinner.Update(m.spinner.Tick())
@@ -238,7 +241,7 @@ func (m model) statusLine() string {
 	} else if m.lastError != "" {
 		style = t.error
 	}
-	if m.stream != nil {
+	if m.run.stream != nil {
 		style = t.accent
 		showActivity := m.status == "Running" && m.question == nil && m.lastError == ""
 		if showActivity && m.conversation.display == "auto" && m.conversation.activity != "" {
@@ -260,7 +263,7 @@ func (m model) statusLine() string {
 			status = m.spinner.View() + " " + status
 		}
 	}
-	if m.actionPending && m.login == nil && (status == "" || status == "Ready") {
+	if m.busy() && m.login == nil && (status == "" || status == "Ready") {
 		status = "Starting…"
 	}
 	return style.Render(ansi.Truncate(status, m.contentWidth(), "…"))
@@ -290,7 +293,7 @@ func (m model) helpLine() string {
 		}
 		return enter + " send a new request · /details error"
 	}
-	if m.stream != nil {
+	if m.run.stream != nil {
 		line := enter + " queue · Esc cancel · " + activity
 		if m.width >= 76 {
 			line += " · " + details + " details · /steer guide"
@@ -390,7 +393,7 @@ func (m model) defaultFixedParts() []string {
 	if widgets := m.extensionWidgets(); widgets != "" {
 		parts = append(parts, widgets)
 	}
-	if m.stream != nil || m.actionPending || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
+	if m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
 		parts = append(parts, m.statusLine())
 	}
 	if queued := m.queuedStackView(); queued != "" {
@@ -444,7 +447,7 @@ func (m model) View() tea.View {
 		if content := m.conversation.View(); content != "" {
 			parts = append(parts, content)
 		}
-		if m.stream != nil || m.actionPending || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
+		if m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
 			parts = append(parts, m.statusLine())
 		}
 		composer := lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, true, false).BorderForeground(t.border.GetForeground())

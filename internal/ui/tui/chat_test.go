@@ -26,7 +26,7 @@ func TestFullscreenKeepsCompletedConversationAndStaysBounded(t *testing.T) {
 		t.Fatal("resize reprinted unbounded content")
 	}
 	result := execution.Result{ID: "run", Text: "SCROLLBACK_ONLY_MARKER", State: "completed"}
-	next, command := m.Update(updateMsg{update: execution.Update{Result: &result}, open: true})
+	next, command := m.terminalUpdate(execution.Update{Result: &result})
 	m = next.(model)
 	if m.text != "" || command != nil || len(m.conversation.entries) != 1 || m.conversation.entries[0].text != streamText {
 		t.Fatal("completed assistant message was not retained in the conversation viewport ledger")
@@ -36,7 +36,7 @@ func TestFullscreenKeepsCompletedConversationAndStaysBounded(t *testing.T) {
 func TestChatSubmissionAfterFailureResumesActualRun(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	failed := &execution.Result{ID: "failed-run", State: "failed", Checkpoint: 3, ExitCode: 1}
-	next, _ := m.Update(updateMsg{open: true, update: execution.Update{Result: failed, Error: errors.New("request rejected")}})
+	next, _ := m.terminalUpdate(execution.Update{Result: failed, Error: errors.New("request rejected")})
 	m = next.(model)
 	request := m.chatRequest("try again")
 	if request.ID != "failed-run" || request.ContinueFrom != "" || request.Prompt != "try again" {
@@ -44,12 +44,12 @@ func TestChatSubmissionAfterFailureResumesActualRun(t *testing.T) {
 	}
 	// A validation error has no durable checkpoint. It must not replace the
 	// last resumable run with a freshly generated, nonexistent run ID.
-	next, _ = m.Update(updateMsg{open: true, update: execution.Update{Result: &execution.Result{ID: "not-persisted", ExitCode: 1}, Error: errors.New("validation failed")}})
+	next, _ = m.terminalUpdate(execution.Update{Result: &execution.Result{ID: "not-persisted", ExitCode: 1}, Error: errors.New("validation failed")})
 	m = next.(model)
 	if m.chatRequest("retry").ID != "failed-run" {
 		t.Fatal("validation error lost the resumable run")
 	}
-	next, _ = m.Update(updateMsg{open: true, update: execution.Update{Result: &execution.Result{ID: "failed-run", State: "completed", Checkpoint: 4}}})
+	next, _ = m.terminalUpdate(execution.Update{Result: &execution.Result{ID: "failed-run", State: "completed", Checkpoint: 4}})
 	m = next.(model)
 	request = m.chatRequest("next question")
 	if request.ID != "" || request.ContinueFrom != "failed-run" {
@@ -62,9 +62,9 @@ type requestCaptureExecutor struct {
 	request execution.Request
 }
 
-func (e *requestCaptureExecutor) Start(_ context.Context, request execution.Request) *execution.Execution {
+func (e *requestCaptureExecutor) OpenRun(_ context.Context, request execution.Request) RunStream {
 	e.request = request
-	return &execution.Execution{ID: "review-run"}
+	return testRunStream{id: "review-run"}
 }
 
 func TestReviewCommandSelectsProfileWithoutChangingRuntimeMode(t *testing.T) {
@@ -91,9 +91,9 @@ func TestCtrlCCancelsExecutionAndWaitsForCancelledResult(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	updates := make(chan execution.Update, 1)
-	executionStream := execution.NewExecution("cancel-run", updates, cancel)
+	executionStream := testRunStream{id: "cancel-run", events: updates, cancel: cancel}
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	m.stream = executionStream
+	m.run.stream = executionStream
 	m.status = "Running"
 
 	nextModel, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
@@ -107,14 +107,14 @@ func TestCtrlCCancelsExecutionAndWaitsForCancelledResult(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("execution cancel function was not called")
 	}
-	if m.stream == nil || m.status != "Cancelling execution…" {
+	if m.run.stream == nil || m.status != "Cancelling execution…" {
 		t.Fatal("UI settled before the executor returned its cancellation result")
 	}
 
-	update := execution.Update{Result: &execution.Result{ID: executionStream.ID, State: "cancelled", ExitCode: 130}}
-	nextModel, _ = m.Update(updateMsg{open: true, update: update})
+	update := execution.Update{Result: &execution.Result{ID: executionStream.RunID(), State: "cancelled", ExitCode: 130}}
+	nextModel, _ = m.terminalUpdate(update)
 	m = nextModel.(model)
-	if m.stream != nil || m.status != "Cancelled · /retry to resume" || !m.retryPrevious {
+	if m.run.stream != nil || m.status != "Cancelled · /retry to resume" || !m.retryPrevious {
 		t.Fatalf("cancelled result did not restore the resumable chat state: status=%q retry=%v", m.status, m.retryPrevious)
 	}
 }
@@ -296,7 +296,7 @@ func TestPasteHistoryAndCheckpointCommitIdentity(t *testing.T) {
 	m := model{composer: composerModel{editor: editor}, width: 60, height: 16}
 	next, _ := m.Update(tea.PasteMsg{Content: "first\n/approve\n界"})
 	m = next.(model)
-	if m.stream != nil || !strings.Contains(m.composer.editor.Value(), "/approve") {
+	if m.run.stream != nil || !strings.Contains(m.composer.editor.Value(), "/approve") {
 		t.Fatal("paste executed or lost text")
 	}
 	m.composer.history = []string{"old", "new"}
@@ -308,13 +308,13 @@ func TestPasteHistoryAndCheckpointCommitIdentity(t *testing.T) {
 	}
 	for _, checkpoint := range []uint64{1, 2} {
 		result := execution.Result{ID: "same-run", Checkpoint: checkpoint, Text: "block"}
-		next, _ = m.Update(updateMsg{update: execution.Update{Result: &result}, open: true})
+		next, _ = m.terminalUpdate(execution.Update{Result: &result})
 		m = next.(model)
 	}
 	if len(m.conversation.committed) != 2 {
 		t.Fatal("approval continuation suppressed a later response")
 	}
-	next, _ = m.Update(updateMsg{update: execution.Update{Result: &execution.Result{ID: "same-run", Checkpoint: 2, Text: "block"}}, open: true})
+	next, _ = m.terminalUpdate(execution.Update{Result: &execution.Result{ID: "same-run", Checkpoint: 2, Text: "block"}})
 	m = next.(model)
 	if len(m.conversation.committed) != 2 {
 		t.Fatal("replay duplicated checkpoint identity")

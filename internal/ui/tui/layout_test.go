@@ -23,7 +23,7 @@ func TestLayoutFitsTerminalAcrossStates(t *testing.T) {
 				m.sizeEditor()
 				switch state {
 				case "streaming":
-					m.stream = &execution.Execution{ID: "run"}
+					m.run.stream = testRunStream{id: "run"}
 					m.text = strings.Repeat("Unicode 界🙂 long stream\n", 1000)
 					m.status = "Running"
 				case "error":
@@ -65,8 +65,8 @@ func TestErrorSummaryKeepsDiagnosticsAndCommitsOnce(t *testing.T) {
 	raw := "openai: network error: POST https://api.openai.com/v1/responses: 404 Not Found {\"message\":\"The model `gpt` does not exist\",\"code\":\"model_not_found\"}"
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	result := &execution.Result{ID: "failed-run", Checkpoint: 2, State: "failed", ExitCode: 1}
-	update := updateMsg{open: true, update: execution.Update{Result: result, Error: errors.New(raw)}}
-	updated, cmd := m.Update(update)
+	update := execution.Update{Result: result, Error: errors.New(raw)}
+	updated, cmd := m.terminalUpdate(update)
 	m = updated.(model)
 	if cmd != nil || m.lastError != raw {
 		t.Fatal("conversation error was not retained or diagnostics are missing")
@@ -74,7 +74,7 @@ func TestErrorSummaryKeepsDiagnosticsAndCommitsOnce(t *testing.T) {
 	if strings.Contains(m.View().Content, "POST") || !strings.Contains(m.errorBlock(raw), "Model unavailable") {
 		t.Fatal("raw transport error leaked into primary UI")
 	}
-	updated, duplicate := m.Update(update)
+	updated, duplicate := m.terminalUpdate(update)
 	m = updated.(model)
 	if duplicate != nil {
 		t.Fatal("replayed result duplicated the error block")
@@ -113,7 +113,7 @@ func TestActivityStopsAtIdleAndWithNoMotion(t *testing.T) {
 		t.Fatal("idle cursor scheduled a blink timer")
 	}
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, false)
-	m.stream = &execution.Execution{ID: "run"}
+	m.run.stream = testRunStream{id: "run"}
 	m.activity.generation = 7
 	m.activity.target = 1
 	updated, cmd := m.Update(frameMsg{7})
@@ -131,7 +131,7 @@ func TestActivityStopsAtIdleAndWithNoMotion(t *testing.T) {
 		t.Fatal("no-motion scheduled animation")
 	}
 	m.noMotion = false
-	m.stream = nil
+	m.run.stream = nil
 	_, cmd = m.Update(frameMsg{7})
 	if cmd != nil {
 		t.Fatal("idle scheduled animation")
@@ -150,7 +150,7 @@ func TestComposerGrowsForPasteAndShrinksAfterSend(t *testing.T) {
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(model)
-	if m.composer.editor.Height() != 1 || !m.actionPending {
+	if m.composer.editor.Height() != 1 || !m.run.opening {
 		t.Fatal("send did not reset composer")
 	}
 }
@@ -220,8 +220,7 @@ func TestComposerStaysPinnedWhileHistoryScrolls(t *testing.T) {
 func TestAssistantOutputAfterToolStaysAfterTool(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	updated, _ := m.Update(started{execution: &execution.Execution{ID: "run-1"}})
-	m = updated.(model)
+	m = m.withTestRun("run-1")
 	if len(m.conversation.entries) != 0 {
 		t.Fatal("execution start inserted an empty assistant item before any output")
 	}

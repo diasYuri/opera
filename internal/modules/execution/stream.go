@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/diasYuri/opera/internal/modules/context"
+	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 )
 
@@ -49,26 +51,78 @@ func (s *Service) Start(root context.Context, request Request) *Execution {
 	go func() {
 		defer close(updates)
 		defer cancel()
-		result, err := s.Execute(ctx, request, func(event Event) error {
+		result, err := s.executeForeground(ctx, request, func(runCtx context.Context, event Event) error {
 			select {
 			case updates <- Update{Event: &event}:
 				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-runCtx.Done():
+				return runCtx.Err()
 			}
 		})
 		terminal := Update{Result: &result, Error: err}
 		select {
 		case updates <- terminal:
+			return
 		default:
+		}
+		if result.ExitCode == 130 || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// An abandoned foreground consumer cannot hold a canceled run open.
+			// If needed, evict one buffered update to publish its terminal result.
 			select {
-			case updates <- terminal:
-			case <-ctx.Done():
-			case <-root.Done():
+			case <-updates:
+			default:
 			}
+			updates <- terminal
+			return
+		}
+		select {
+		case updates <- terminal:
+		case <-ctx.Done():
 		}
 	}()
 	return execution
+}
+
+// foregroundEvents preserves reception order across a run and its descendants.
+func (s *Service) foregroundEvents(ctx context.Context, cancel context.CancelFunc, id, sessionID string, emit func(Event) error) (func() error, func()) {
+	if emit == nil {
+		return func() error { return nil }, func() {}
+	}
+	var mu sync.Mutex
+	var streamErr error
+	unsubscribe := s.Runner.Subscribe(func(envelope agent.EventEnvelope) {
+		parent := ""
+		if envelope.RunID != id {
+			if s.Work == nil || !s.Work.Descendant(ctx, envelope.RunID, id) {
+				return
+			}
+			parent = id
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if streamErr == nil {
+			streamErr = emit(executionEvent(envelope, parent, sessionID))
+			if streamErr != nil {
+				cancel()
+			}
+		}
+	})
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return streamErr
+	}, unsubscribe
+}
+
+func executionEvent(envelope agent.EventEnvelope, parent, sessionID string) Event {
+	var payload struct {
+		Text string `json:"text_delta"`
+		Tool struct {
+			Name string `json:"name"`
+		} `json:"tool_call"`
+	}
+	_ = json.Unmarshal(envelope.Payload, &payload)
+	return Event{ParentRunID: parent, SchemaVersion: 1, Type: string(envelope.Type), RunID: envelope.RunID, SessionID: sessionID, Sequence: envelope.Sequence, Timestamp: envelope.Timestamp, Text: payload.Text, Tool: payload.Tool.Name, Data: envelope.Payload}
 }
 
 type Control struct {

@@ -54,6 +54,32 @@ marcado como não configurado. O diagnóstico pode ler os arquivos de
 configuração e verificar o PATH. Ele não abre o banco, resolve credenciais,
 inicia ferramentas ou consulta endpoints.
 
+## Execução e observação de runs
+
+A CLI opera em foreground. No chat, o adaptador usa `execution.Service.Start`
+para preservar a ordem de entrega dos eventos do run e de seus descendentes,
+incluindo eventos transitórios usados em perguntas interativas. A TUI recebe
+um `RunStream` com identidade, atualizações e cancelamento explícito. Cada
+observação tem contexto e geração próprios, inclusive em retomadas do mesmo ID.
+
+Em Go, `execution.Service.StartRun(scope, request)` vincula a execução ao
+escopo do chamador. `ManagedRun.Observe(ctx, after)` acompanha eventos duráveis
+após o cursor exclusivo, identificado por ID do run e sequência. `Wait(ctx)`
+aguarda o resultado.
+Encerrar a observação ou a espera preserva a execução. `CancelRun(id)`
+solicita o cancelamento do run. Runs filhos têm cursores próprios.
+
+Um futuro host de background poderá possuir o escopo enquanto o cliente se
+reconecta pelo cursor. A adoção em daemon depende de definir ownership do
+workspace, admissão e controle de jobs e recuperação após reinício. Aprovações
+continuam vinculadas à operação e casos `in_doubt` exigem reconciliação explícita.
+
+Novos `RuntimeMode`s podem orquestrar fases sobre o runner público do Y,
+registrando uma estratégia e definindo sua identidade e recuperação. Mudanças
+no ciclo interno dos turns exigem um contrato no SDK Y e sua publicação antes
+da integração no Opera. A decisão sobre perfis e modos permanece no
+[ADR 010](adr/010-agent-profiles-and-runtime-modes.md).
+
 ## Inventário e ownership
 
 | Capacidade | Owner e dependências | Seleção e lifecycle | Confiança |

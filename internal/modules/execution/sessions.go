@@ -2,23 +2,18 @@ package execution
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"github.com/diasYuri/opera/internal/modules/accounting"
-	"github.com/diasYuri/opera/internal/modules/context"
-	"github.com/diasYuri/opera/internal/modules/records"
-	"github.com/diasYuri/opera/internal/modules/summarizer"
-	"github.com/diasYuri/y/pkg/agent"
-	"github.com/diasYuri/y/pkg/agent/compaction"
-	ycontext "github.com/diasYuri/y/pkg/context"
-	"github.com/diasYuri/y/pkg/policy"
-	"github.com/diasYuri/y/pkg/providers"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/diasYuri/opera/internal/modules/accounting"
+	"github.com/diasYuri/opera/internal/modules/context"
+	"github.com/diasYuri/opera/internal/modules/records"
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/policy"
 )
 
 type SessionEntry struct {
@@ -55,7 +50,7 @@ func (s *Service) Sessions(ctx context.Context, offset, limit int) ([]SessionEnt
 		}
 		if entry.State == "running" || entry.State == "queued" {
 			s.activeMu.Lock()
-			active := s.active[entry.ID] != nil
+			_, active := s.active[entry.ID]
 			s.activeMu.Unlock()
 			if !active {
 				entry.State = "interrupted"
@@ -120,15 +115,43 @@ type Inspection struct {
 	Children        []Child                 `json:"children"`
 }
 
+func (s *Service) workspaceMetadata(ctx context.Context, id string) (Metadata, error) {
+	metadata, err := s.Metadata(ctx, id)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if metadata.Workspace != s.Workspace {
+		return Metadata{}, errors.New("session belongs to another workspace")
+	}
+	return metadata, nil
+}
+
+func (s *Service) readCheckpoint(ctx context.Context, id string) (sessionCheckpoint, error) {
+	var view sessionCheckpoint
+	var err error
+	view.Metadata, err = s.workspaceMetadata(ctx, id)
+	if err != nil {
+		return view, err
+	}
+	view.Snapshot, err = s.Store.Load(ctx, id)
+	if err != nil {
+		return view, err
+	}
+	view.Operations, err = s.Store.Operations(ctx, id)
+	return view, err
+}
+
+type sessionCheckpoint struct {
+	Metadata   Metadata
+	Snapshot   agent.Snapshot
+	Operations []agent.OperationRecord
+}
+
 func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
-	var out Inspection
-	out.SchemaVersion = 1
-	m, err := s.Metadata(ctx, id)
+	out := Inspection{SchemaVersion: 1}
+	m, err := s.workspaceMetadata(ctx, id)
 	if err != nil {
 		return out, err
-	}
-	if m.Workspace != s.Workspace {
-		return out, errors.New("session belongs to another workspace")
 	}
 	out.Metadata = m
 	decisions, err := s.Records.List(ctx, "decisions")
@@ -202,15 +225,17 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 			return out, err
 		}
 	}
-	if _, err := s.Records.Get(ctx, "sessions", id); errors.Is(err, sql.ErrNoRows) {
-		if err := s.index(ctx, id, m, Result{State: string(out.Snapshot.Status), Checkpoint: out.Snapshot.Version}); err != nil {
-			return out, err
-		}
-	} else if err != nil {
-		return out, err
-	}
-	return out, nil
+	return out, s.ensureSessionIndexed(ctx, id, sessionCheckpoint{Metadata: m, Snapshot: out.Snapshot})
 }
+
+func (s *Service) ensureSessionIndexed(ctx context.Context, id string, checkpoint sessionCheckpoint) error {
+	if _, err := s.Records.Get(ctx, "sessions", id); errors.Is(err, sql.ErrNoRows) {
+		return s.index(ctx, id, checkpoint.Metadata, Result{State: string(checkpoint.Snapshot.Status), Checkpoint: checkpoint.Snapshot.Version})
+	} else {
+		return err
+	}
+}
+
 func (s *Service) Export(ctx context.Context, id string) (json.RawMessage, error) {
 	value, err := s.Inspect(ctx, id)
 	if err != nil {
@@ -227,149 +252,6 @@ func (s *Service) Export(ctx context.Context, id string) (json.RawMessage, error
 	scrub(redacted)
 	return json.Marshal(redacted)
 }
-func (s *Service) Fork(ctx context.Context, id string, version uint64) (string, error) {
-	if s.Active() {
-		return "", errors.New("branch requires idle execution")
-	}
-	view, err := s.Inspect(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if version != 0 && version != view.Snapshot.Version {
-		doc, e := s.Records.Get(ctx, "boundaries", fmt.Sprintf("%s:%d", id, version))
-		if e != nil {
-			return "", errors.New("checkpoint version is unavailable")
-		}
-		var boundary Boundary
-		if err := json.Unmarshal(doc.Data, &boundary); err != nil {
-			return "", err
-		}
-		if boundary.Snapshot.RunID != id || boundary.Snapshot.Version != version {
-			return "", errors.New("historical checkpoint is inconsistent")
-		}
-		view.Snapshot = boundary.Snapshot
-		view.Metadata = boundary.Metadata
-		view.Tasks = boundary.Tasks
-	}
-	if view.Snapshot.Status != agent.RunCompleted {
-		return "", errors.New("branch requires a completed checkpoint; resolve pending or uncertain operations first")
-	}
-	for _, op := range view.Operations {
-		if op.State == agent.OperationPending {
-			return "", agent.ErrOperationInDoubt
-		}
-	}
-	child := rand.Text()
-	state := agent.NewSnapshot(child, view.Snapshot.Agent)
-	state.SessionID = child
-	state.WorkspaceID = s.Workspace
-	state.Status = agent.RunRecoverable
-	state.Agent.RunID = child
-	state.Agent.SessionID = child
-	state.Agent.ContextRequest = ycontext.Request{}
-	state.Agent.RunNonce = ""
-	state.Agent.RuntimeViewInstanceID = ""
-	state.Agent.State = agent.StateIdle
-	state.Agent.PendingApproval = nil
-	state.Agent.FollowUpQueue = nil
-	state.Agent.PendingSteering = nil
-	state.Agent.IdempotencyKey = ""
-	state.Agent.PolicyIdentity = policy.Identity{}
-	state.Agent.AuthorizationExpiresAt = time.Time{}
-	state.Agent.PolicyVersion = ""
-	state.Agent.RecoverableErrMsg = ""
-	state.IdempotencyKey = ""
-	m := view.Metadata
-	m.SessionID = child
-	m.ParentID = ""
-	m.Origin = id
-	m.OriginVersion = view.Snapshot.Version
-	m.ContinuedFrom = ""
-	m.Pending = nil
-	if err := s.saveMetadata(ctx, child, m); err != nil {
-		return "", err
-	}
-	if err := s.Store.Save(ctx, child, 0, state); err != nil {
-		return "", err
-	}
-	if s.Work != nil {
-		if err := s.Records.Put(ctx, "tasks", child, view.Tasks); err != nil {
-			return "", err
-		}
-	}
-	state, err = s.Store.Load(ctx, child)
-	if err != nil {
-		return "", err
-	}
-	if s.SessionMemory != nil {
-		s.materializeContext(ctx, child)
-	}
-	return child, s.index(ctx, child, m, Result{State: "branched", Checkpoint: state.Version})
-}
-
-// ForkSummary creates a new session from a compacted copy of a completed run.
-// The source checkpoint is left untouched.
-func (s *Service) ForkSummary(ctx context.Context, id string) (string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if err := s.register(id, cancel, ctx, true); err != nil {
-		return "", err
-	}
-	defer s.unregister(id, true)
-	view, memory, compacted, err := s.summarizeCheckpoint(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if !compacted.Applied {
-		return "", errors.New("session could not be summarized")
-	}
-
-	child := rand.Text()
-	state := agent.NewSnapshot(child, view.Snapshot.Agent)
-	state.SessionID = child
-	state.WorkspaceID = s.Workspace
-	state.Status = agent.RunRecoverable
-	state.Agent.RunID = child
-	state.Agent.SessionID = child
-	state.Agent.Transcript = compacted.Messages
-	state.Agent.ContextRequest = ycontext.Request{}
-	state.Agent.RunNonce = ""
-	state.Agent.RuntimeViewInstanceID = ""
-	state.Agent.State = agent.StateIdle
-	state.Agent.PendingApproval = nil
-	state.Agent.FollowUpQueue = nil
-	state.Agent.PendingSteering = nil
-	state.Agent.IdempotencyKey = ""
-	state.Agent.PolicyIdentity = policy.Identity{}
-	state.Agent.AuthorizationExpiresAt = time.Time{}
-	state.Agent.PolicyVersion = ""
-	state.Agent.RecoverableErrMsg = ""
-	state.IdempotencyKey = ""
-	metadata := view.Metadata
-	metadata.SessionID = child
-	metadata.ParentID = ""
-	metadata.Origin = id
-	metadata.OriginVersion = view.Snapshot.Version
-	metadata.ContinuedFrom = ""
-	metadata.Pending = nil
-	if err := s.saveMetadata(ctx, child, metadata); err != nil {
-		return "", err
-	}
-	if err := s.Store.Save(ctx, child, 0, state); err != nil {
-		return "", err
-	}
-	memory = summarizer.Context{Markdown: memory.Markdown}
-	if err := s.SessionMemory.Commit(ctx, child, memory); err != nil {
-		return "", err
-	}
-	s.materializeContext(ctx, child)
-	state, err = s.Store.Load(ctx, child)
-	if err != nil {
-		return "", err
-	}
-	return child, s.index(ctx, child, metadata, Result{State: "branched", Checkpoint: state.Version})
-}
-
 func scrub(value any) {
 	switch v := value.(type) {
 	case map[string]any:
@@ -389,52 +271,4 @@ func scrub(value any) {
 			}
 		}
 	}
-}
-
-type limitedSummarizer struct {
-	service *Service
-	id      string
-	base    compaction.Summarizer
-}
-
-func (p limitedSummarizer) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
-	request.Options.RunID = p.id
-	request.Options.TurnID = "compaction"
-	estimated := providers.EstimateTokens(request.Context)
-	if estimated > int64(p.service.MaxTokens) {
-		return nil, errors.New("compaction input exceeds context budget")
-	}
-	if p.service.Work != nil {
-		if err := p.service.Work.Charge(ctx, p.id, estimated+request.Options.MaxTokens); err != nil {
-			return nil, err
-		}
-	}
-	return p.base.Stream(ctx, request)
-}
-
-func (s *Service) CheckReconfiguration(ctx context.Context, exceptRun string) error {
-	s.activeMu.Lock()
-	count := len(s.active)
-	_, own := s.active[exceptRun]
-	s.activeMu.Unlock()
-	if count != 0 && (count > 1 || !own) {
-		return errors.New("reconfiguration requires an idle execution safe point")
-	}
-	documents, err := s.Records.List(ctx, "sessions")
-	if err != nil {
-		return err
-	}
-	for _, doc := range documents {
-		if doc.Key == exceptRun {
-			continue
-		}
-		var entry SessionEntry
-		if err := json.Unmarshal(doc.Data, &entry); err != nil {
-			return err
-		}
-		if entry.State == "waiting_approval" || entry.State == "awaiting_approval" || entry.State == "waiting_children" {
-			return errors.New("resolve pending approvals before changing extension generations")
-		}
-	}
-	return nil
 }

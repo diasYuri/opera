@@ -171,12 +171,11 @@ func (m model) updateQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool)
 			m.resize()
 		}
 	case "esc":
-		if m.stream != nil {
-			m.stream.Cancel()
-			m.status = "Interrupting execution…"
-		}
 		m.question = nil
-		m.resize()
+		if m.run.stream != nil {
+			m.status = "Interrupting execution…"
+			return m, m.run.cancelRun(), true
+		}
 	case "ctrl+c", "ctrl+d":
 		return m, nil, false
 	default:

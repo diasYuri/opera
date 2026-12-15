@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/diasYuri/opera/internal/core"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 )
 
@@ -25,7 +24,7 @@ func (a App) usage(opts options, cfg config.Resolved, jsonl bool) (code int) {
 		return a.fail(2, errors.New("usage: opera usage [workspace|session <id>|run <id>|agent <id>|turn <run-id> <turn-id>]"), jsonl)
 	}
 	ctx := context.Background()
-	r, err := core.Open(ctx, cfg, core.Options{Profile: core.ProfileInspection})
+	r, err := openInspection(ctx, cfg)
 	if err != nil {
 		return a.fail(1, err, jsonl)
 	}

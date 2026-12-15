@@ -106,3 +106,52 @@ func AvailableRuntimeModes() []RuntimeMode {
 	}
 	return modes
 }
+
+// selectStrategy resolves the orchestration before effects can enter the runner.
+func (s *Service) selectStrategy(mode RuntimeMode) (RuntimeModeOrchestrator, error) {
+	strategy, configured := s.Orchestrators[mode.Orchestration]
+	if configured {
+		if strategy == nil {
+			return nil, errors.New("runtime mode has no configured strategy: " + mode.ID)
+		}
+		return strategy, nil
+	}
+	switch mode.Orchestration {
+	case OrchestrationStandard, OrchestrationPlanOnly:
+		return RuntimeModeOrchestratorFunc(func(ctx context.Context, runner Runner, request agent.RunRequest) (agent.RunResponse, error) {
+			return runner.Run(ctx, request)
+		}), nil
+	default:
+		return nil, errors.New("unknown orchestration strategy: " + string(mode.Orchestration))
+	}
+}
+
+func (s *Service) resolveStrategy(request Request, metadata Metadata) (RuntimeMode, AgentProfile, RuntimeModeOrchestrator, error) {
+	modeID := request.RuntimeMode
+	if metadata.RuntimeMode != "" {
+		modeID = metadata.RuntimeMode
+	}
+	mode, err := ResolveRuntimeMode(modeID)
+	if err != nil {
+		return RuntimeMode{}, AgentProfile{}, nil, err
+	}
+	profileID := request.AgentProfile
+	if metadata.AgentProfile != "" {
+		profileID = metadata.AgentProfile
+	}
+	profile, err := ResolveAgentProfile(profileID)
+	if err != nil {
+		return RuntimeMode{}, AgentProfile{}, nil, err
+	}
+	if metadata.ProfileDigest != "" && metadata.ProfileDigest != profile.Digest() {
+		return RuntimeMode{}, AgentProfile{}, nil, errors.New("agent profile differs from checkpoint; restore the original profile before resume")
+	}
+	if metadata.RuntimeModeDigest != "" && metadata.RuntimeModeDigest != mode.Digest() {
+		return RuntimeMode{}, AgentProfile{}, nil, errors.New("runtime mode differs from checkpoint; restore the original runtime mode before resume")
+	}
+	strategy, err := s.selectStrategy(mode)
+	if err != nil {
+		return RuntimeMode{}, AgentProfile{}, nil, err
+	}
+	return mode, profile, strategy, nil
+}

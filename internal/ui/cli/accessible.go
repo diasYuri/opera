@@ -17,7 +17,9 @@ import (
 // Accessible chat is append-only and keeps input/control responsive while the
 // same application execution streams. It never enters raw mode or redraws.
 func (a App) accessibleChat(ctx context.Context, activityDisplay string, r interface {
-	ui.Executor
+	Start(context.Context, execution.Request) *execution.Execution
+	FollowUp(string, string) error
+	Steer(string, string) error
 	ui.Commander
 }) int {
 	ctx, cancel := context.WithCancel(ctx)

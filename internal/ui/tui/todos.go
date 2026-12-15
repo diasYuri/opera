@@ -47,7 +47,7 @@ func (m *model) loadTaskSnapshot(runID string) tea.Cmd {
 	}
 	m.todoGeneration++
 	generation := m.todoGeneration
-	ctx := m.ctx
+	ctx := m.run.ctx
 	return func() tea.Msg {
 		snapshot, err := reader.TaskSnapshot(ctx, runID)
 		return taskSnapshotMsg{runID: runID, generation: generation, snapshot: snapshot, err: err}
@@ -70,7 +70,7 @@ func (m model) todoListHeight() int {
 }
 
 func (m model) todoLines() []string {
-	if m.stream == nil || len(m.todoTasks) == 0 {
+	if m.run.stream == nil || len(m.todoTasks) == 0 {
 		return nil
 	}
 	t := m.theme()

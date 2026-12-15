@@ -14,8 +14,7 @@ import (
 func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	startedModel, _ := m.Update(started{execution: &execution.Execution{ID: "run"}})
-	m = startedModel.(model)
+	m = m.withTestRun("run")
 	m.conversation.display = "auto"
 	send := func(kind, text, payload string) {
 		m.updateConversationEvent(&execution.Event{RunID: "run", Type: kind, Text: text, Data: []byte(payload)})
@@ -80,15 +79,14 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 
 func TestCompactActivityPreservesApprovalsErrorsAndStopsAnimation(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, false)
-	startedModel, _ := m.Update(started{execution: &execution.Execution{ID: "run"}})
-	m = startedModel.(model)
+	m = m.withTestRun("run")
 	m.conversation.display = "hidden"
 	m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_delta", Text: "Before approval"})
 	m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_completed", Data: []byte(`{"message":{"role":"assistant","tool_calls":[{}]}}`)})
 	frame := frameMsg{m.activity.generation}
-	finished, _ := m.Update(updateMsg{open: true, update: execution.Update{
+	finished, _ := m.terminalUpdate(execution.Update{
 		Result: &execution.Result{ID: "run", State: "awaiting_approval", ExitCode: 3, Approval: &execution.Approval{ID: "approval", Tool: "edit"}},
-	}})
+	})
 	m = finished.(model)
 	if got := m.renderConversation(); !strings.Contains(got, "Approval required for edit") || strings.Contains(got, "Before approval") {
 		t.Fatalf("approval history = %q", got)
@@ -96,10 +94,10 @@ func TestCompactActivityPreservesApprovalsErrorsAndStopsAnimation(t *testing.T) 
 	if _, cmd := m.Update(frame); cmd != nil {
 		t.Fatal("settled run scheduled an additional frame")
 	}
-	failed, _ := m.Update(updateMsg{open: true, update: execution.Update{
+	failed, _ := m.terminalUpdate(execution.Update{
 		Result: &execution.Result{ID: "run", State: "failed", ExitCode: 1, Checkpoint: 2},
 		Error:  errors.New("provider unavailable"),
-	}})
+	})
 	if got := failed.(model).renderConversation(); !strings.Contains(got, "provider unavailable") {
 		t.Fatalf("run error missing from %q", got)
 	}
@@ -139,7 +137,7 @@ func TestActivitySelectorRestoresFocusAndSavesSelection(t *testing.T) {
 		t.Fatal("save did not apply the selected mode and restore focus")
 	}
 	m.width = 16
-	m.stream = &execution.Execution{ID: "run"}
+	m.run.stream = testRunStream{id: "run"}
 	m.status = "Running"
 	m.conversation.activity = strings.Repeat("界🙂", 30)
 	if got := m.statusLine(); ansi.StringWidth(got) > m.contentWidth() || strings.ContainsRune(got, '\n') {
