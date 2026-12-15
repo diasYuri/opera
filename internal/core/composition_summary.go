@@ -45,10 +45,14 @@ func DescribeComposition(cfg config.Resolved, opts Options) (CompositionSummary,
 	return plan.Summary, nil
 }
 
-func summarizeComposition(profile ProfileID, descriptors []component.Descriptor, catalog *ComponentCatalog, input ComponentBuildInput) CompositionSummary {
+func summarizeComposition(profile ProfileID, descriptors []component.Descriptor, registrations []ComponentRegistration, input ComponentBuildInput) CompositionSummary {
+	entries := make(map[ComponentID]ComponentRegistration, len(registrations))
+	for _, registration := range registrations {
+		entries[registration.ID] = registration
+	}
 	out := CompositionSummary{Profile: profile}
 	for _, descriptor := range descriptors {
-		entry := catalog.entries[ComponentID(descriptor.ID)]
+		entry := entries[ComponentID(descriptor.ID)]
 		item := SelectedComponent{
 			ID: descriptor.ID, Slot: entry.Slot, Version: descriptor.Version,
 			Provides: descriptor.Provides, Requires: descriptor.Requires, Bindings: descriptor.Requirements,
@@ -72,23 +76,23 @@ func summarizeComposition(profile ProfileID, descriptors []component.Descriptor,
 	out.Search = input.search.id
 	provider := input.Config.String("provider")
 	switch {
-	case input.Options.ResumeID != "":
+	case input.options.ResumeID != "":
 		out.Provider, out.Search = "deferred-to-checkpoint", "deferred-to-checkpoint"
-	case input.Options.Management:
+	case input.options.Management:
 		out.Provider = "opera-admin"
-	case input.Options.ProviderFactory != nil:
+	case input.options.ProviderFactory != nil:
 		out.Provider = "provided"
-	case input.Options.ProviderCatalog.Has(provider) && providerDiagnosticID.MatchString(provider):
+	case input.options.ProviderCatalog.Has(provider) && providerDiagnosticID.MatchString(provider):
 		out.Provider = provider
 	default:
 		out.Provider = "unconfigured"
 	}
-	for _, id := range input.Options.ProviderCatalog.IDs() {
+	for _, id := range input.options.ProviderCatalog.IDs() {
 		if providerDiagnosticID.MatchString(id) {
 			out.ProviderIDs = append(out.ProviderIDs, id)
 		}
 	}
-	for _, entry := range webSearchEntries(input.Options.ProviderCatalog) {
+	for _, entry := range webSearchEntries(input.options.ProviderCatalog) {
 		if providerDiagnosticID.MatchString(entry.ID) {
 			out.SearchProviders = append(out.SearchProviders, entry.ID)
 		}

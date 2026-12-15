@@ -56,5 +56,8 @@ func selectRuntimeProfile(opts Options) (runtimeProfile, error) {
 		}
 		profile.components[index].id = replacement
 	}
+	for _, id := range opts.IncludeComponents {
+		profile.components = append(profile.components, componentSelection{id: id})
+	}
 	return profile, nil
 }

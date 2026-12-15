@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
 	contextdata "github.com/diasYuri/opera/internal/modules/context"
@@ -12,17 +13,16 @@ import (
 	"github.com/diasYuri/y/pkg/component"
 	"github.com/diasYuri/y/pkg/providers"
 	yruntime "github.com/diasYuri/y/pkg/runtime"
-	"time"
 )
 
-func (b *compositionBuilder) runner() component.Definition {
-	return componentDefinition("runner", "durable-runner", []component.ServiceRef{component.Reference(b.keys.runner)}, []component.ServiceRef{component.Reference(b.keys.settings), component.Reference(yruntime.ProviderKey), component.Reference(yruntime.ToolRegistryKey), component.Reference(b.keys.store), component.Reference(b.keys.state), component.Reference(b.keys.extensions)}, func(ctx context.Context, scope *component.Scope) error {
-		settings, err := component.Require(scope, b.keys.settings)
+func runnerDefinition(keys compositionKeys) component.Definition {
+	return componentDefinition("runner", "durable-runner", []component.ServiceRef{component.Reference(keys.runner)}, []component.ServiceRef{component.Reference(keys.settings), component.Reference(yruntime.ProviderKey), component.Reference(yruntime.ToolRegistryKey), component.Reference(keys.store), component.Reference(keys.state), component.Reference(keys.extensions)}, func(ctx context.Context, scope *component.Scope) error {
+		settings, err := component.Require(scope, keys.settings)
 		if err != nil {
 			return err
 		}
 		cfg, opts := settings.cfg, settings.opts
-		state, err := component.Require(scope, b.keys.state)
+		state, err := component.Require(scope, keys.state)
 		if err != nil {
 			return err
 		}
@@ -35,18 +35,15 @@ func (b *compositionBuilder) runner() component.Definition {
 		if !ok || providerAdapter == nil {
 			return errors.New("configured provider does not implement providers.Provider")
 		}
-		if !opts.Management {
-			state.service.ModelInfo = opts.ProviderCatalog.KnownModel(cfg.String("provider"), cfg.String("model"))
-		}
 		registry, err := component.Require(scope, yruntime.ToolRegistryKey)
 		if err != nil {
 			return err
 		}
-		store, err := component.Require(scope, b.keys.store)
+		store, err := component.Require(scope, keys.store)
 		if err != nil {
 			return err
 		}
-		extensions, err := component.Require(scope, b.keys.extensions)
+		extensions, err := component.Require(scope, keys.extensions)
 		if err != nil {
 			return err
 		}
@@ -55,8 +52,7 @@ func (b *compositionBuilder) runner() component.Definition {
 			return err
 		}
 		state.service.SummaryTimeout = timeout
-		state.service.WaitForContext = opts.Profile == ProfileHeadless
-		options := []agent.RunnerOption{agent.WithRunnerStateStore(store), agent.WithRunnerEventStore(store), agent.WithRunnerTranscriptStore(store), agent.WithRunnerOperationStore(store), agent.WithRunnerAgentOptions(append(extensions.AgentOptions(), work.AgentOption(), agent.WithMaxTurns(64), agent.WithMaxRetries(0), agent.WithToolTimeout(timeout), agent.WithStreamDefaults(providers.StreamOptions{Timeout: timeout, MaxTokens: 4096, Reasoning: ai.ThinkingLevel(opts.Thinking), ThinkingBudgets: defaultThinkingBudgets(), ResponseFormat: opts.ResponseFormat}), agent.WithBeforeRequest(func(ctx context.Context, request *providers.StreamRequest) (*agent.HookedResponse, error) {
+		beforeRequest := func(ctx context.Context, request *providers.StreamRequest) (*agent.HookedResponse, error) {
 			if request.Options.ResponseFormat != nil {
 				if err := providers.ValidateStructuredOutputRequest(*request, providerAdapter.ID(), providerAdapter.Capabilities(request.Model.ID)); err != nil {
 					return nil, err
@@ -77,7 +73,25 @@ func (b *compositionBuilder) runner() component.Definition {
 				return nil, err
 			}
 			return nil, nil
-		}))...)}
+		}
+		agentOptions := append(extensions.AgentOptions(),
+			work.AgentOption(),
+			agent.WithMaxTurns(64),
+			agent.WithMaxRetries(0),
+			agent.WithToolTimeout(timeout),
+			agent.WithStreamDefaults(providers.StreamOptions{
+				Timeout: timeout, MaxTokens: 4096, Reasoning: ai.ThinkingLevel(opts.Thinking),
+				ThinkingBudgets: defaultThinkingBudgets(), ResponseFormat: opts.ResponseFormat,
+			}),
+			agent.WithBeforeRequest(beforeRequest),
+		)
+		options := []agent.RunnerOption{
+			agent.WithRunnerStateStore(store),
+			agent.WithRunnerEventStore(store),
+			agent.WithRunnerTranscriptStore(store),
+			agent.WithRunnerOperationStore(store),
+			agent.WithRunnerAgentOptions(agentOptions...),
+		}
 		if opts.Credential != nil && !opts.Management {
 			options = append(options, agent.WithRunnerCredentialResolver(CredentialResolver{Lookup: opts.Credential}))
 		}
@@ -85,7 +99,7 @@ func (b *compositionBuilder) runner() component.Definition {
 		if err := scope.Track(runner.Close); err != nil {
 			return errors.Join(err, runner.Close(context.WithoutCancel(ctx)))
 		}
-		return component.Provide(scope, b.keys.runner, runner)
+		return component.Provide(scope, keys.runner, runner)
 	})
 }
 

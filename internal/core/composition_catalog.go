@@ -16,7 +16,7 @@ const StorageSlot ComponentSlot = "storage"
 
 type ComponentBuildInput struct {
 	Config  config.Resolved
-	Options Options
+	options Options
 	keys    compositionKeys
 	packs   []ToolPack
 	search  searchSelection
@@ -26,7 +26,8 @@ type ComponentRegistration struct {
 	ID         ComponentID
 	Slot       ComponentSlot
 	ConfigKeys []string
-	Build      func(ComponentBuildInput) (component.Definition, error)
+	// Build describes the component during resolution and doctor. Acquire resources only in Start.
+	Build func(ComponentBuildInput) (component.Definition, error)
 }
 
 type ComponentCatalog struct {
@@ -62,21 +63,44 @@ func NewComponentCatalog(registrations ...ComponentRegistration) (*ComponentCata
 	return &ComponentCatalog{entries: entries}, nil
 }
 
+func (c *ComponentCatalog) selectRegistrations(selections []componentSelection) ([]ComponentRegistration, error) {
+	registrations := make([]ComponentRegistration, 0, len(selections))
+	for _, selection := range selections {
+		registration, ok := c.entries[selection.id]
+		if !ok {
+			return nil, fmt.Errorf("component %q is not registered", selection.id)
+		}
+		if registration.Slot != selection.slot {
+			return nil, fmt.Errorf("component %q belongs to slot %q, cannot use in slot %q", selection.id, registration.Slot, selection.slot)
+		}
+		registrations = append(registrations, registration)
+	}
+	return registrations, nil
+}
+
 func DefaultComponentCatalog(additional ...ComponentRegistration) (*ComponentCatalog, error) {
-	entry := func(id ComponentID, slot ComponentSlot, build func(*compositionBuilder) component.Definition, keys ...string) ComponentRegistration {
+	entry := func(id ComponentID, slot ComponentSlot, build func(ComponentBuildInput) component.Definition, keys ...string) ComponentRegistration {
 		return ComponentRegistration{ID: id, Slot: slot, ConfigKeys: keys, Build: func(input ComponentBuildInput) (component.Definition, error) {
-			builder := &compositionBuilder{cfg: input.Config, opts: input.Options, keys: input.keys, packs: input.packs, search: input.search}
-			return build(builder), nil
+			return build(input), nil
 		}}
 	}
+	withKeys := func(build func(compositionKeys) component.Definition) func(ComponentBuildInput) component.Definition {
+		return func(input ComponentBuildInput) component.Definition { return build(input.keys) }
+	}
 	return NewComponentCatalog(append([]ComponentRegistration{
-		entry("storage", StorageSlot, (*compositionBuilder).storage),
-		entry("startup-settings", "", (*compositionBuilder).settings, "provider", "model", "thinking"),
-		entry("execution-state", "", (*compositionBuilder).executionState, "policy", "agents.max_concurrent", "agents.max_depth", "limits.worker_tokens"),
-		entry("provider", "", (*compositionBuilder).provider, "provider", "model", "base_url", "credential_ref", "accounting.prices_file"),
-		entry("tools", "", (*compositionBuilder).tools, "policy", "limits.output_bytes", "extensions.file", "search.provider"),
-		entry("runner", "", (*compositionBuilder).runner, "thinking", "limits.process_timeout", "limits.context_tokens", "limits.attachment_bytes"),
-		entry("application", "", (*compositionBuilder).application, "limits.context_tokens", "limits.attachment_bytes"),
-		entry("inspection", "", (*compositionBuilder).inspection, "provider", "model", "policy", "agents.max_concurrent", "agents.max_depth", "limits.worker_tokens"),
+		entry("storage", StorageSlot, func(input ComponentBuildInput) component.Definition {
+			return storageDefinition(input.keys, input.Config.Paths.Data, input.Config.Paths.Workspace)
+		}),
+		entry("startup-settings", "", func(input ComponentBuildInput) component.Definition {
+			return settingsDefinition(input.keys, startupSettings{cfg: input.Config, opts: input.options, search: input.search})
+		}, "provider", "model", "thinking"),
+		entry("execution-state", "", withKeys(executionStateDefinition), "policy", "agents.max_concurrent", "agents.max_depth", "limits.worker_tokens"),
+		entry("provider", "", withKeys(providerDefinition), "provider", "model", "base_url", "credential_ref", "accounting.prices_file"),
+		entry("tools", "", func(input ComponentBuildInput) component.Definition {
+			return toolsDefinition(input.keys, input.packs)
+		}, "policy", "limits.output_bytes", "extensions.file", "search.provider"),
+		entry("runner", "", withKeys(runnerDefinition), "thinking", "limits.process_timeout", "limits.context_tokens", "limits.attachment_bytes"),
+		entry("application", "", withKeys(applicationDefinition), "limits.context_tokens", "limits.attachment_bytes"),
+		entry("inspection", "", withKeys(inspectionDefinition), "provider", "model", "policy", "agents.max_concurrent", "agents.max_depth", "limits.worker_tokens"),
 	}, additional...)...)
 }

@@ -13,13 +13,13 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
-func (b *compositionBuilder) tools() component.Definition {
-	return componentDefinition("tools", "tool-registry", []component.ServiceRef{component.Reference(yruntime.ToolRegistryKey), component.Reference(b.keys.extensions)}, []component.ServiceRef{component.Reference(b.keys.settings), component.Reference(b.keys.state)}, func(ctx context.Context, scope *component.Scope) error {
-		settings, err := component.Require(scope, b.keys.settings)
+func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definition {
+	return componentDefinition("tools", "tool-registry", []component.ServiceRef{component.Reference(yruntime.ToolRegistryKey), component.Reference(keys.extensions)}, []component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.state)}, func(ctx context.Context, scope *component.Scope) error {
+		settings, err := component.Require(scope, keys.settings)
 		if err != nil {
 			return err
 		}
-		state, err := component.Require(scope, b.keys.state)
+		state, err := component.Require(scope, keys.state)
 		if err != nil {
 			return err
 		}
@@ -49,14 +49,14 @@ func (b *compositionBuilder) tools() component.Definition {
 		if err != nil {
 			return err
 		}
-		if err := installToolPacks(ctx, registry, ToolPackContext{Config: cfg, Policy: engine, Limits: limits, Guard: guard, Questions: service.QuestionBroker, Skills: state.skills, Work: service.Work, Service: service, Search: searchProvider}, b.packs); err != nil {
+		if err := installToolPacks(ctx, registry, ToolPackContext{Config: cfg, Policy: engine, Limits: limits, Guard: guard, Questions: service.QuestionBroker, Skills: state.skills, Work: service.Work, Service: service, Search: searchProvider}, packs); err != nil {
 			return err
 		}
 		extensions, err := operaext.NewWithSafePoint(ctx, cfg, registry, opts.Secret, opts.Offline, service.AtReconfigurationPoint)
 		if err != nil {
 			return err
 		}
-		if service.SessionMemory != nil && slices.ContainsFunc(b.packs, func(pack ToolPack) bool { return pack.ID == "session-context" }) {
+		if service.SessionMemory != nil && slices.ContainsFunc(packs, func(pack ToolPack) bool { return pack.ID == "session-context" }) {
 			extensions.LegacyContextView = func(ctx context.Context, run, generation string) bool {
 				metadata, err := service.Metadata(ctx, run)
 				return err == nil && metadata.ToolGeneration == generation
@@ -65,7 +65,7 @@ func (b *compositionBuilder) tools() component.Definition {
 		if err := scope.Track(extensions.Close); err != nil {
 			return errors.Join(err, extensions.Close(context.WithoutCancel(ctx)))
 		}
-		if err := component.Provide(scope, b.keys.extensions, extensions); err != nil {
+		if err := component.Provide(scope, keys.extensions, extensions); err != nil {
 			return err
 		}
 		return component.Provide(scope, yruntime.ToolRegistryKey, registry)

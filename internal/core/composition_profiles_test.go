@@ -1,0 +1,209 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/diasYuri/opera/internal/modules/configuration"
+	"github.com/diasYuri/y/pkg/component"
+	"github.com/diasYuri/y/pkg/providers"
+	"github.com/diasYuri/y/pkg/providers/providertest"
+	yruntime "github.com/diasYuri/y/pkg/runtime"
+)
+
+func TestDefaultCompositionContracts(t *testing.T) {
+	// Captured before the composition refactor. The descriptors include service
+	// contracts, capabilities, component versions and the start order from Y.
+	const executionGraph = "e3f7658ab09634857a0160aef3c3c093df13c0a545e757e5b951136073c3fe99"
+	for _, tc := range []struct {
+		profile ProfileID
+		graph   string
+	}{
+		{ProfileDefault, executionGraph},
+		{ProfileHeadless, executionGraph},
+		{ProfileInspection, "98c59320b01f5f2a8db37ac35d606108778da70f9163a77a5e942e3e9af46761"},
+	} {
+		t.Run(string(tc.profile), func(t *testing.T) {
+			cfg := compositionConfig(t)
+			opts := Options{Profile: tc.profile, Offline: true, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+				return providertest.NewFakeProvider(), nil
+			}}
+			plan, err := ResolveComposition(cfg, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(plan.harness.Descriptors())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != tc.graph {
+				t.Fatalf("graph contract digest = %s; descriptors = %s", got, raw)
+			}
+			if tc.profile == ProfileInspection {
+				return
+			}
+			r, err := Open(t.Context(), cfg, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := r.Close(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			if got := r.Extensions.ToolGeneration(); got != "859131014811df03f3c1a4ebd1d385785aea9296cbe83e2e0488da899ab4ce63" {
+				t.Errorf("default tool generation = %s", got)
+			}
+			if got := r.Extensions.LegacyToolGeneration(); got != "678178519c46c92649d70a40b4610e4649a6aeb101391790bd7ad132d9cf8393" {
+				t.Errorf("legacy tool generation = %s", got)
+			}
+		})
+	}
+}
+
+func TestOptionalCompiledComponentIsExplicitAndDiagnosticDoesNotActivateIt(t *testing.T) {
+	cfg := compositionConfig(t)
+	const id ComponentID = "fixture-observation"
+	key := component.NewKey[string]("fixture.observation", "2.0.0")
+	marker := filepath.Join(cfg.Paths.Workspace, "started")
+	var constructed, closed int
+	catalog, err := DefaultComponentCatalog(ComponentRegistration{
+		ID: id, ConfigKeys: []string{"policy"},
+		Build: func(input ComponentBuildInput) (component.Definition, error) {
+			settingsKey := input.keys.settings
+			descriptor := component.Descriptor{
+				ID: string(id), Version: "1.0.0",
+				Provides:     []component.ServiceRef{component.Reference(key)},
+				Requires:     []component.ServiceRef{component.Reference(settingsKey)},
+				Capabilities: []component.Capability{{ID: "observe"}},
+			}
+			return component.Define(descriptor, func() (component.Component, error) {
+				constructed++
+				return component.ComponentFunc(func(_ context.Context, scope *component.Scope) error {
+					settings, err := component.Require(scope, settingsKey)
+					if err != nil {
+						return err
+					}
+					if err := os.WriteFile(marker, nil, 0600); err != nil {
+						return err
+					}
+					if err := scope.Track(func(context.Context) error { closed++; return nil }); err != nil {
+						return err
+					}
+					return component.Provide(scope, key, settings.cfg.String("policy"))
+				}), nil
+			}), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Profile: ProfileInspection, Catalog: catalog}
+	base, err := DescribeComposition(cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(base.Components, func(c SelectedComponent) bool { return c.ID == string(id) }) {
+		t.Fatal("registration changed the default profile")
+	}
+	opts.IncludeComponents = []ComponentID{id}
+	summary, err := DescribeComposition(cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := ResolveComposition(cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(summary, plan.Summary) {
+		t.Fatalf("diagnostic and startup graphs differ: %+v / %+v", summary, plan.Summary)
+	}
+	if i := slices.IndexFunc(summary.Components, func(c SelectedComponent) bool { return c.ID == string(id) }); i < 0 ||
+		!slices.Equal(summary.Components[i].Provides, []component.ServiceRef{component.Reference(key)}) ||
+		!slices.Equal(summary.Components[i].Config, []ConfigProvenance{{Key: "policy", Source: "flag"}}) {
+		t.Fatalf("optional service or provenance missing from diagnostic: %+v", summary.Components)
+	}
+	for _, path := range []string{cfg.Paths.Data, marker} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("diagnostic or graph resolution touched %q: %v", path, err)
+		}
+	}
+	if constructed != 0 {
+		t.Fatalf("diagnostic or graph resolution invoked the Y factory %d times", constructed)
+	}
+	r, err := Open(t.Context(), cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if got, err := yruntime.Resolve(r.Harness, key); err != nil || got != "ask" {
+		t.Fatalf("optional service = %q, %v", got, err)
+	}
+	for range 2 {
+		if err := r.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if constructed != 1 || closed != 1 {
+		t.Fatalf("component factory and close calls = %d, %d", constructed, closed)
+	}
+}
+
+func TestOptionalCompiledComponentRejectsInvalidSelectionsBeforeActivation(t *testing.T) {
+	cfg := compositionConfig(t)
+	const id ComponentID = "fixture-invalid"
+	var constructed bool
+	catalog, err := DefaultComponentCatalog(ComponentRegistration{
+		ID: id,
+		Build: func(ComponentBuildInput) (component.Definition, error) {
+			return component.Define(component.Descriptor{
+				ID: string(id), Version: "1.0.0",
+				Requires:     []component.ServiceRef{{ID: "fixture.missing", Version: "1.0.0"}},
+				Capabilities: []component.Capability{{ID: "observe"}},
+			}, func() (component.Component, error) {
+				constructed = true
+				return component.ComponentFunc(func(context.Context, *component.Scope) error { return nil }), nil
+			}), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   ComponentID
+		want string
+	}{
+		{id, "fixture.missing"},
+		{"fixture-unknown", "is not registered"},
+		{"storage", "belongs to slot"},
+		{"inspection", "duplicate"},
+	} {
+		t.Run(string(tc.id), func(t *testing.T) {
+			opts := Options{Profile: ProfileInspection, Catalog: catalog, IncludeComponents: []ComponentID{tc.id}}
+			if _, err := DescribeComposition(cfg, opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("describe error = %v, want %q", err, tc.want)
+			}
+			if r, err := Open(t.Context(), cfg, opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+				if r != nil {
+					_ = r.Close(t.Context())
+				}
+				t.Fatalf("open error = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Stat(cfg.Paths.Data); constructed || !os.IsNotExist(err) {
+				t.Fatalf("invalid graph started a component: constructed = %t, stat = %v", constructed, err)
+			}
+		})
+	}
+}

@@ -35,6 +35,9 @@ type Options struct {
 	ProviderCatalog   *providercatalog.Catalog
 	ToolPacks         []ToolPack
 	DisabledToolPacks []string
+	// IncludeComponents selects additional slotless entries from Catalog for Profile.
+	// Open and DescribeComposition use the same selection.
+	IncludeComponents []ComponentID
 	verifyThinking    bool
 }
 type Runtime struct {

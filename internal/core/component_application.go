@@ -11,18 +11,18 @@ import (
 	yruntime "github.com/diasYuri/y/pkg/runtime"
 )
 
-func (b *compositionBuilder) application() component.Definition {
-	return componentDefinition("application", "execute", []component.ServiceRef{component.Reference(b.keys.service)}, []component.ServiceRef{component.Reference(b.keys.settings), component.Reference(b.keys.state), component.Reference(b.keys.runner), component.Reference(yruntime.ProviderKey), component.Reference(b.keys.extensions)}, func(ctx context.Context, scope *component.Scope) error {
-		settings, err := component.Require(scope, b.keys.settings)
+func applicationDefinition(keys compositionKeys) component.Definition {
+	return componentDefinition("application", "execute", []component.ServiceRef{component.Reference(keys.service)}, []component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.state), component.Reference(keys.runner), component.Reference(yruntime.ProviderKey), component.Reference(keys.extensions)}, func(ctx context.Context, scope *component.Scope) error {
+		settings, err := component.Require(scope, keys.settings)
 		if err != nil {
 			return err
 		}
 		cfg, opts := settings.cfg, settings.opts
-		state, err := component.Require(scope, b.keys.state)
+		state, err := component.Require(scope, keys.state)
 		if err != nil {
 			return err
 		}
-		runner, err := component.Require(scope, b.keys.runner)
+		runner, err := component.Require(scope, keys.runner)
 		if err != nil {
 			return err
 		}
@@ -30,7 +30,7 @@ func (b *compositionBuilder) application() component.Definition {
 		if err != nil {
 			return err
 		}
-		extensions, err := component.Require(scope, b.keys.extensions)
+		extensions, err := component.Require(scope, keys.extensions)
 		if err != nil {
 			return err
 		}
@@ -40,6 +40,7 @@ func (b *compositionBuilder) application() component.Definition {
 		}
 		service := state.service
 		service.Runner = runner
+		service.WaitForContext = opts.Profile == ProfileHeadless
 		service.ContextBudget = min(service.MaxTokens*2, cfg.Int("limits.attachment_bytes"), 256*1024)
 		service.LoadContext = contextfiles.Load
 		service.LoadImages = func(ctx context.Context, paths []string) ([]ai.ContentBlock, error) {
@@ -52,11 +53,12 @@ func (b *compositionBuilder) application() component.Definition {
 		service.ToolGenerationSource = extensions.ToolGeneration
 		service.LegacyToolGenerationSource = extensions.LegacyToolGeneration
 		if !opts.Management {
+			service.ModelInfo = opts.ProviderCatalog.KnownModel(cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}
 		}
 		if err := scope.Track(service.Close); err != nil {
 			return errors.Join(err, service.Close(context.WithoutCancel(ctx)))
 		}
-		return component.Provide(scope, b.keys.service, service)
+		return component.Provide(scope, keys.service, service)
 	})
 }

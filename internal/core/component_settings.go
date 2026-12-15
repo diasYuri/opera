@@ -23,15 +23,15 @@ type startupSettings struct {
 	search searchSelection
 }
 
-func (b *compositionBuilder) settings() component.Definition {
+func settingsDefinition(keys compositionKeys, initial startupSettings) component.Definition {
 	requires := []component.ServiceRef{}
-	if b.opts.ResumeID != "" {
-		requires = append(requires, component.Reference(b.keys.store))
+	if initial.opts.ResumeID != "" {
+		requires = append(requires, component.Reference(keys.store))
 	}
-	return componentDefinition("startup-settings", "effective-settings", []component.ServiceRef{component.Reference(b.keys.settings)}, requires, func(ctx context.Context, scope *component.Scope) error {
-		cfg, opts := cloneConfig(b.cfg), b.opts
+	return componentDefinition("startup-settings", "effective-settings", []component.ServiceRef{component.Reference(keys.settings)}, requires, func(ctx context.Context, scope *component.Scope) error {
+		cfg, opts := cloneConfig(initial.cfg), initial.opts
 		if opts.ResumeID != "" {
-			store, err := component.Require(scope, b.keys.store)
+			store, err := component.Require(scope, keys.store)
 			if err != nil {
 				return err
 			}
@@ -64,17 +64,11 @@ func (b *compositionBuilder) settings() component.Definition {
 				}
 			}
 		}
-		search := b.search
+		search := initial.search
 		if opts.Profile != ProfileInspection && opts.ResumeID != "" {
-			if err := validateExecutionSelection(cfg, opts, false); err != nil {
-				return err
-			}
 			var err error
-			search, err = selectSearch(cfg, opts)
+			search, err = resolveExecutionSearch(cfg, opts, false)
 			if err != nil {
-				return err
-			}
-			if err := search.checkInputs(opts); err != nil {
 				return err
 			}
 		}
@@ -83,7 +77,7 @@ func (b *compositionBuilder) settings() component.Definition {
 			cfg.Values["provider"] = config.Value{Value: "opera-admin", Source: "management"}
 			cfg.Values["model"] = config.Value{Value: "tools", Source: "management"}
 		}
-		return component.Provide(scope, b.keys.settings, startupSettings{cfg: cfg, opts: opts, search: search})
+		return component.Provide(scope, keys.settings, startupSettings{cfg: cfg, opts: opts, search: search})
 	})
 }
 

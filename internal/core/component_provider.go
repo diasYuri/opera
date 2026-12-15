@@ -14,9 +14,9 @@ import (
 	yruntime "github.com/diasYuri/y/pkg/runtime"
 )
 
-func (b *compositionBuilder) provider() component.Definition {
-	return componentDefinition("provider", "model-provider", []component.ServiceRef{component.Reference(yruntime.ProviderKey)}, []component.ServiceRef{component.Reference(b.keys.settings), component.Reference(b.keys.store), component.Reference(b.keys.records)}, func(ctx context.Context, scope *component.Scope) error {
-		settings, err := component.Require(scope, b.keys.settings)
+func providerDefinition(keys compositionKeys) component.Definition {
+	return componentDefinition("provider", "model-provider", []component.ServiceRef{component.Reference(yruntime.ProviderKey)}, []component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.store), component.Reference(keys.records)}, func(ctx context.Context, scope *component.Scope) error {
+		settings, err := component.Require(scope, keys.settings)
 		if err != nil {
 			return err
 		}
@@ -24,7 +24,7 @@ func (b *compositionBuilder) provider() component.Definition {
 		if opts.Management {
 			return component.Provide[agent.Provider](scope, yruntime.ProviderKey, actionProvider{})
 		}
-		store, err := component.Require(scope, b.keys.store)
+		store, err := component.Require(scope, keys.store)
 		if err != nil {
 			return err
 		}
@@ -51,7 +51,7 @@ func (b *compositionBuilder) provider() component.Definition {
 		if opts.verifyThinking && opts.Thinking != "" && opts.Thinking != "off" && !provider.Capabilities(cfg.String("model")).Reasoning {
 			return errors.New("selected model does not advertise reasoning support")
 		}
-		records, err := component.Require(scope, b.keys.records)
+		records, err := component.Require(scope, keys.records)
 		if err != nil {
 			return err
 		}

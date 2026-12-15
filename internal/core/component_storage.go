@@ -11,27 +11,25 @@ import (
 	"github.com/diasYuri/y/pkg/storage/sqlite"
 )
 
-func (b *compositionBuilder) storage() component.Definition {
-	cfg := b.cfg
-
-	return componentDefinition("storage", "durable-storage", []component.ServiceRef{component.Reference(b.keys.store), component.Reference(b.keys.records)}, nil, func(ctx context.Context, scope *component.Scope) error {
-		store, err := sqlite.Open(ctx, filepath.Join(cfg.Paths.Data, "opera.db"))
+func storageDefinition(keys compositionKeys, data, workspace string) component.Definition {
+	return componentDefinition("storage", "durable-storage", []component.ServiceRef{component.Reference(keys.store), component.Reference(keys.records)}, nil, func(ctx context.Context, scope *component.Scope) error {
+		store, err := sqlite.Open(ctx, filepath.Join(data, "opera.db"))
 		if err != nil {
 			return err
 		}
 		if err := scope.Track(func(context.Context) error { return store.Close() }); err != nil {
 			return errors.Join(err, store.Close())
 		}
-		records, err := operasqlite.Open(ctx, filepath.Join(cfg.Paths.Data, "opera.db"), cfg.Paths.Workspace)
+		records, err := operasqlite.Open(ctx, filepath.Join(data, "opera.db"), workspace)
 		if err != nil {
 			return err
 		}
 		if err := scope.Track(func(context.Context) error { return records.Close() }); err != nil {
 			return errors.Join(err, records.Close())
 		}
-		if err := component.Provide(scope, b.keys.records, execution.Records(records)); err != nil {
+		if err := component.Provide(scope, keys.records, execution.Records(records)); err != nil {
 			return err
 		}
-		return component.Provide(scope, b.keys.store, execution.ExecutionStore(store))
+		return component.Provide(scope, keys.store, execution.ExecutionStore(store))
 	})
 }

@@ -17,6 +17,7 @@ import (
 	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/agent/agenttest"
+	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/policy"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
@@ -580,25 +581,98 @@ type catalogScriptProvider struct{ *agenttest.ScriptProvider }
 
 func (catalogScriptProvider) ID() string { return "example" }
 
-func TestCustomProviderCatalogExecutesOwnImplementation(t *testing.T) {
+func (catalogScriptProvider) Models(context.Context) ([]ai.Model, error) {
+	return []ai.Model{{ID: "scripted"}}, nil
+}
+
+type catalogLoginFixture struct{}
+
+func (catalogLoginFixture) Supports(method string) bool { return method == "fixture" }
+func (catalogLoginFixture) Authenticate(_ context.Context, method string, _ providercatalog.AuthIO) (providercatalog.AuthResult, error) {
+	if method != "fixture" {
+		return providercatalog.AuthResult{}, errors.New("unexpected login method")
+	}
+	return providercatalog.AuthResult{Status: "stored"}, nil
+}
+func (catalogLoginFixture) Credential(context.Context, providercatalog.AuthIO) (string, error) {
+	return "", errors.New("fixture requires no credential")
+}
+
+func TestCustomProviderCatalogDrivesDiscoveryLoginSearchAndExecution(t *testing.T) {
+	ctx := t.Context()
 	cfg := configuration(t)
-	cfg.Values["provider"] = config.Value{Value: "example", Source: "test"}
-	cfg.Values["model"] = config.Value{Value: "scripted", Source: "test"}
-	provider := catalogScriptProvider{agenttest.NewScriptProvider(t, agenttest.TextTurn("answer from the custom provider"))}
-	catalog, err := providercatalog.New(providercatalog.Entry{ID: "example", Name: "Example", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
-		return provider, nil
-	}})
+	cfg.Values["provider"] = config.Value{Value: "example", Source: "user"}
+	cfg.Values["model"] = config.Value{Value: "scripted", Source: "user"}
+	cfg.Values["search.provider"] = config.Value{Value: "native", Source: "user"}
+	searchProvider := &scriptedSearch{}
+	var created []*agenttest.ScriptProvider
+	var searchFactories int
+	catalog, err := providercatalog.New(providercatalog.Entry{
+		ID: "example", Name: "Example",
+		Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
+			provider := agenttest.NewScriptProvider(t)
+			created = append(created, provider)
+			return catalogScriptProvider{provider}, nil
+		},
+		Login: &providercatalog.LoginDescriptor{ID: "example", Name: "Example", Methods: []providercatalog.LoginMethod{
+			{ID: "fixture", Name: "Fixture", Kind: "oauth", ProviderID: "example", Authenticator: catalogLoginFixture{}},
+		}},
+		SearchFactory: func(config.Resolved, func(context.Context, string) (string, error)) search.Provider {
+			searchFactories++
+			return searchProvider
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := core.Open(context.Background(), cfg, core.Options{ProviderCatalog: catalog})
+	opts := core.Options{ProviderCatalog: catalog, Offline: true}
+	summary, err := core.DescribeComposition(cfg, opts)
+	if err != nil || summary.Provider != "example" || summary.Search != "native" {
+		t.Fatalf("composition diagnostic = %+v, %v", summary, err)
+	}
+	if len(created) != 0 || searchFactories != 0 {
+		t.Fatal("diagnostic created model or search providers")
+	}
+	models, err := core.ModelChoices(ctx, cfg, nil, catalog)
+	if err != nil || len(models) != 1 || models[0] != "example scripted" || len(created) != 1 || !created[0].IsClosed() {
+		t.Fatalf("model choices = %v, %v; provider instances = %d", models, err, len(created))
+	}
+	logins := catalog.Logins()
+	if len(logins) != 1 || len(logins[0].Methods) != 1 {
+		t.Fatalf("login discovery = %+v", logins)
+	}
+	method := logins[0].Methods[0]
+	authenticator := catalog.Authenticator(method.ProviderID)
+	if method.ProviderID != "example" || authenticator == nil || !authenticator.Supports(method.ID) {
+		t.Fatalf("login route = %+v", method)
+	}
+	auth, err := authenticator.Authenticate(ctx, method.ID, providercatalog.AuthIO{})
+	if err != nil || auth.Status != "stored" {
+		t.Fatalf("fixture login = %+v, %v", auth, err)
+	}
+	searchChoices, selected := core.WebSearchChoices(cfg, catalog)
+	if len(searchChoices) == 0 || searchChoices[0].ID != "example" || selected != "example" {
+		t.Fatalf("search choices = %+v; selected = %q", searchChoices, selected)
+	}
+	runtime, err := core.Open(ctx, cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(context.Background(), execmod.Request{Prompt: "say hello"}, nil)
-	if err != nil || result.Text != "answer from the custom provider" {
-		t.Fatalf("custom provider result = %#v, %v", result, err)
+	t.Cleanup(func() { closeRuntime(t, runtime) })
+	if len(created) != 2 || searchFactories != 1 {
+		t.Fatalf("model and search factory calls = %d, %d", len(created), searchFactories)
+	}
+	created[1].AppendTurns(
+		agenttest.ToolTurn("web_search", `{"query":"fixture question"}`),
+		agenttest.TextTurn("answer from the custom provider"),
+	)
+	first, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "search for the fixture answer"}, nil)
+	if err != nil || first.Approval == nil || first.Approval.Tool != "web_search" || searchProvider.calls != 0 {
+		t.Fatalf("search approval = %+v, %v; search calls = %d", first, err, searchProvider.calls)
+	}
+	result, err := runtime.Service.Execute(ctx, execmod.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.ExitCode != 0 || result.Text != "answer from the custom provider" || searchProvider.calls != 1 {
+		t.Fatalf("custom provider result = %+v, %v; search calls = %d", result, err, searchProvider.calls)
 	}
 }
 

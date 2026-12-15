@@ -22,12 +22,12 @@ type executionState struct {
 	paths   *contextPathState
 }
 
-func (b *compositionBuilder) executionState() component.Definition {
+func executionStateDefinition(keys compositionKeys) component.Definition {
 	return componentDefinition("execution-state", "execution-state",
-		[]component.ServiceRef{component.Reference(b.keys.state)},
-		[]component.ServiceRef{component.Reference(b.keys.settings), component.Reference(b.keys.store), component.Reference(b.keys.records)},
+		[]component.ServiceRef{component.Reference(keys.state)},
+		[]component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.store), component.Reference(keys.records)},
 		func(_ context.Context, scope *component.Scope) error {
-			service, settings, err := b.baseExecutionService(scope)
+			service, settings, err := baseExecutionService(keys, scope)
 			if err != nil {
 				return err
 			}
@@ -45,20 +45,20 @@ func (b *compositionBuilder) executionState() component.Definition {
 			service.Skills = skillManager
 			service.Guard = &execution.Guard{ReadApprovalFile: approvalfiles.Read, Workspace: cfg.Paths.Workspace, Mode: cfg.String("policy"), Queue: workspace.NewQueue()}
 			service.QuestionBroker = execution.NewQuestionBroker()
-			return component.Provide(scope, b.keys.state, &executionState{service: service, skills: skillManager, paths: paths})
+			return component.Provide(scope, keys.state, &executionState{service: service, skills: skillManager, paths: paths})
 		})
 }
 
-func (b *compositionBuilder) baseExecutionService(scope *component.Scope) (*execution.Service, startupSettings, error) {
-	settings, err := component.Require(scope, b.keys.settings)
+func baseExecutionService(keys compositionKeys, scope *component.Scope) (*execution.Service, startupSettings, error) {
+	settings, err := component.Require(scope, keys.settings)
 	if err != nil {
 		return nil, settings, err
 	}
-	store, err := component.Require(scope, b.keys.store)
+	store, err := component.Require(scope, keys.store)
 	if err != nil {
 		return nil, settings, err
 	}
-	records, err := component.Require(scope, b.keys.records)
+	records, err := component.Require(scope, keys.records)
 	if err != nil {
 		return nil, settings, err
 	}
