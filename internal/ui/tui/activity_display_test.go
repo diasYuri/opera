@@ -77,6 +77,51 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 	}
 }
 
+func TestAutoThinkingRendersInScrollableConversation(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	for _, name := range []string{"animated", "no motion"} {
+		t.Run(name, func(t *testing.T) {
+			m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, name == "no motion")
+			m = m.withTestRun("run")
+			m.conversation.display = "auto"
+			m.appendUser("Review this change 界🙂", "You")
+			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_started"})
+			m.resize()
+			view := ansi.Strip(m.View().Content)
+			indicator := thinkingActivity
+			if !m.noMotion {
+				indicator = m.spinner.View() + " " + indicator
+			}
+			_, afterPrompt, found := strings.Cut(view, "Review this change 界🙂")
+			_, nextRow, _ := strings.Cut(afterPrompt, "\n")
+			line, _, _ := strings.Cut(nextRow, "\n")
+			if !found || strings.TrimSpace(line) != indicator {
+				t.Fatalf("expected %q directly after the user message in %q", indicator, view)
+			}
+			if strings.Count(view, thinkingActivity) != 1 || strings.Contains(strings.Join(m.defaultFixedParts(), "\n"), thinkingActivity) {
+				t.Fatalf("expected one inline thinking indicator in %q", view)
+			}
+			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "thinking_delta", Data: []byte(`{"thinking_delta":"reasoning detail"}`)})
+			if got := m.renderConversation(); strings.Contains(got, "Thought") || strings.Contains(got, "reasoning detail") {
+				t.Fatalf("active thought showed duplicate or detailed text in %q", got)
+			}
+			resized, _ := m.Update(tea.WindowSizeMsg{Width: 26, Height: 9})
+			m = resized.(model)
+			if !strings.Contains(m.View().Content, thinkingActivity) || !m.composer.editor.Focused() {
+				t.Fatal("resize hid the latest activity or moved composer focus")
+			}
+			m.conversation.GotoTop()
+			if strings.Contains(m.View().Content, thinkingActivity) {
+				t.Fatal("thinking indicator stayed visible after scrolling up")
+			}
+			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_delta", Text: "Response"})
+			if got := m.renderConversation(); !strings.Contains(got, "› Thought") || strings.Contains(got, thinkingActivity) {
+				t.Fatalf("completed thought did not replace the indicator in %q", got)
+			}
+		})
+	}
+}
+
 func TestCompactActivityPreservesApprovalsErrorsAndStopsAnimation(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, false)
 	m = m.withTestRun("run")
@@ -139,7 +184,7 @@ func TestActivitySelectorRestoresFocusAndSavesSelection(t *testing.T) {
 	m.width = 16
 	m.run.stream = testRunStream{id: "run"}
 	m.status = "Running"
-	m.conversation.activity = strings.Repeat("界🙂", 30)
+	m.conversation.activity = conversationActivity{text: strings.Repeat("界🙂", 30)}
 	if got := m.statusLine(); ansi.StringWidth(got) > m.contentWidth() || strings.ContainsRune(got, '\n') {
 		t.Fatalf("activity exceeds narrow layout: %q", got)
 	}

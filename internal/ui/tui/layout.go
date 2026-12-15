@@ -243,9 +243,8 @@ func (m model) statusLine() string {
 	}
 	if m.run.stream != nil {
 		style = t.accent
-		showActivity := m.status == "Running" && m.question == nil && m.lastError == ""
-		if showActivity && m.conversation.display == "auto" && m.conversation.activity != "" {
-			status = m.conversation.activity
+		if m.showAutoActivity() {
+			status = m.conversation.activity.text
 			style = t.muted
 		}
 		if !m.noMotion {
@@ -267,6 +266,15 @@ func (m model) statusLine() string {
 		status = "Starting…"
 	}
 	return style.Render(ansi.Truncate(status, m.contentWidth(), "…"))
+}
+
+func (m model) showAutoActivity() bool {
+	return m.run.stream != nil && m.status == "Running" && m.question == nil && m.lastError == "" &&
+		m.conversation.display == "auto" && m.conversation.activity.text != ""
+}
+
+func (m model) showFixedStatus() bool {
+	return !m.showInlineThinking() && (m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "")
 }
 
 func (m model) helpLine() string {
@@ -393,7 +401,7 @@ func (m model) defaultFixedParts() []string {
 	if widgets := m.extensionWidgets(); widgets != "" {
 		parts = append(parts, widgets)
 	}
-	if m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
+	if m.showFixedStatus() {
 		parts = append(parts, m.statusLine())
 	}
 	if queued := m.queuedStackView(); queued != "" {
@@ -444,10 +452,10 @@ func (m model) View() tea.View {
 		if header := m.extensionHeader(); header != "" {
 			parts = append(parts, header)
 		}
-		if content := m.conversation.View(); content != "" {
+		if content := m.conversationView(); content != "" {
 			parts = append(parts, content)
 		}
-		if m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "" {
+		if m.showFixedStatus() {
 			parts = append(parts, m.statusLine())
 		}
 		composer := lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, true, false).BorderForeground(t.border.GetForeground())
@@ -493,7 +501,7 @@ func (m model) View() tea.View {
 			parts = append(parts, m.header())
 		}
 		if m.conversation.Height() > 0 {
-			parts = append(parts, m.conversation.View())
+			parts = append(parts, m.conversationView())
 		}
 		if m.conversation.Height() > 0 && len(m.defaultFixedParts()) > 0 {
 			parts = append(parts, "")

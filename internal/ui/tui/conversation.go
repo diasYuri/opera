@@ -20,7 +20,12 @@ type conversationModel struct {
 	nextMessage  uint64
 	committed    map[string]bool
 	display      string
-	activity     string
+	activity     conversationActivity
+}
+
+type conversationActivity struct {
+	text     string
+	thinking bool
 }
 
 func newConversationModel() conversationModel {
@@ -38,6 +43,8 @@ const (
 	conversationSystem    conversationKind = "system"
 	conversationVisual    conversationKind = "visual-event"
 )
+
+const thinkingActivity = "Thinking…"
 
 type visualEventKind string
 
@@ -132,7 +139,7 @@ func (c *conversationModel) nextIdentity(prefix string) string {
 func (c *conversationModel) resetLedger() {
 	c.entries = nil
 	c.entryIndexes = make(map[string]int)
-	c.activity = ""
+	c.activity = conversationActivity{}
 }
 
 func (c *conversationModel) commitCheckpoint(identity string) bool {
@@ -217,7 +224,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if _, exists := m.conversation.entryIndexes[m.currentAssistantID]; exists {
 			m.advanceAssistantSegment(event)
 		}
-		m.conversation.activity = "Thinking…"
+		m.conversation.activity = conversationActivity{text: thinkingActivity, thinking: true}
 	case "message_delta", "text_delta":
 		if event.Text != "" {
 			if m.streamBuffer == nil {
@@ -236,7 +243,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			entry.rendered = ""
 			entry.renderedWidth = 0
 			m.appendEntry(entry)
-			m.conversation.activity = activityPreview(entry.text)
+			m.conversation.activity = conversationActivity{text: activityPreview(entry.text)}
 		}
 	case "message_completed":
 		if text, intermediate, ok := event.CompletedAssistantMessage(); ok {
@@ -250,17 +257,18 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			if entry.text != "" {
 				m.appendEntry(entry)
 			}
-			m.conversation.activity = "Finishing response…"
+			status := "Finishing response…"
 			if intermediate {
-				m.conversation.activity = activityPreview(entry.text)
-				if m.conversation.activity == "" {
-					m.conversation.activity = "Preparing tools…"
+				status = activityPreview(entry.text)
+				if status == "" {
+					status = "Preparing tools…"
 				}
 			}
+			m.conversation.activity = conversationActivity{text: status}
 		}
 	case "thinking_delta":
 		if payload.ThinkingDelta != "" {
-			m.conversation.activity = "Thinking…"
+			m.conversation.activity = conversationActivity{text: thinkingActivity, thinking: true}
 			id := m.currentAssistantID + ":thinking"
 			if id == ":thinking" {
 				id = "thinking:" + event.RunID
@@ -303,7 +311,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		}
 		m.appendEntry(conversationEntry{id: "tool:" + id, kind: conversationTool, toolID: id, toolName: payload.ToolCall.Name, arguments: string(payload.ToolCall.Arguments), state: "Running"})
 		m.advanceAssistantSegment(event)
-		m.conversation.activity = toolActivity("Running", payload.ToolCall.Name)
+		m.conversation.activity = conversationActivity{text: toolActivity("Running", payload.ToolCall.Name)}
 	case "tool_progress":
 		id := payload.ToolProgress.ToolCallID
 		if id == "" {
@@ -326,7 +334,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			entry.state = "Completed"
 		} else {
 			entry.state = "Running"
-			m.conversation.activity = toolActivity("Running", entry.toolName)
+			m.conversation.activity = conversationActivity{text: toolActivity("Running", entry.toolName)}
 		}
 		m.appendEntry(entry)
 	case "tool_completed":
@@ -353,7 +361,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if entry.failed {
 			entry.state = "Failed"
 		}
-		m.conversation.activity = toolActivity(entry.state, entry.toolName)
+		m.conversation.activity = conversationActivity{text: toolActivity(entry.state, entry.toolName)}
 		m.appendEntry(entry)
 	case "retry_scheduled":
 		text := "A retry is scheduled"
@@ -452,12 +460,52 @@ func (m *model) entry(id string, fallback conversationEntry) conversationEntry {
 
 func (m model) renderConversation() string {
 	var blocks []string
+	lastWasThought := false
 	for block := range m.conversation.blocks {
 		if rendered := m.renderConversationBlock(block); rendered != "" {
 			blocks = append(blocks, rendered)
+			lastWasThought = block.summary != "" && m.conversation.entries[block.start].kind == conversationThinking
 		}
 	}
+	if m.showInlineThinking() {
+		if lastWasThought {
+			blocks = blocks[:len(blocks)-1]
+		}
+		blocks = append(blocks, m.inlineThinkingLine(false))
+	}
 	return strings.Join(blocks, "\n")
+}
+
+func (m model) showInlineThinking() bool {
+	return m.showAutoActivity() && m.conversation.activity.thinking
+}
+
+func (m model) inlineThinkingLine(animated bool) string {
+	width := m.conversationWidth()
+	indent := min(2, width-1)
+	text := thinkingActivity
+	if animated {
+		spinner := m.spinner.View()
+		if ansi.StringWidth(spinner)+1+ansi.StringWidth(text) <= width-indent {
+			text = spinner + " " + text
+		}
+	}
+	return strings.Repeat(" ", indent) + m.theme().muted.Render(ansi.Truncate(text, width-indent, "…"))
+}
+
+func (m model) conversationView() string {
+	view := m.conversation.View()
+	if view == "" || m.noMotion || !m.showInlineThinking() || !m.conversation.AtBottom() {
+		return view
+	}
+	// The last content row is the live indicator. Draw the spinner on that row
+	// without rebuilding the viewport content on every animation frame.
+	lines := strings.Split(view, "\n")
+	row := m.conversation.TotalLineCount() - m.conversation.YOffset() - 1
+	if row >= 0 && row < len(lines) {
+		lines[row] = m.inlineThinkingLine(true)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m model) renderEntry(entry conversationEntry) string {

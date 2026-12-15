@@ -137,7 +137,7 @@ mode directly. The choice is saved in private per-workspace user settings.
 | `ui.activity` | Chat display |
 | --- | --- |
 | `full` (default) | Thinking, comments, tools and responses in the history. Ctrl+O expands tool details. |
-| `auto` | Comments and responses stay in the conversation. Thinking and consecutive tools appear in compact groups such as `Thought` and `Ran 2 tools`. A single animated line above the composer shows current activity. |
+| `auto` | Comments and responses stay in the conversation. The live `Thinking…` indicator appears inline below the user's message as work begins. Thinking and consecutive tools leave compact groups such as `Thought` and `Ran 2 tools`. Other live updates appear above the composer. |
 | `hidden` | Responses and essential notices, including errors and approval requests. A generic status indicates a running execution. |
 
 Auto and Hidden classify each response when the SDK completes its message. In

@@ -228,7 +228,7 @@ func (m *model) observeRun(opened runOpened) tea.Cmd {
 	m.text = ""
 	m.streamBuffer = &strings.Builder{}
 	m.activity.Start()
-	m.conversation.activity = ""
+	m.conversation.activity = conversationActivity{}
 	m.lastError = ""
 	m.status = "Running"
 	m.assistantSegment = 0
@@ -267,7 +267,7 @@ func (m *model) receiveRunEvent(event *app.Event) tea.Cmd {
 func (m *model) stopObserving() {
 	m.run.detach()
 	m.activity.Stop()
-	m.conversation.activity = ""
+	m.conversation.activity = conversationActivity{}
 	m.todoGeneration++
 	m.subagentGeneration++
 	m.subagents = nil
