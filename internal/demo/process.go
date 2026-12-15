@@ -84,7 +84,7 @@ func ProcessProof(ctx context.Context, binary string) (Evidence, error) {
 		} else {
 			evidence.Approvals++
 		}
-		result, code, err := call("resume", pending.ID, verb, pending.Approval.ID)
+		result, code, err := call("resume", pending.ID, verb, pending.Approval.ID, "--policy=ask")
 		if err != nil || !denied && code != 0 || denied && code != 0 && code != 1 {
 			return evidence, errors.Join(fmt.Errorf("headless resume for %s failed: code %d state %s", name, code, result.State), err)
 		}

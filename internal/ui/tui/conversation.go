@@ -8,6 +8,7 @@ import (
 
 	"charm.land/bubbles/v2/viewport"
 	"charm.land/glamour/v2"
+	"charm.land/glamour/v2/styles"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -23,9 +24,17 @@ type conversationModel struct {
 	activity     conversationActivity
 }
 
+type activityKind uint8
+
+const (
+	operationalActivity activityKind = iota
+	liveThinking
+	assistantPreview
+)
+
 type conversationActivity struct {
-	text     string
-	thinking bool
+	text string
+	kind activityKind
 }
 
 func newConversationModel() conversationModel {
@@ -66,7 +75,7 @@ type visualEvent struct {
 type conversationEntry struct {
 	id, text, toolID, toolName, arguments, state string
 	visual                                       visualEvent
-	rendered                                     string
+	rendered, completion                         string
 	renderedWidth                                int
 	renderedDark, renderedNoColor                bool
 	kind                                         conversationKind
@@ -184,13 +193,13 @@ func (m *model) refreshConversation() {
 		wasAtBottom = true
 	}
 	m.conversation.SoftWrap = true
-	m.conversation.SetWidth(max(1, m.conversationWidth()))
+	m.conversation.SetWidth(m.conversationWidth())
 	_, noColor := os.LookupEnv("NO_COLOR")
 	for i := range m.conversation.entries {
 		entry := &m.conversation.entries[i]
-		if entry.kind == conversationAssistant && m.conversation.shows(*entry) && (entry.rendered == "" || entry.renderedWidth != m.conversationWidth() || entry.renderedDark != m.dark || entry.renderedNoColor != noColor) {
+		if entry.kind == conversationAssistant && m.conversation.shows(*entry) && (entry.rendered == "" || entry.renderedWidth != m.readingWidth() || entry.renderedDark != m.dark || entry.renderedNoColor != noColor) {
 			entry.rendered = m.renderMarkdown(entry.text)
-			entry.renderedWidth = m.conversationWidth()
+			entry.renderedWidth = m.readingWidth()
 			entry.renderedDark = m.dark
 			entry.renderedNoColor = noColor
 		}
@@ -224,7 +233,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if _, exists := m.conversation.entryIndexes[m.currentAssistantID]; exists {
 			m.advanceAssistantSegment(event)
 		}
-		m.conversation.activity = conversationActivity{text: thinkingActivity, thinking: true}
+		m.conversation.activity = conversationActivity{text: thinkingActivity, kind: liveThinking}
 	case "message_delta", "text_delta":
 		if event.Text != "" {
 			if m.streamBuffer == nil {
@@ -243,7 +252,11 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			entry.rendered = ""
 			entry.renderedWidth = 0
 			m.appendEntry(entry)
-			m.conversation.activity = conversationActivity{text: activityPreview(entry.text)}
+			preview := activityPreview(entry.text)
+			if preview == "" {
+				preview = thinkingActivity
+			}
+			m.conversation.activity = conversationActivity{text: preview, kind: assistantPreview}
 		}
 	case "message_completed":
 		if text, intermediate, ok := event.CompletedAssistantMessage(); ok {
@@ -259,16 +272,12 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			}
 			status := "Finishing response…"
 			if intermediate {
-				status = activityPreview(entry.text)
-				if status == "" {
-					status = "Preparing tools…"
-				}
+				status = "Preparing tools…"
 			}
 			m.conversation.activity = conversationActivity{text: status}
 		}
 	case "thinking_delta":
 		if payload.ThinkingDelta != "" {
-			m.conversation.activity = conversationActivity{text: thinkingActivity, thinking: true}
 			id := m.currentAssistantID + ":thinking"
 			if id == ":thinking" {
 				id = "thinking:" + event.RunID
@@ -279,6 +288,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 				text = m.conversation.entries[index].text + text
 			}
 			m.appendEntry(conversationEntry{id: id, kind: conversationThinking, text: text, state: "Thinking"})
+			m.conversation.activity = conversationActivity{text: text, kind: liveThinking}
 		}
 	case "tool_started":
 		m.markAssistantCommentary()
@@ -467,43 +477,46 @@ func (m model) renderConversation() string {
 			lastWasThought = block.summary != "" && m.conversation.entries[block.start].kind == conversationThinking
 		}
 	}
-	if m.showInlineThinking() {
-		if lastWasThought {
+	if m.showInlineActivity() {
+		if lastWasThought && m.conversation.activity.kind == liveThinking {
 			blocks = blocks[:len(blocks)-1]
 		}
-		blocks = append(blocks, m.inlineThinkingLine(false))
+		blocks = append(blocks, "\n"+m.inlineActivityBlock())
 	}
 	return strings.Join(blocks, "\n")
 }
 
-func (m model) showInlineThinking() bool {
-	return m.showAutoActivity() && m.conversation.activity.thinking
+func (m model) showInlineActivity() bool {
+	return m.showAutoActivity() && m.conversation.activity.kind != operationalActivity
 }
 
-func (m model) inlineThinkingLine(animated bool) string {
-	width := m.conversationWidth()
-	indent := min(2, width-1)
-	text := thinkingActivity
-	if animated {
-		spinner := m.spinner.View()
-		if ansi.StringWidth(spinner)+1+ansi.StringWidth(text) <= width-indent {
-			text = spinner + " " + text
+func (m model) inlineActivityBlock() string {
+	activity := m.conversation.activity
+	text := activity.text
+	if activity.kind == liveThinking {
+		text = strings.TrimSpace(safeText(text))
+		if text == "" {
+			text = thinkingActivity
 		}
+		text = ansi.Wrap(text, m.readingWidth(), " ")
+	} else {
+		text = ansi.Truncate(text, m.readingWidth(), "…")
 	}
-	return strings.Repeat(" ", indent) + m.theme().muted.Render(ansi.Truncate(text, width-indent, "…"))
+	indent := strings.Repeat(" ", min(2, m.conversationWidth()-1))
+	return m.theme().muted.Render(indent + strings.ReplaceAll(text, "\n", "\n"+indent))
 }
 
 func (m model) conversationView() string {
 	view := m.conversation.View()
-	if view == "" || m.noMotion || !m.showInlineThinking() || !m.conversation.AtBottom() {
+	if view == "" || m.noMotion || !m.showInlineActivity() || !m.conversation.AtBottom() {
 		return view
 	}
 	// The last content row is the live indicator. Draw the spinner on that row
 	// without rebuilding the viewport content on every animation frame.
 	lines := strings.Split(view, "\n")
 	row := m.conversation.TotalLineCount() - m.conversation.YOffset() - 1
-	if row >= 0 && row < len(lines) {
-		lines[row] = m.inlineThinkingLine(true)
+	if row >= 0 && row < len(lines) && m.conversationWidth() >= 3 {
+		lines[row] = m.theme().muted.Render(m.spinner.View()+" ") + ansi.Cut(lines[row], 2, m.conversationWidth())
 	}
 	return strings.Join(lines, "\n")
 }
@@ -518,7 +531,11 @@ func (m model) renderEntry(entry conversationEntry) string {
 		if body == "" {
 			return ""
 		}
-		return "\n" + lipgloss.NewStyle().PaddingLeft(2).Render(body)
+		block := "\n" + t.muted.Render("• ") + strings.ReplaceAll(body, "\n", "\n  ")
+		if entry.completion != "" {
+			block += "\n\n  " + t.muted.Render(ansi.Truncate(entry.completion, m.contentWidth(), "…"))
+		}
+		return block
 	case conversationUser:
 		return m.renderUserEntry(entry, t)
 	case conversationThinking:
@@ -575,14 +592,9 @@ func (m model) renderEntry(entry conversationEntry) string {
 
 func (m model) renderUserEntry(entry conversationEntry, t palette) string {
 	width := m.conversationWidth()
-	text := safeText(entry.text)
-	padding := 1
-	if width < 4 {
-		padding = 0
-	}
-	textWidth := max(1, width-2*padding)
-	bubble := t.userBubble.Width(textWidth).Padding(0, padding).Render(ansi.Wrap(text, textWidth, " "))
-	return "\n" + lipgloss.PlaceHorizontal(width, lipgloss.Right, bubble)
+	body := ansi.Wrap(safeText(entry.text), m.readingWidth(), " ")
+	text := "› " + strings.ReplaceAll(body, "\n", "\n  ")
+	return "\n" + t.userBubble.Width(width).Padding(m.surfacePadding(), 0).Render(text)
 }
 
 func (m model) renderMarkdown(text string) string {
@@ -590,18 +602,19 @@ func (m model) renderMarkdown(text string) string {
 	if clean == "" {
 		return ""
 	}
-	style := "dark"
+	style := styles.DarkStyleConfig
 	if !m.dark {
-		style = "light"
+		style = styles.LightStyleConfig
 	}
 	if _, noColor := os.LookupEnv("NO_COLOR"); noColor {
-		style = "notty"
+		style = styles.NoTTYStyleConfig
 	}
-	width := max(1, m.conversationWidth()-4)
+	style.Document.Margin = new(uint)
+	width := m.readingWidth()
 	if len(clean) > 64*1024 {
 		return ansi.Hardwrap(clean, width, true)
 	}
-	renderer, err := glamour.NewTermRenderer(glamour.WithStandardStyle(style), glamour.WithWordWrap(width))
+	renderer, err := glamour.NewTermRenderer(glamour.WithStyles(style), glamour.WithWordWrap(width))
 	if err != nil {
 		return ansi.Hardwrap(clean, width, true)
 	}
@@ -613,7 +626,8 @@ func (m model) renderMarkdown(text string) string {
 	return strings.TrimSpace(rendered)
 }
 
-func (m model) conversationWidth() int { return max(1, m.contentWidth()-2) }
+func (m model) conversationWidth() int { return max(1, m.width) }
+func (m model) readingWidth() int      { return min(100, m.contentWidth()) }
 
 func toolBody(entry conversationEntry, width int, expanded bool) string {
 	var parts []string

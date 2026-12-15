@@ -20,11 +20,11 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 		m.updateConversationEvent(&execution.Event{RunID: "run", Type: kind, Text: text, Data: []byte(payload)})
 	}
 	send("thinking_delta", "", `{"thinking_delta":"reasoning detail"}`)
-	if got := m.statusLine(); got != "Thinking…" {
+	if got := m.renderConversation(); !strings.Contains(got, "reasoning detail") || m.showFixedStatus() {
 		t.Fatalf("thinking status = %q", got)
 	}
 	send("message_delta", "\x1b[2JChecking 界🙂 files\nsecondary line", "")
-	if got := m.statusLine(); got != "Checking 界🙂 files" {
+	if got := m.renderConversation(); !strings.Contains(got, "Checking 界🙂 files") || strings.Contains(got, "secondary line") || m.showFixedStatus() {
 		t.Fatalf("comment status = %q", got)
 	}
 	send("message_completed", "", `{"message":{"role":"assistant","tool_calls":[{"name":"read_file"}]}}`)
@@ -40,8 +40,8 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 	send("tool_completed", "", `{"tool_result":{"tool_call_id":"list","tool_name":"list_files"}}`)
 	send("message_started", "", "")
 	send("message_delta", "Final answer", "")
-	if strings.Contains(m.renderConversation(), "Final answer") {
-		t.Fatal("unclassified text was committed to history")
+	if strings.Count(m.renderConversation(), "Final answer") != 1 || m.showFixedStatus() {
+		t.Fatal("expected one inline preview while awaiting classification")
 	}
 	send("message_completed", "", `{"message":{"role":"assistant"}}`)
 	for _, want := range []string{"Final answer", "› Ran 2 tools · 1 failed", "secondary line"} {
@@ -84,6 +84,7 @@ func TestAutoThinkingRendersInScrollableConversation(t *testing.T) {
 			m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, name == "no motion")
 			m = m.withTestRun("run")
 			m.conversation.display = "auto"
+			m.appendUser("Earlier request", "You")
 			m.appendUser("Review this change 界🙂", "You")
 			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_started"})
 			m.resize()
@@ -94,28 +95,42 @@ func TestAutoThinkingRendersInScrollableConversation(t *testing.T) {
 			}
 			_, afterPrompt, found := strings.Cut(view, "Review this change 界🙂")
 			_, nextRow, _ := strings.Cut(afterPrompt, "\n")
+			padding, nextRow, _ := strings.Cut(nextRow, "\n")
+			gap, nextRow, _ := strings.Cut(nextRow, "\n")
 			line, _, _ := strings.Cut(nextRow, "\n")
-			if !found || strings.TrimSpace(line) != indicator {
+			if !found || strings.TrimSpace(padding+gap) != "" || strings.TrimSpace(line) != indicator {
 				t.Fatalf("expected %q directly after the user message in %q", indicator, view)
 			}
 			if strings.Count(view, thinkingActivity) != 1 || strings.Contains(strings.Join(m.defaultFixedParts(), "\n"), thinkingActivity) {
 				t.Fatalf("expected one inline thinking indicator in %q", view)
 			}
-			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "thinking_delta", Data: []byte(`{"thinking_delta":"reasoning detail"}`)})
-			if got := m.renderConversation(); strings.Contains(got, "Thought") || strings.Contains(got, "reasoning detail") {
-				t.Fatalf("active thought showed duplicate or detailed text in %q", got)
+			for _, data := range []string{`{"thinking_delta":"Li a visão "}`, `{"thinking_delta":"geral.\n\u001b[2JConferindo 界🙂"}`} {
+				m.updateConversationEvent(&execution.Event{RunID: "run", Type: "thinking_delta", Data: []byte(data)})
 			}
+			got := m.View().Content
+			if strings.Count(got, "Li a visão geral.") != 1 || strings.Count(got, "Conferindo 界🙂") != 1 || strings.Contains(got, "Thought") || strings.Contains(got, thinkingActivity) || strings.Contains(got, "\x1b") || strings.Contains(strings.Join(m.defaultFixedParts(), "\n"), "Conferindo") {
+				t.Fatalf("expected the streamed thought only in history: %q", got)
+			}
+			if strings.Count(strings.Split(got, "Li a visão geral.")[0], "\n") != strings.Count(strings.Split(view, thinkingActivity)[0], "\n") {
+				t.Fatal("thinking text moved away from the response position")
+			}
+			m.conversation.display = "hidden"
+			m.resize()
+			if strings.Contains(m.View().Content, "Conferindo") {
+				t.Fatal("hidden mode exposed thinking")
+			}
+			m.conversation.display = "auto"
 			resized, _ := m.Update(tea.WindowSizeMsg{Width: 26, Height: 9})
 			m = resized.(model)
-			if !strings.Contains(m.View().Content, thinkingActivity) || !m.composer.editor.Focused() {
+			if !strings.Contains(m.View().Content, "Conferindo 界🙂") || !m.composer.editor.Focused() {
 				t.Fatal("resize hid the latest activity or moved composer focus")
 			}
 			m.conversation.GotoTop()
-			if strings.Contains(m.View().Content, thinkingActivity) {
-				t.Fatal("thinking indicator stayed visible after scrolling up")
+			if strings.Contains(m.View().Content, "Conferindo") {
+				t.Fatal("thinking text stayed visible after scrolling up")
 			}
 			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_delta", Text: "Response"})
-			if got := m.renderConversation(); !strings.Contains(got, "› Thought") || strings.Contains(got, thinkingActivity) {
+			if got := m.renderConversation(); !strings.Contains(got, "› Thought") || strings.Contains(got, "Conferindo") || !strings.Contains(got, "Response") {
 				t.Fatalf("completed thought did not replace the indicator in %q", got)
 			}
 		})
@@ -187,5 +202,43 @@ func TestActivitySelectorRestoresFocusAndSavesSelection(t *testing.T) {
 	m.conversation.activity = conversationActivity{text: strings.Repeat("界🙂", 30)}
 	if got := m.statusLine(); ansi.StringWidth(got) > m.contentWidth() || strings.ContainsRune(got, '\n') {
 		t.Fatalf("activity exceeds narrow layout: %q", got)
+	}
+}
+
+func TestAutoPreviewOccupiesAssistantRowUntilConfirmation(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	for _, kind := range []string{"message_delta", "text_delta"} {
+		t.Run(kind, func(t *testing.T) {
+			m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, kind == "text_delta")
+			m.conversation.display = "auto"
+			m.appendUser("Revise o projeto", "You")
+			m = m.withTestRun("run")
+			send := func(event execution.Event) {
+				event.RunID = "run"
+				next, _ := m.Update(runUpdateMsg{runIdentity: m.run.identity(), open: true, update: execution.Update{Event: &event}})
+				m = next.(model)
+			}
+			row := func(text string) int {
+				t.Helper()
+				view := ansi.Strip(m.View().Content)
+				if strings.Count(view, text) != 1 || strings.Contains(strings.Join(m.defaultFixedParts(), "\n"), text) {
+					t.Fatalf("expected %q only in history: %q", text, view)
+				}
+				before, _, _ := strings.Cut(view, text)
+				return strings.Count(before, "\n")
+			}
+			send(execution.Event{Type: "message_started"})
+			target := row(thinkingActivity)
+			send(execution.Event{Type: kind, Text: "Li a visão geral"})
+			send(execution.Event{Type: kind, Text: " do repositório.\nSegunda linha."})
+			const preview = "Li a visão geral do repositório."
+			if row(preview) != target || strings.Contains(m.View().Content, "Segunda linha.") {
+				t.Fatal("preview moved or expanded before confirmation")
+			}
+			send(execution.Event{Type: "message_completed", Data: []byte(`{"message":{"role":"assistant","tool_calls":[{"name":"read_file"}]}}`)})
+			if row(preview) != target || !strings.Contains(m.View().Content, "Segunda linha.") {
+				t.Fatal("confirmed commentary did not replace the preview in place")
+			}
+		})
 	}
 }

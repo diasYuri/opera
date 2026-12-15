@@ -79,7 +79,13 @@ func approvalFor(ctx context.Context, workspace, mode string, pending *agent.Pen
 			old = append(old, data...)
 		}
 	}
-	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append(append([]byte(mode+"\x00"+path+"\x00"), pending.ToolCall.Arguments...), old...)))
+	// Match the JSON representation used when the checkpoint is persisted.
+	// Whitespace in provider arguments must not invalidate a decision on resume.
+	arguments, err := json.Marshal(json.RawMessage(pending.ToolCall.Arguments))
+	if err != nil {
+		return nil, err
+	}
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256(append(append([]byte(mode+"\x00"+path+"\x00"), arguments...), old...)))
 	view := &Approval{ID: fmt.Sprintf("%x", sha256.Sum256([]byte(pending.Request.ApprovalID+fingerprint))), Agent: "main", Tool: pending.ToolCall.Name, Arguments: policy.Redact(pending.ToolCall.Arguments), Path: path, Fingerprint: fingerprint, RuntimeID: pending.Request.ApprovalID}
 	if pending.ToolCall.Name == "write_file" {
 		view.Diff = "--- " + path + "\n+++ " + path + "\n-" + strings.ReplaceAll(string(old), "\n", "\n-") + "\n+" + strings.ReplaceAll(args.Content, "\n", "\n+")

@@ -13,7 +13,7 @@ func (a App) onboard(ctx context.Context, cfg config.Resolved) (config.Resolved,
 	if !a.IsTTY {
 		return cfg, errors.New("onboarding requires a TTY")
 	}
-	provider, model, policy := cfg.String("provider"), cfg.String("model"), cfg.String("policy")
+	provider, model := cfg.String("provider"), cfg.String("model")
 	if provider == "" {
 		provider = "openai"
 	}
@@ -41,15 +41,14 @@ func (a App) onboard(ctx context.Context, cfg config.Resolved) (config.Resolved,
 			}
 			return nil
 		}),
-		huh.NewSelect[string]().Title("Workspace policy").Description("Ask is recommended. Project files cannot grant permissions.").Options(huh.NewOption("Ask (recommended)", "ask"), huh.NewOption("Read-only", "read-only"), huh.NewOption("Trusted", "trusted")).Value(&policy),
 	)).WithInput(a.In).WithOutput(a.Out).WithHeight(16).WithAccessible(cfg.Bool("ui.accessible"))
 	if err := form.RunWithContext(ctx); err != nil {
 		return cfg, err
 	}
-	if err := config.SaveWorkspaceSelection(cfg.Paths, provider, model, policy); err != nil {
+	if err := config.SaveWorkspaceModel(cfg.Paths, provider, model); err != nil {
 		return cfg, err
 	}
-	for key, value := range map[string]string{"provider": provider, "model": model, "policy": policy} {
+	for key, value := range map[string]string{"provider": provider, "model": model} {
 		cfg.Values[key] = config.Value{Value: value, Source: "user-workspace"}
 	}
 	return cfg, nil

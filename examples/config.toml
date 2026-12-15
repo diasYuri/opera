@@ -4,7 +4,7 @@
 provider = "openai"
 model = "" # Choose a model you can access; inspect `opera models`.
 thinking = "off"
-policy = "ask"
+# policy = "ask" # Uncomment to review tool effects. The default is trusted.
 credential_ref = "default"
 
 # User configuration only. Remove this table from project configuration.

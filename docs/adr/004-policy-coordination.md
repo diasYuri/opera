@@ -2,7 +2,9 @@
 
 Status: configuration boundary implemented in F0; operation enforcement is F1/F3.
 
-Default to `ask`; offer `read-only` and explicit `trusted`. Project configuration
+Default to `trusted` so tools can run without per-operation prompts. Users can
+select `ask` for review or `read-only` to deny effects. Model selection never
+persists an implicit policy. Project configuration
 may reduce policy but cannot increase the user-configured ceiling. Reject attempts
 to elevate and require fixing the project file; flags/environment cannot hide an
 invalid lower layer. Credential-store selection is never project-controlled.

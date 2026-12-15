@@ -651,7 +651,7 @@ func (s *chatSession) SetSetting(ctx context.Context, key, value string) (string
 			s.mu.Unlock()
 			return "", errors.New("policy changes require an idle execution")
 		}
-		if err := config.ValidateWorkspaceSelection(s.cfg.String("provider"), s.cfg.String("model"), value); err != nil {
+		if _, err := config.ParseWorkspacePreference("policy", value); err != nil {
 			s.mu.Unlock()
 			return "", err
 		}
@@ -1141,7 +1141,7 @@ func (s *chatSession) Command(ctx context.Context, text string) (string, error) 
 			candidate.Values["base_url"] = config.Value{Value: "", Source: "interactive"}
 		}
 		// Validate the selection before changing the runtime.
-		if err := config.ValidateWorkspaceSelection(parts[1], parts[2], candidate.String("policy")); err != nil {
+		if err := config.ValidateWorkspaceModel(parts[1], parts[2]); err != nil {
 			return "", err
 		}
 		if s.runtime != nil {
@@ -1150,7 +1150,7 @@ func (s *chatSession) Command(ctx context.Context, text string) (string, error) 
 			}
 		}
 		s.cfg = candidate
-		if err := config.SaveWorkspaceSelection(candidate.Paths, parts[1], parts[2], candidate.String("policy")); err != nil {
+		if err := config.SaveWorkspaceModel(candidate.Paths, parts[1], parts[2]); err != nil {
 			return "", fmt.Errorf("model selected, but workspace settings could not be saved: %w", err)
 		}
 		return "Model selected. Ready to chat.", nil
@@ -1189,7 +1189,7 @@ func (a App) interactiveChat(ctx context.Context, cfg config.Resolved, opts core
 	if cfg.Bool("ui.accessible") {
 		return a.accessibleChat(ctx, cfg.String("ui.activity"), session)
 	}
-	code, err := ui.Chat(ctx, session, a.In, a.Out, request, cfg.Bool("ui.no_motion"))
+	code, err := ui.Chat(ctx, session, a.In, a.Out, request, ui.ChatOptions{Version: a.Version, NoMotion: cfg.Bool("ui.no_motion")})
 	if err != nil {
 		return a.fail(1, err, false)
 	}

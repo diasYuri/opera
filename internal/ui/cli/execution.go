@@ -62,9 +62,9 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 		}
 		request.ID = opts.args[1]
 	}
-	if command == "onboarding" || command != "chat" && !opts.management && request.ID == "" && (cfg.String("provider") == "" || cfg.String("model") == "" || cfg.Values["policy"].Source == "default") {
+	if command == "onboarding" || command != "chat" && !opts.management && request.ID == "" && (cfg.String("provider") == "" || cfg.String("model") == "") {
 		if !a.IsTTY || jsonl {
-			return a.fail(2, errors.New("choose provider, model and workspace policy explicitly via flags, environment or configuration; no forms are opened without a TTY"), jsonl)
+			return a.fail(2, errors.New("choose provider and model explicitly via flags, environment or configuration; no forms are opened without a TTY"), jsonl)
 		}
 		var err error
 		cfg, err = a.onboard(ctx, cfg)
@@ -135,7 +135,7 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 	if (command == "chat" || command == "resume" && a.IsTTY) && !jsonl && !cfg.Bool("ui.accessible") {
 		session := newChatSession(a, cfg, harnessOpts, runtime)
 		cleanupRuntime = session.Close
-		code, err := ui.Chat(ctx, session, a.In, a.Out, request, cfg.Bool("ui.no_motion"))
+		code, err := ui.Chat(ctx, session, a.In, a.Out, request, ui.ChatOptions{Version: a.Version, NoMotion: cfg.Bool("ui.no_motion")})
 		if err != nil {
 			return a.fail(1, err, false)
 		}

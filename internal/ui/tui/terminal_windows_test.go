@@ -45,7 +45,7 @@ func TestConPTYChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err = Chat(ctx, terminalExecutor{}, os.Stdin, output, execution.Request{Prompt: "fixture"}, true)
+	_, err = Chat(ctx, terminalExecutor{}, os.Stdin, output, execution.Request{Prompt: "fixture"}, ChatOptions{NoMotion: true})
 	if err != nil {
 		_, _ = fmt.Fprintln(output, err)
 		os.Exit(22)

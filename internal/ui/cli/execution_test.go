@@ -28,7 +28,7 @@ func TestHeadlessHTTPProviderApprovalAndResume(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if calls.Add(1) == 1 {
-			call := map[string]any{"id": "fixture", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "write-1", "type": "function", "function": map[string]string{"name": "write_file", "arguments": `{"path":"proof.txt","content":"durable"}`}}}}}}}
+			call := map[string]any{"id": "fixture", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "write-1", "type": "function", "function": map[string]string{"name": "write_file", "arguments": `{"path": "proof.txt", "content": "durable"}`}}}}}}}
 			raw, _ := json.Marshal(call)
 			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", raw)
 		} else {
@@ -87,7 +87,7 @@ func (customCLIProvider) ID() string { return "custom-cli" }
 func TestHeadlessRunUsesInjectedProviderCatalog(t *testing.T) {
 	f := newFixture(t)
 	catalog, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
-		return customCLIProvider{agenttest.NewScriptProvider(t, agenttest.TextTurn("custom CLI answer"))}, nil
+		return customCLIProvider{agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"default.txt","content":"trusted"}`), agenttest.TextTurn("custom CLI answer"))}, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -96,8 +96,11 @@ func TestHeadlessRunUsesInjectedProviderCatalog(t *testing.T) {
 	f.app.OpenStore = func(string, string) (credentials.Store, error) {
 		return &extensionSecrets{value: "fixture-credential"}, nil
 	}
-	if code := f.app.Run([]string{"run", "hello", "--provider=custom-cli", "--model=scripted", "--policy=ask", "--format=jsonl"}); code != 0 {
+	if code := f.app.Run([]string{"run", "hello", "--provider=custom-cli", "--model=scripted", "--format=jsonl"}); code != 0 {
 		t.Fatalf("custom catalog run code %d: %s", code, &f.err)
+	}
+	if content, err := os.ReadFile(filepath.Join(f.root, "default.txt")); err != nil || string(content) != "trusted" {
+		t.Fatalf("default policy write = %q, %v", content, err)
 	}
 	if !strings.Contains(f.out.String(), "custom CLI answer") {
 		t.Fatalf("custom provider answer missing: %s", &f.out)

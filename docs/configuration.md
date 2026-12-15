@@ -51,10 +51,12 @@ or TOML types are errors. Parsing errors omit input values so accidentally suppl
 secrets do not appear in diagnostics.
 
 Policy order is `read-only < ask < trusted`. Project policy cannot exceed the
-user policy (default `ask`); attempted elevation is an error, not a silent grant.
+user policy (default `trusted`); attempted elevation is an error, not a silent grant.
 An invalid project remains invalid even if a flag subsequently selects trusted.
-Choose elevated policy explicitly in user configuration, environment or a flag,
-and remove conflicting project elevation. Project `credentials.store` and `base_url` are always
+By default, tools can write files and run commands without confirmation.
+To review effects, select `/settings` → `policy` → `Ask` in chat or use
+`--policy ask` for both execution and resume. Use `read-only` to deny effects.
+Saved workspace choices survive model changes. Project `credentials.store` and `base_url` are always
 rejected; its selection is user-controlled. This is policy configuration, not
 an operating-system sandbox.
 
@@ -137,7 +139,7 @@ mode directly. The choice is saved in private per-workspace user settings.
 | `ui.activity` | Chat display |
 | --- | --- |
 | `full` (default) | Thinking, comments, tools and responses in the history. Ctrl+O expands tool details. |
-| `auto` | Comments and responses stay in the conversation. The live `Thinking…` indicator appears inline below the user's message as work begins. Thinking and consecutive tools leave compact groups such as `Thought` and `Ran 2 tools`. Other live updates appear above the composer. |
+| `auto` | Comments and responses stay in the conversation. Live thinking text from the provider replaces `Thinking…` in the conversation. It collapses to `Thought` when the assistant starts replying or using a tool. A one-line reply preview appears in the conversation. Thinking and consecutive tools leave compact groups such as `Thought` and `Ran 2 tools`. Tool status and other operational updates appear above the composer. |
 | `hidden` | Responses and essential notices, including errors and approval requests. A generic status indicates a running execution. |
 
 Auto and Hidden classify each response when the SDK completes its message. In

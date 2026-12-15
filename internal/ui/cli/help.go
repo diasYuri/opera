@@ -16,7 +16,7 @@ Execution:
   sessions inspect|export <run-id>      Inspect/export redacted durable records
   sessions branch <run-id> [version]   Branch a completed current/archived checkpoint
   resume <run-id>                      Explicit checkpoint/approval recovery
-  onboarding                          Choose provider, model and workspace policy
+  onboarding                          Choose provider and model
   update [check|apply]                Check for or install the latest Opera release
   deps [check|update]                  Check or update Go module dependencies
   reconcile <run-id> <key> <result>    Record an explicitly observed uncertain effect
@@ -58,7 +58,7 @@ Flags (accepted before or after a command):
   --provider <id>            Provider selection
   --model <id>               Model selection
   --base-url <url>           Explicit user-controlled provider endpoint
-  --policy <policy>          read-only, ask (recommended), or trusted
+  --policy <policy>          trusted (default, no approvals), ask, or read-only
   --approve <approval-id>    Resume the exact reviewed operation
   --deny <approval-id>       Resume with an explicit denial
   --format <format>          Event transport: text (default) or jsonl

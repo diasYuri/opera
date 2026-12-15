@@ -17,8 +17,8 @@ atomic replacement and user-only permissions/ACLs.
 ```sh
 opera mcp add local stdio /absolute/path/to/server -- arg1 arg2
 opera mcp add service streamable_http https://example.com/mcp mcp-token-reference
-opera mcp enable local
-opera resume <run-id> --approve <approval-id>
+opera mcp enable local --policy ask
+opera resume <run-id> --approve <approval-id> --policy ask
 opera mcp disable local
 opera mcp refresh service
 opera extensions add example.echo /absolute/path/to/module logs y_tools
@@ -26,9 +26,10 @@ opera extensions load example.echo
 opera extensions unload example.echo
 ```
 
-The initial `ask` policy persists approval before executing external code.
-`trusted` is an explicit user policy choice; `read-only` rejects activation and
-external mutations. Approval binds server configuration or module bytes,
+The default `trusted` policy allows activation without prompting. The example
+selects `ask` to persist approval before executing external code.
+`read-only` rejects activation and external mutations. Approval binds server
+configuration or module bytes,
 manifest and grants. Changes require new consent. Disabling a broken WASM module
 does not require its file to remain available. Adding a configuration starts no
 server, module or provider. Never put literal credentials in command arguments.

@@ -24,29 +24,28 @@ func (m *model) applyThemePreference() {
 // the composition legible on light, dark, transparent and colorless themes.
 type palette struct {
 	text, muted, accent, info, model, warning, error, success lipgloss.Style
-	border, added, removed, userBubble                        lipgloss.Style
+	composer, added, removed, userBubble                      lipgloss.Style
 }
 
 func (m model) theme() palette {
 	plain := lipgloss.NewStyle()
 	if _, disabled := os.LookupEnv("NO_COLOR"); disabled {
-		return palette{text: plain, muted: plain, accent: plain, info: plain, model: plain, warning: plain, error: plain, success: plain, border: plain, added: plain, removed: plain, userBubble: plain}
+		return palette{text: plain, muted: plain, accent: plain, info: plain, model: plain, warning: plain, error: plain, success: plain, composer: plain, added: plain, removed: plain, userBubble: plain}
 	}
 	// Each theme uses semantic colors so all UI components stay consistent.
-	// Backgrounds remain terminal-owned; only the user's message bubble gets a
-	// restrained background tint, matching the existing interface behavior.
+	// Only user messages and the composer tint the terminal background.
 	colors := map[string][9]string{
-		"midnight": {"245", "103", "103", "179", "179", "167", "108", "103", "236"},
-		"ocean":    {"245", "109", "109", "179", "179", "167", "108", "109", "236"},
-		"forest":   {"245", "108", "108", "179", "179", "167", "108", "108", "236"},
-		"sunset":   {"245", "137", "137", "179", "179", "167", "108", "137", "236"},
-		"mono":     {"245", "250", "250", "252", "252", "248", "252", "250", "236"},
+		"midnight": {"245", "103", "103", "179", "179", "167", "108", "236", "237"},
+		"ocean":    {"245", "109", "109", "179", "179", "167", "108", "236", "237"},
+		"forest":   {"245", "108", "108", "179", "179", "167", "108", "236", "237"},
+		"sunset":   {"245", "137", "137", "179", "179", "167", "108", "236", "237"},
+		"mono":     {"245", "250", "250", "252", "252", "248", "252", "236", "237"},
 	}
 	if c, ok := colors[m.themeMode]; ok {
 		return palette{
 			text: plain, muted: plain.Foreground(lipgloss.Color(c[0])), accent: plain.Foreground(lipgloss.Color(c[1])),
 			info: plain.Foreground(lipgloss.Color(c[2])), warning: plain.Foreground(lipgloss.Color(c[3])), model: plain.Foreground(lipgloss.Color(c[4])), error: plain.Foreground(lipgloss.Color(c[5])),
-			success: plain.Foreground(lipgloss.Color(c[6])), border: plain.Foreground(lipgloss.Color(c[7])),
+			success: plain.Foreground(lipgloss.Color(c[6])), composer: plain.Background(lipgloss.Color(c[7])),
 			added: plain.Foreground(lipgloss.Color(c[6])), removed: plain.Foreground(lipgloss.Color(c[5])),
 			userBubble: plain.Foreground(lipgloss.Color("255")).Background(lipgloss.Color(c[8])),
 		}
@@ -55,17 +54,17 @@ func (m model) theme() palette {
 		return palette{
 			text: plain, muted: plain.Foreground(lipgloss.Color("245")), accent: plain.Foreground(lipgloss.Color("109")),
 			info: plain.Foreground(lipgloss.Color("109")), model: plain.Foreground(lipgloss.Color("179")), warning: plain.Foreground(lipgloss.Color("179")), error: plain.Foreground(lipgloss.Color("167")),
-			success: plain.Foreground(lipgloss.Color("108")), border: plain.Foreground(lipgloss.Color("109")),
+			success: plain.Foreground(lipgloss.Color("108")), composer: plain.Background(lipgloss.Color("236")),
 			added: plain.Foreground(lipgloss.Color("108")), removed: plain.Foreground(lipgloss.Color("167")),
-			userBubble: plain.Foreground(lipgloss.Color("255")).Background(lipgloss.Color("236")),
+			userBubble: plain.Foreground(lipgloss.Color("255")).Background(lipgloss.Color("237")),
 		}
 	}
 	return palette{
 		text: plain, muted: plain.Foreground(lipgloss.Color("240")), accent: plain.Foreground(lipgloss.Color("67")),
 		info: plain.Foreground(lipgloss.Color("67")), model: plain.Foreground(lipgloss.Color("137")), warning: plain.Foreground(lipgloss.Color("137")), error: plain.Foreground(lipgloss.Color("131")),
-		success: plain.Foreground(lipgloss.Color("65")), border: plain.Foreground(lipgloss.Color("67")),
+		success: plain.Foreground(lipgloss.Color("65")), composer: plain.Background(lipgloss.Color("254")),
 		added: plain.Foreground(lipgloss.Color("65")), removed: plain.Foreground(lipgloss.Color("131")),
-		userBubble: plain.Foreground(lipgloss.Color("238")).Background(lipgloss.Color("254")),
+		userBubble: plain.Foreground(lipgloss.Color("238")).Background(lipgloss.Color("253")),
 	}
 }
 
@@ -75,7 +74,7 @@ func (m *model) styleEditor() {
 	if strings.HasPrefix(strings.TrimSpace(m.composer.editor.Value()), "!") {
 		textStyle, promptStyle = t.warning, t.warning
 	}
-	state := textarea.StyleState{Text: textStyle, Placeholder: t.muted, Prompt: promptStyle, EndOfBuffer: t.muted}
+	state := textarea.StyleState{Base: t.composer, Text: textStyle, Placeholder: t.muted, Prompt: promptStyle, EndOfBuffer: t.muted}
 	styles := textarea.Styles{Focused: state, Blurred: state}
 	// A steady virtual cursor keeps idle chat free of redraw timers.
 	styles.Cursor.Blink = false

@@ -352,3 +352,61 @@ func TestPolicySelectionUsesHighlightedOption(t *testing.T) {
 		t.Fatalf("policy save result was not reported: status=%q", got)
 	}
 }
+
+func TestAskPolicyAndApprovalKeyboardReview(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	for _, deny := range []bool{false, true} {
+		e := &navigationTestExecutor{}
+		m := newModel(t.Context(), e, execution.Request{}, true)
+		send := func(msg tea.Msg) tea.Cmd {
+			next, cmd := m.Update(msg)
+			m = next.(model)
+			return cmd
+		}
+		key := func(code rune) tea.Cmd { return send(tea.KeyPressMsg{Code: code}) }
+		send(tea.WindowSizeMsg{Width: 80, Height: 24})
+		m.openSetting(SettingItem{Key: "policy", Value: "trusted"})
+		key(tea.KeyUp)
+		key(tea.KeyEnter)
+		if view := m.View().Content; !strings.Contains(view, "policy: ask?") || !strings.Contains(view, "› Apply policy") {
+			t.Fatalf("unclear confirmation: %q", view)
+		}
+		save := key(tea.KeyEnter)
+		send(save())
+		if e.settingValue != "ask" || !m.composer.editor.Focused() {
+			t.Fatal("ask not saved or composer lost focus")
+		}
+		capture := &requestCaptureExecutor{}
+		m.service = capture
+		m.finishRun(&execution.Result{ID: "review-run", State: "awaiting_approval", ExitCode: 3, Approval: &execution.Approval{ID: "decision", Tool: "write_file", Path: strings.Repeat("界/", 40) + "proof.txt", Diff: "+verified"}}, nil)
+		send(tea.WindowSizeMsg{Width: 44, Height: 12})
+		if view := m.View().Content; !strings.Contains(view, "proof.txt") || !strings.Contains(view, "› Allow operation") || strings.Contains(view, "\x1b[") {
+			t.Fatalf("approval: %q", view)
+		}
+		m.composer.editor.SetValue("/details")
+		key(tea.KeyEnter)
+		if !m.overlay.panelOpen || !strings.Contains(m.overlay.panel.View(), "write_file") {
+			t.Fatal("approval details unavailable")
+		}
+		key(tea.KeyEscape)
+		if deny {
+			key(tea.KeyDown)
+		}
+		if !m.composer.editor.Focused() || deny != strings.Contains(m.View().Content, "› Deny operation") {
+			t.Fatal("wrong focus or decision after review")
+		}
+		cmd := key(tea.KeyEnter)
+		if cmd == nil || m.approval != nil {
+			t.Fatal("decision did not resume execution")
+		}
+		if batch, ok := cmd().(tea.BatchMsg); ok {
+			for _, run := range batch {
+				run()
+			}
+		}
+		req := capture.request
+		if req.ID != "review-run" || deny && (req.Deny != "decision" || req.Approve != "") || !deny && (req.Approve != "decision" || req.Deny != "") {
+			t.Fatalf("wrong approval request: %+v", req)
+		}
+	}
+}

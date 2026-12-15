@@ -27,7 +27,7 @@ func Schema() []Field {
 		{Key: "search.provider", Kind: "string", Default: "", Choices: []string{"", "native", "brave", "disabled"}},
 		{Key: "thinking", Kind: "string", Default: "off", Choices: []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}},
 		{Key: "base_url", Kind: "string", Default: ""},
-		{Key: "policy", Kind: "string", Default: "ask", Choices: []string{"read-only", "ask", "trusted"}},
+		{Key: "policy", Kind: "string", Default: "trusted", Choices: []string{"read-only", "ask", "trusted"}},
 		{Key: "credential_ref", Kind: "string", Default: "default"},
 		{Key: "credentials.store", Kind: "string", Default: "keyring", Choices: []string{"keyring", "file"}},
 		{Key: "output.format", Kind: "string", Default: "text", Choices: []string{"text", "jsonl"}},

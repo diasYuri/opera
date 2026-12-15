@@ -56,7 +56,10 @@ func TestTerminalLoginSubmenuAndCancellation(t *testing.T) {
 	}()
 	e := &loginExecutor{providers: []execution.LoginProvider{{ID: "openai", Name: "OpenAI", Description: "ChatGPT subscription"}}, waitForCancel: true}
 	done := make(chan error, 1)
-	go func() { _, err := Chat(ctx, e, slave, slave, execution.Request{}, true); done <- err }()
+	go func() {
+		_, err := Chat(ctx, e, slave, slave, execution.Request{}, ChatOptions{NoMotion: true})
+		done <- err
+	}()
 	wait := func(stage int) {
 		t.Helper()
 		select {

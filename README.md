@@ -41,7 +41,7 @@ opera chat
 
 ## Why Opera
 
-- **Reviewable changes:** the default `ask` policy prompts before mutations and
+- **Reviewable changes:** the optional `ask` policy prompts before mutations and
   binds approvals to the operation and file state.
 - **Long-running conversations:** Backstage consolidates session context and
   compacts history as the model's context window fills. Continue or branch from
@@ -77,7 +77,9 @@ then run the same `go build` command and `./bin/opera.exe`.
 
 Configuration precedence is **flags → OPERA_* → project → user → defaults**.
 See [configuration](docs/configuration.md), the [example TOML](examples/config.toml)
-and the [CLI/output contract](docs/cli-contract.md). The default policy is `ask`.
+and the [CLI/output contract](docs/cli-contract.md). By default, `trusted` lets
+tools write files and run commands without asking.
+Use `/settings` → `policy` → `Ask` for per-operation review or `Read only` to block writes.
 Project configuration cannot elevate the user's policy or select a secret store.
 
 Secrets are stored in the native keyring by default. `auth set <reference>` reads
@@ -126,16 +128,16 @@ daemon, remote worker service or automatic worktree.
 ./bin/opera chat
 ./bin/opera run "Inspect this workspace" --provider openai --model gpt-5-mini --policy ask
 ./bin/opera run "Create proof.txt with the requested content" --provider openai --model gpt-5-mini --policy ask --format jsonl
-./bin/opera resume <run-id> --approve <approval-id>
-./bin/opera resume <run-id> --deny <approval-id>
+./bin/opera resume <run-id> --approve <approval-id> --policy ask
+./bin/opera resume <run-id> --deny <approval-id> --policy ask
 ```
 
 Use a provider API-key environment variable or `auth set`/`auth login`; never put
-credentials in the prompt or flags. Onboarding saves provider/model/workspace
-policy in a private **user-owned workspace settings file**, outside project files.
+credentials in the prompt or flags. Onboarding saves the provider and model in a
+private **user-owned workspace settings file**, outside project files.
 Interactive chat can start before configuration: `/login` opens the provider
 submenu, connects your account and then offers its models. Headless execution
-requires explicit provider/model/policy selection and never opens forms. The
+requires a provider and model and never opens forms. The
 OpenAI-compatible provider requires a user-controlled `--base-url`; OpenRouter,
 Groq and DeepSeek use their published compatible endpoints by default and allow
 a user-controlled `base_url` override. Projects cannot redirect credentials.
@@ -236,8 +238,8 @@ resources only when needed. See [Agent Skills](docs/skills.md).
 ./bin/opera memory search tests
 ```
 
-Adding a configuration leaves it disabled. Activation uses the workspace policy
-and persists pending approval with exit 3. Approve using `resume` as above.
+Adding a configuration leaves it disabled. Under `ask`, activation persists a pending
+approval and exits with code 3. Approve using `resume` as above.
 Management commands use a deterministic local provider through the same durable
 runner, without a model API credential. `tools call <name> '<JSON>'` executes
 registered tools with normal approvals, mutation serialization and checkpoints.

@@ -6,15 +6,18 @@ once; streaming follows the bottom only when already viewing the latest output. 
 multiline paste and history are covered by deterministic/PTY fixtures.
 
 The chat follows a minimal, single-column layout inspired by Codex and pi. A
-compact banner identifies the session; the composer uses thin horizontal rules
-and grows from one to five lines as you type or paste. The footer shows the
-current provider/model and workspace, with shortcuts for the active state.
+compact header identifies Opera, its version and the workspace path. User
+messages start with `›` and responses with `•`. These markers remain visible
+with `NO_COLOR`. The borderless composer grows from one to five lines as you
+type or paste. The footer shows the model, effort and workspace. It offers
+`/help` at rest, cancellation during a run and a way back to the latest output
+when reading older messages.
 Temporary viewers take keyboard focus; Esc returns it to the composer.
 
 | Action | Keyboard / command |
 | --- | --- |
 | Send | Enter |
-| New line | Alt+Enter or Ctrl+J |
+| New line | Shift+Enter, Alt+Enter or Ctrl+J |
 | Recall input | Alt+Up / Alt+Down |
 | Scroll message history | PageUp / PageDown or mouse wheel over history |
 | Latest messages | Ctrl+End |

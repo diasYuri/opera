@@ -27,6 +27,7 @@ func newModel(ctx context.Context, service Executor, initial execution.Request, 
 	editor.Focus()
 	cwd, _ := os.Getwd()
 	m := model{ctx: ctx, service: service, composer: composerModel{editor: editor}, conversation: newConversationModel(), spinner: spinner.New(spinner.WithSpinner(spinner.Line)), keys: keys, workspace: filepath.Base(cwd), workspaceRoot: cwd, noMotion: noMotion, dark: true, systemDark: true, themeMode: "system", status: "Ready", resume: initial, runtimeMode: execution.RuntimeModeDefault, width: 80, height: 24}
+	m.homeDir, _ = os.UserHomeDir()
 	if initial.ID != "" || initial.Prompt != "" {
 		m.run.prepare(ctx)
 	}
@@ -45,9 +46,9 @@ func newModel(ctx context.Context, service Executor, initial execution.Request, 
 func (m *model) refreshContext() {
 	if info, ok := m.service.(SessionInfo); ok {
 		workspace, provider, name := info.SessionInfo()
-		m.workspace, m.provider, m.modelName = filepath.Base(workspace), displayProvider(provider), name
+		m.provider, m.modelName = displayProvider(provider), name
 		if workspace != "" {
-			m.workspaceRoot = workspace
+			m.workspaceRoot, m.workspace = workspace, filepath.Base(workspace)
 		}
 	}
 	if settings, ok := m.service.(SettingsManager); ok {
@@ -77,9 +78,9 @@ func (m model) contentWidth() int { return max(1, m.width-4) }
 func (m *model) resize() {
 	following := m.conversation.AtBottom()
 	offset := m.conversation.YOffset()
-	m.composer.editor.SetWidth(max(1, m.contentWidth()))
+	m.composer.editor.SetWidth(max(1, m.width-2))
 	m.sizeEditor()
-	m.conversation.SetWidth(max(1, m.conversationWidth()))
+	m.conversation.SetWidth(m.conversationWidth())
 	m.resizeSurface()
 	m.conversation.SetHeight(max(0, m.height-m.historyTop()-blockRows(m.defaultFixedParts())-historyComposerGap()))
 
@@ -92,7 +93,7 @@ func (m *model) resize() {
 }
 
 func (m *model) sizeEditor() {
-	width := max(1, m.contentWidth()-2)
+	width := m.contentWidth()
 	lines := strings.Count(ansi.Hardwrap(m.composer.editor.Value(), width, true), "\n") + 1
 	m.composer.editor.SetHeight(min(5, max(1, m.height-4), lines))
 }
@@ -101,13 +102,11 @@ func (m model) sessionLine() string {
 	t := m.theme()
 	parts := []string{}
 	if m.modelName != "" {
-		parts = append(parts, t.model.Render(safeText(m.provider)+"/"+safeText(m.modelName)))
-	}
-	if m.reasoningLevel != "" {
-		parts = append(parts, t.info.Render(safeText(m.reasoningLevel)))
+		name := strings.TrimPrefix(m.modelName, m.provider+"/")
+		parts = append(parts, t.model.Render(strings.Join(strings.Fields(safeText(name+" "+m.reasoningLevel)), " ")))
 	}
 	if m.workspace != "" {
-		parts = append(parts, t.success.Render(safeText(m.workspace)))
+		parts = append(parts, t.success.Render(strings.ReplaceAll(safeText(m.workspace), "\n", " ")))
 	}
 	line := strings.Join(parts, t.muted.Render(" · "))
 	if m.runtimeMode != "" && m.runtimeMode != execution.RuntimeModeDefault {
@@ -127,10 +126,17 @@ func (m model) sessionLine() string {
 func (m model) renderHelpLine() string {
 	t := m.theme()
 	parts := strings.Split(m.helpLine(), " · ")
+	used := 0
 	for i, part := range parts {
+		used += ansi.StringWidth(part)
+		if i > 0 && used > m.contentWidth() {
+			parts = parts[:i]
+			break
+		}
+		used += 3
 		key, action, hasAction := strings.Cut(part, " ")
 		if hasAction && isHelpKey(key) {
-			parts[i] = t.accent.Bold(true).Render(key) + " " + t.muted.Render(action)
+			parts[i] = t.text.Render(key) + " " + t.muted.Render(action)
 		} else {
 			parts[i] = t.muted.Render(part)
 		}
@@ -183,21 +189,31 @@ func (m model) updateFrame(msg frameMsg) (tea.Model, tea.Cmd) {
 	return m, m.animate()
 }
 
-func (m model) header() string {
+func (m model) header(compact bool) string {
 	t := m.theme()
-	title := t.accent.Bold(true).Render("Opera")
-	context := "  /  " + safeText(m.workspace)
-	if m.workspace == "" {
-		context = "  /  chat"
+	title := t.accent.Render("›_ ") + t.text.Bold(true).Render("Opera")
+	if m.version != "" && m.width >= 32 {
+		title += t.muted.Render(" (" + strings.Join(strings.Fields(safeText(m.version)), " ") + ")")
 	}
-	if m.width >= 76 && m.modelName != "" {
-		context += "  ·  " + safeText(m.provider) + "/" + safeText(m.modelName)
+	if !compact && m.width >= 12 && m.height >= 12 && m.workspaceRoot != "" {
+		path := m.workspaceRoot
+		if m.homeDir != "" {
+			if path == m.homeDir {
+				path = "~"
+			} else if rest, ok := strings.CutPrefix(path, m.homeDir+string(filepath.Separator)); ok {
+				path = "~" + string(filepath.Separator) + rest
+			}
+		}
+		path = strings.ReplaceAll(safeText(path), "\n", " ")
+		if cut := ansi.StringWidth(path) - (m.contentWidth() - 3); cut > 0 {
+			path = ansi.TruncateLeft(path, cut+1, "…")
+		}
+		title += "\n   " + t.muted.Render(path)
 	}
-	line := title + t.muted.Render(context)
 	if contributed := m.extensionHeader(); contributed != "" {
-		line += "\n" + contributed
+		title += "\n" + contributed
 	}
-	return line
+	return title
 }
 
 func (m model) statusLine() string {
@@ -214,7 +230,7 @@ func (m model) statusLine() string {
 	}
 	if m.run.stream != nil {
 		style = t.accent
-		if m.showAutoActivity() {
+		if m.showAutoActivity() && m.conversation.activity.kind == operationalActivity {
 			status = m.conversation.activity.text
 			style = t.muted
 		}
@@ -233,7 +249,7 @@ func (m model) statusLine() string {
 			status = m.spinner.View() + " " + status
 		}
 	}
-	if m.busy() && m.login == nil && (status == "" || status == "Ready") {
+	if m.busy() && m.login == nil && (status == "" || status == "Ready" || status == "Completed") {
 		status = "Starting…"
 	}
 	return style.Render(ansi.Truncate(status, m.contentWidth(), "…"))
@@ -245,20 +261,22 @@ func (m model) showAutoActivity() bool {
 }
 
 func (m model) showFixedStatus() bool {
-	return !m.showInlineThinking() && (m.run.stream != nil || m.busy() || m.previous != "" || m.lastError != "" || m.status != "Ready" && m.status != "")
+	if m.approval != nil && m.status == "Approval required" {
+		return false
+	}
+	return !m.showInlineActivity() && (m.run.stream != nil || m.busy() || m.lastError != "" || m.status != "Ready" && m.status != "Completed" && m.status != "")
 }
 
 func (m model) helpLine() string {
 	keys := m.keyBindings()
 	enter := keyLabel(keys.submit, "Enter")
-	complete := keyLabel(keys.complete, "Tab")
 	pageUp := keyLabel(keys.pageUp, "PgUp")
 	pageDown := keyLabel(keys.pageDown, "PgDn")
 	bottom := keyLabel(keys.bottom, "Ctrl+End")
 	details := keyLabel(keys.details, "Ctrl+O")
-	activity := "/activity " + m.conversation.display
+
 	if m.approval != nil {
-		return "↑↓ choose · Enter allow/deny · /approve · /deny · /details review"
+		return "↑↓ choose · Enter confirm · /details review · /approve · /deny"
 	}
 	if m.status == "Outcome uncertain · reconcile before retry" {
 		return "Inspect operations, then reconcile before retry · /details"
@@ -273,32 +291,30 @@ func (m model) helpLine() string {
 		return enter + " send a new request · /details error"
 	}
 	if m.run.stream != nil {
-		line := enter + " queue · Esc cancel · " + activity
-		if m.width >= 76 {
-			line += " · " + details + " details · /steer guide"
+		if m.width < 32 {
+			return "Esc cancel"
 		}
-		return line
+		if m.composer.editor.Value() != "" {
+			return enter + " queue · Esc cancel"
+		}
+		return "Esc cancel · " + details + " details"
 	}
 	if m.retryPrevious {
 		return enter + " retry · /retry resume · /details"
 	}
+	if !m.conversation.AtBottom() || m.newConversationItems {
+		return bottom + " latest · " + pageUp + "/" + pageDown + " scroll"
+	}
 	if m.modelName == "" {
-		return "/login connect · /model choose · " + activity + " · /resume sessions · /help"
+		return "/login connect · /model choose · /help"
 	}
-	if m.width < 48 {
-		return enter + " send · Shift+Enter newline"
-	}
-	if m.newConversationItems {
-		return pageUp + "/" + pageDown + " scroll · " + bottom + " latest messages · /messages find"
-	}
-	if m.conversation.TotalLineCount() > 0 && m.width >= 48 {
-		return activity + " · " + pageUp + "/" + pageDown + " scroll · " + bottom + " latest · " + details + " details · /messages find"
-	}
-	historyHint := "↑↓ history"
 	if strings.ContainsRune(m.composer.editor.Value(), '\n') {
-		historyHint = "↑↓ edit text"
+		return enter + " send · ↑↓ edit text"
 	}
-	return enter + " send · " + activity + " · Shift+Enter newline · " + historyHint + " · " + complete + " complete · /help shortcuts"
+	if m.composer.editor.Value() != "" {
+		return enter + " send · ↑↓ history"
+	}
+	return "/help shortcuts"
 }
 
 func (m model) completionView() string {
@@ -387,7 +403,7 @@ func (m model) defaultFixedParts() []string {
 	if question := m.questionView(); question != "" {
 		parts = append(parts, question)
 	}
-	composer := lipgloss.NewStyle().Border(lipgloss.NormalBorder(), true, false, true, false).BorderForeground(t.border.GetForeground())
+	composer := t.composer.Width(max(1, m.width)).Padding(m.surfacePadding(), 0)
 	composerIndex := len(parts)
 	parts = append(parts, composer.Render(m.composer.editor.View()))
 	if subagents := m.subagentListView(); subagents != "" {
@@ -399,29 +415,51 @@ func (m model) defaultFixedParts() []string {
 	if session := m.sessionLine(); session != "" {
 		parts = append(parts, ansi.Truncate(session, width, "…"))
 	}
-	parts = append(parts, ansi.Truncate(m.renderHelpLine(), width, "…"))
+	if len(m.completions) == 0 {
+		parts = append(parts, ansi.Truncate(m.renderHelpLine(), width, "…"))
+	}
 	if footer := m.extensionFooter(); footer != "" {
 		parts = append(parts, footer)
+	}
+	for i := range parts {
+		if i != composerIndex {
+			parts[i] = m.inset(parts[i])
+		}
 	}
 	return fitComposerParts(parts, composerIndex, max(1, m.height-m.historyTop()))
 }
 
+func (m model) surfacePadding() int {
+	if m.height < 16 {
+		return 0
+	}
+	return 1
+}
+
+func (m model) inset(block string) string {
+	if m.width <= 4 {
+		return block
+	}
+	return "  " + strings.ReplaceAll(block, "\n", "\n  ")
+}
+
 func (m model) View() tea.View {
-	width := m.contentWidth()
 	var parts []string
 	if m.loginInProgress() || m.overlay.selecting || m.overlay.panelOpen {
-		parts = m.surfaceParts()
+		for _, part := range m.surfaceParts() {
+			parts = append(parts, m.inset(part))
+		}
 	} else {
 		if m.historyTop() > 0 {
-			parts = append(parts, m.header())
+			parts = append(parts, m.inset(m.header(false)))
 		}
+		fixed := m.defaultFixedParts()
 		if m.conversation.Height() > 0 {
-			parts = append(parts, m.conversationView())
-		}
-		if m.conversation.Height() > 0 && len(m.defaultFixedParts()) > 0 {
+			parts = append(parts, m.conversationView(), "")
+		} else if blockRows(parts)+blockRows(fixed) < m.height {
 			parts = append(parts, "")
 		}
-		parts = append(parts, m.defaultFixedParts()...)
+		parts = append(parts, fixed...)
 	}
 	// A terminal can shrink below the minimum useful editor. Clip each dimension
 	// here as a final guard, including selectors, long IDs and wide Unicode.
@@ -436,12 +474,8 @@ func (m model) View() tea.View {
 	for len(lines) < limit {
 		lines = append(lines, "")
 	}
-	margin := ""
-	if m.width > 4 {
-		margin = "  "
-	}
 	for i := range lines {
-		lines[i] = margin + ansi.Truncate(lines[i], width, "…")
+		lines[i] = ansi.Truncate(lines[i], max(1, m.width), "…")
 	}
 	content := strings.Join(lines, "\n")
 	if _, disabled := os.LookupEnv("NO_COLOR"); disabled {
@@ -490,7 +524,7 @@ func (m model) historyTop() int {
 	if m.height < 6 {
 		return 0
 	}
-	return strings.Count(m.header(), "\n") + 1
+	return strings.Count(m.header(false), "\n") + 1
 }
 
 func blockRows(parts []string) int {
@@ -510,8 +544,7 @@ func fitComposerParts(parts []string, editor, budget int) []string {
 	selected := make([][]string, len(parts))
 	input := strings.Split(parts[editor], "\n")
 	if len(input) > budget {
-		// Drop decorative rules before hiding editable rows.
-		input = input[1 : len(input)-1]
+		// On short terminals the composer already omits vertical padding.
 		input = input[max(0, len(input)-budget):]
 	}
 	selected[editor] = input

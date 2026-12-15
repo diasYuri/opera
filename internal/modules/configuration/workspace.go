@@ -25,13 +25,13 @@ func WorkspaceSettingsPath(paths platform.Paths) string {
 	return ""
 }
 
-// SaveWorkspaceSelection persists user decisions outside version-controlled
+// SaveWorkspaceModel persists user decisions outside version-controlled
 // project configuration. It is the workspace-specific part of the user layer.
-func SaveWorkspaceSelection(paths platform.Paths, provider, model, policy string) error {
-	if err := ValidateWorkspaceSelection(provider, model, policy); err != nil {
+func SaveWorkspaceModel(paths platform.Paths, provider, model string) error {
+	if err := ValidateWorkspaceModel(provider, model); err != nil {
 		return err
 	}
-	return saveWorkspaceSettings(paths, map[string]any{"provider": provider, "model": model, "policy": policy})
+	return saveWorkspaceSettings(paths, map[string]any{"provider": provider, "model": model})
 }
 
 func SaveWorkspaceCredentialStore(paths platform.Paths, kind string) error {
@@ -165,10 +165,10 @@ func mergeSettings(target, updates map[string]any) {
 	}
 }
 
-// ValidateWorkspaceSelection checks an explicit selection without writing it.
-func ValidateWorkspaceSelection(provider, model, policy string) error {
+// ValidateWorkspaceModel checks an explicit selection without writing it.
+func ValidateWorkspaceModel(provider, model string) error {
 	for _, field := range Schema() {
-		if value, ok := map[string]string{"provider": provider, "model": model, "policy": policy}[field.Key]; ok {
+		if value, ok := map[string]string{"provider": provider, "model": model}[field.Key]; ok {
 			if _, err := field.parse(value); err != nil {
 				return err
 			}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
@@ -325,10 +327,10 @@ func TestCompletionsAppearBelowComposer(t *testing.T) {
 				t.Fatalf("composer missing: %q", view)
 			}
 			belowInput := view[input:]
-			border := strings.Index(belowInput, "─")
+			end := strings.IndexByte(belowInput, '\n')
 			suggestion := strings.Index(belowInput, "› "+m.completions[0].label)
-			if border < 0 || suggestion <= border {
-				t.Fatalf("suggestions must follow the composer's bottom border: %q", view)
+			if end < 0 || suggestion <= end || strings.Contains(belowInput[:suggestion], "─") {
+				t.Fatalf("suggestions must follow the borderless composer: %q", view)
 			}
 		})
 	}
@@ -346,7 +348,7 @@ func TestComposerStaysPinnedWhileHistoryScrolls(t *testing.T) {
 	lines := strings.Split(m.View().Content, "\n")
 	composerLine := -1
 	for i, line := range lines {
-		if strings.Contains(line, "› ") {
+		if strings.Contains(line, "› Ask Opera") {
 			composerLine = i
 			break
 		}
@@ -354,17 +356,17 @@ func TestComposerStaysPinnedWhileHistoryScrolls(t *testing.T) {
 	if composerLine < 0 || composerLine < len(lines)-8 {
 		t.Fatalf("composer was not anchored near the terminal bottom: line=%d total=%d", composerLine, len(lines))
 	}
-	bottom := strings.Join(lines[composerLine:], "\n")
+	bottom := strings.Join(lines[composerLine:len(lines)-1], "\n")
 	m.conversation.ScrollUp(5)
 	afterScroll := strings.Split(m.View().Content, "\n")
 	newComposerLine := -1
 	for i, line := range afterScroll {
-		if strings.Contains(line, "› ") {
+		if strings.Contains(line, "› Ask Opera") {
 			newComposerLine = i
 			break
 		}
 	}
-	if newComposerLine != composerLine || strings.Join(afterScroll[newComposerLine:], "\n") != bottom {
+	if newComposerLine != composerLine || strings.Join(afterScroll[newComposerLine:len(afterScroll)-1], "\n") != bottom || !strings.Contains(afterScroll[len(afterScroll)-1], "latest") {
 		t.Fatal("scrolling history moved or changed the composer/footer block")
 	}
 }
@@ -458,5 +460,63 @@ func TestComposerScrollsInternallyAndYieldsHistoryRows(t *testing.T) {
 	}
 	if strings.Count(m.View().Content, "\n")+1 != m.height {
 		t.Fatal("growth moved screen bounds")
+	}
+}
+
+func TestQuietChatLayout(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.version, m.provider, m.modelName, m.reasoningLevel = "v1.2.3", "openai", "gpt-6-luna", "medium"
+	m.homeDir = filepath.Join("home", "dev")
+	m.workspaceRoot, m.workspace = filepath.Join(m.homeDir, "git", "opera"), "opera"
+	m.appendUser("oi", "You")
+	m = m.withTestRun("run")
+	if m.helpLine() != "Esc cancel · Ctrl+O details" {
+		t.Fatal(m.helpLine())
+	}
+	result := execution.Update{Result: &execution.Result{ID: "run", State: "completed", Checkpoint: 1, Text: "Oi! Como posso ajudar?"}}
+	next, _ := m.terminalUpdate(result)
+	m = next.(model)
+	view := m.View().Content
+	lines := strings.Split(view, "\n")
+	for row, want := range map[int]string{0: "  ›_ Opera (v1.2.3)", 1: "     " + filepath.Join("~", "git", "opera"), 2: "", 3: "", 4: "› oi", 5: "", 6: "", 7: "• Oi! Como posso ajudar?", 8: "", 19: "", 20: "› Ask Opera to do anything", 21: "", 22: "  gpt-6-luna medium · opera", 23: "  /help shortcuts"} {
+		if got := strings.TrimRight(lines[row], " "); got != want {
+			t.Fatalf("row %d: got %q, want %q", row, got, want)
+		}
+	}
+	if !strings.HasPrefix(lines[9], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
+		t.Fatalf("unexpected idle view: %q", view)
+	}
+	next, _ = m.terminalUpdate(result)
+	m = next.(model)
+	if m.View().Content != view {
+		t.Fatal("replayed checkpoint changed the completed conversation")
+	}
+}
+
+func TestChatReadingWidthAndCompactLayout(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width = 160
+	m.appendUser(strings.Repeat("界", 51), "You")
+	m.resize()
+	rows := strings.Split(m.renderConversation(), "\n")
+	if len(rows) != 5 || ansi.StringWidth(rows[2]) != 160 || strings.TrimRight(rows[3], " ") != "  界" {
+		t.Fatalf("wide user message: %q", rows)
+	}
+	m.composer.editor.SetValue("draft")
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 24, Height: 8})
+	m = next.(model)
+	if m.historyTop() != 1 || !strings.Contains(m.View().Content, "› draft") || m.surfacePadding() != 0 {
+		t.Fatalf("compact layout: %q", m.View().Content)
+	}
+}
+
+func TestCompletionLabel(t *testing.T) {
+	end := time.Date(2026, 1, 2, 14, 19, 0, 0, time.UTC)
+	for duration, want := range map[time.Duration]string{900 * time.Millisecond: "<1s", time.Second: "1s", 65 * time.Second: "1m5s"} {
+		if got := completionLabel(end.Add(-duration), end); got != "Worked for "+want+" · 14:19" {
+			t.Fatal(got)
+		}
 	}
 }

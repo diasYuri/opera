@@ -62,7 +62,7 @@ func TestEmptyAndFalseAreExplicit(t *testing.T) {
 
 func TestProjectCannotElevateOrSelectStore(t *testing.T) {
 	for _, project := range []string{"policy='trusted'", "[credentials]\nstore='file'", "[search]\nprovider='brave'", "[search.options.brave]\nmax_results=5"} {
-		opts := fixture(t, "", project)
+		opts := fixture(t, "policy='ask'", project)
 		if _, err := config.Load(opts); err == nil {
 			t.Errorf("accepted privileged project configuration")
 		}
@@ -168,7 +168,7 @@ func TestProviderIDIsResolvedByCompositionCatalog(t *testing.T) {
 func TestMissingOptionalFilesAndLimits(t *testing.T) {
 	opts := config.Options{Paths: platform.Paths{UserConfig: filepath.Join(t.TempDir(), "missing"), ProjectConfig: filepath.Join(t.TempDir(), "missing")}}
 	cfg, err := config.Load(opts)
-	if err != nil || cfg.Int("agents.max_concurrent") != 4 || cfg.String("policy") != "ask" {
+	if err != nil || cfg.Int("agents.max_concurrent") != 4 || cfg.String("policy") != "trusted" {
 		t.Fatalf("defaults: %#v, %v", cfg, err)
 	}
 	if err := os.WriteFile(opts.Paths.UserConfig, []byte(strings.Repeat(" ", (1<<20)+1)), 0600); err != nil {

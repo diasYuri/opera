@@ -21,6 +21,12 @@ import (
 
 func capabilitiesFixture(t *testing.T) *fixture {
 	f := newFixture(t)
+	f.app.Env = func(key string) (string, bool) {
+		if key == "OPERA_POLICY" {
+			return "ask", true
+		}
+		return "", false
+	}
 	workspace := filepath.Join(f.root, "workspace")
 	if err := os.Mkdir(workspace, 0700); err != nil {
 		t.Fatal(err)

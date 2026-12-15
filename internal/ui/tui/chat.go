@@ -38,6 +38,7 @@ type model struct {
 
 	workspace              string
 	workspaceRoot          string
+	version, homeDir       string
 	provider               string
 	modelName              string
 	reasoningLevel         string
@@ -155,10 +156,16 @@ type shellResultMsg struct {
 	err     error
 }
 
-func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writer, initial app.Request, noMotion ...bool) (int, error) {
+type ChatOptions struct {
+	Version  string
+	NoMotion bool
+}
+
+func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writer, initial app.Request, opts ChatOptions) (int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	m := newModel(ctx, service, initial, len(noMotion) > 0 && noMotion[0])
+	m := newModel(ctx, service, initial, opts.NoMotion)
+	m.version = opts.Version
 	m.imageProtocol = terminalImageProtocol(output)
 	options := []tea.ProgramOption{tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx), tea.WithFPS(20)}
 	if _, set := os.LookupEnv("NO_COLOR"); set {
@@ -1533,7 +1540,7 @@ func (m model) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool)
 		return m, nil, false
 	}
 	command := strings.TrimSpace(m.composer.editor.Value())
-	if strings.HasPrefix(command, "/") {
+	if command != "" {
 		return m, nil, false
 	}
 	return m, m.resolveApproval(m.approvalSelection == 0), true
@@ -1548,7 +1555,11 @@ func (m model) approvalView() string {
 		t.warning.Bold(true).Render("Approval required · " + safeText(m.approval.Tool)),
 	}
 	if m.approval.Path != "" {
-		rows = append(rows, t.muted.Render("Path: "+safeText(m.approval.Path)))
+		path := strings.ReplaceAll(safeText(m.approval.Path), "\n", " ")
+		if cut := ansi.StringWidth(path) + len("Path: ") - m.contentWidth(); cut > 0 {
+			path = ansi.TruncateLeft(path, cut+1, "…")
+		}
+		rows = append(rows, t.muted.Render("Path: "+path))
 	}
 	choices := []string{"Allow operation", "Deny operation"}
 	for i, choice := range choices {
@@ -1558,12 +1569,16 @@ func (m model) approvalView() string {
 		}
 		rows = append(rows, style.Render(marker+choice))
 	}
-	rows = append(rows, t.muted.Render("↑↓ choose · Enter confirm · /details review"))
 	return strings.Join(rows, "\n")
 }
 
 func approvalTheme(dark bool) huh.Theme {
-	return huh.ThemeFunc(func(bool) *huh.Styles { return huh.ThemeBase16(dark) })
+	return huh.ThemeFunc(func(bool) *huh.Styles {
+		styles := huh.ThemeBase16(dark)
+		styles.Focused.FocusedButton = styles.Focused.FocusedButton.Transform(func(label string) string { return "› " + label })
+		styles.Focused.BlurredButton = styles.Focused.BlurredButton.Transform(func(label string) string { return "  " + label })
+		return styles
+	})
 }
 
 func (m *model) resolveApproval(allow bool) tea.Cmd {

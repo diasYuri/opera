@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	app "github.com/diasYuri/opera/internal/modules/execution"
@@ -27,6 +28,7 @@ type Executor interface {
 }
 
 type runObservation struct {
+	started      time.Time
 	generation   uint64
 	opening      bool
 	stream       RunStream
@@ -70,6 +72,7 @@ func (r runObservation) matches(identity runIdentity) bool {
 }
 
 func (r *runObservation) prepare(parent context.Context) {
+	r.started = time.Now()
 	r.generation++
 	r.opening = true
 	r.ctx, r.stop = context.WithCancel(parent)
@@ -79,6 +82,7 @@ func (r *runObservation) detach() {
 	if r.stop != nil {
 		r.stop()
 	}
+	r.started = time.Time{}
 	r.stream = nil
 	r.ctx, r.stop, r.events = nil, nil, nil
 	r.opening = false
@@ -292,7 +296,17 @@ func (m *model) interruptRun(err error) tea.Cmd {
 	return nil
 }
 
+func completionLabel(started, finished time.Time) string {
+	elapsed := finished.Sub(started)
+	duration := "<1s"
+	if elapsed >= time.Second {
+		duration = elapsed.Round(time.Second).String()
+	}
+	return "Worked for " + duration + " · " + finished.Format("15:04")
+}
+
 func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
+	started, finished := m.run.started, time.Now()
 	m.stopObserving()
 	removePastedImages(m.activeImagePaths, m.workspaceRoot)
 	m.activeImagePaths = nil
@@ -335,6 +349,13 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 			entry.rendered = ""
 			entry.renderedWidth = 0
 			m.appendEntry(entry)
+		}
+		if result.State == "completed" && result.ExitCode == 0 && result.Approval == nil && runErr == nil {
+			if index, ok := m.conversation.entryIndexes[m.currentAssistantID]; ok && !started.IsZero() {
+				m.conversation.entries[index].completion = completionLabel(started, finished)
+			} else if missingText == "" && ledgerText == "" {
+				m.status = "Completed with no text output"
+			}
 		}
 		if runErr != nil {
 			m.appendEntry(conversationEntry{id: fmt.Sprintf("error:%s:%d", result.ID, result.Checkpoint), kind: conversationError, text: runErr.Error()})

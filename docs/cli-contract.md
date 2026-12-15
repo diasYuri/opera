@@ -40,7 +40,7 @@ Text is the default. JSONL uses one complete JSON object per line, no ANSI outpu
 progress redraws or form prompts. Successful F0 commands emit one result event:
 
 ```json
-{"schema_version":1,"sequence":1,"type":"config.value","data":{"value":"ask","source":"default"}}
+{"schema_version":1,"sequence":1,"type":"config.value","data":{"value":"trusted","source":"default"}}
 ```
 
 Types: `config.resolved`, `config.value`, `config.paths`, `config.schema`,

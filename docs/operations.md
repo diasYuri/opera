@@ -1,7 +1,8 @@
 # Policies, inspection and recovery
 
-Choose a workspace policy explicitly on first execution. `ask` is recommended;
-`read-only` denies effects; `trusted` permits effects within the configured limits.
+The default `trusted` policy permits effects within configured limits without prompting.
+Select `ask` for per-operation approval or `read-only` to deny effects.
+When using `--policy ask` for a single command, pass it again on resume.
 None is an OS sandbox. Project configuration cannot raise the user's trust,
 redirect credentialed providers or activate external modules silently.
 
@@ -66,7 +67,7 @@ require a new scope. See [extension limits](extensions.md).
 
 | Symptom | Action |
 | --- | --- |
-| Headless execution exits 2 | Choose provider/model/policy; use `run`, not a form or JSONL chat |
+| Headless execution exits 2 | Choose provider/model; use `run`, not a form or JSONL chat |
 | Pending approval | Resume the displayed run and exact approval ID |
 | Workspace already owned | Close its other Opera process; inspect recovery after it exits |
 | Changed diff or generation | Restore the original configuration or review a fresh operation; no silent permission migration |

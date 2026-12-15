@@ -58,7 +58,7 @@ func TestTerminalRestoredWithAlternateScreen(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		_, err := Chat(ctx, terminalExecutor{}, slave, slave, execution.Request{Prompt: "fixture"})
+		_, err := Chat(ctx, terminalExecutor{}, slave, slave, execution.Request{Prompt: "fixture"}, ChatOptions{})
 		done <- err
 	}()
 	select {
