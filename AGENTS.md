@@ -1,5 +1,19 @@
 # Desenvolvimento do Opera
 
+## Agent skills
+
+### Issue tracker
+
+Issues e especificações ficam em arquivos Markdown em `.scratch/<feature>/`. Veja `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human` e `wontfix`. Veja `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Layout single-context, com glossário na raiz e ADRs em `docs/adr/`. Veja `docs/agents/domain.md`.
+
 ## Objetivo e fontes de verdade
 
 Opera é um produto de agentes de código composto sobre o SDK público Y, seguindo

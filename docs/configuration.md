@@ -163,6 +163,8 @@ only. The `thinking` setting controls the model's reasoning level.
 | `limits.process_timeout` | `2m` | Positive Go duration, at most 24 hours |
 | `limits.shutdown_timeout` | `10s` | Positive Go duration, at most 24 hours; separate cleanup context |
 
+In interactive chat, `user_question` waits for your answer until you cancel or the run ends. The process timeout still applies to other tools and to questions without an interactive chat. Resuming an aborted question records the missing answer as a failure. Other uncertain effects still require reconciliation.
+
 Limits are validated when loading configuration. F1 enforces process/tool timeout, filesystem output bounds, bounded run turns and an estimated context budget before provider calls. Responses default to at most 4096 output tokens. Attachment and child-agent limits become active with their later-phase capabilities. A requested context budget does not assert that a model
 supports that many tokens. Output truncation must be visible; tool metadata and
 operation identity must survive truncation. Diagnostic tools never install
