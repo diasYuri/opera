@@ -247,7 +247,7 @@ func TestSessionResumeBranchAndSettingsActions(t *testing.T) {
 	e := &navigationTestExecutor{summary: SessionSummary{ID: "run-1", SessionID: "session-1", Title: "Saved work", State: "completed", Checkpoint: 4}}
 
 	resumeModel := newModel(ctx, e, execution.Request{}, true)
-	resumeModel.openSelector("Resume a session", []list.Item{sessionChoice{e.summary}}, resumeModel.modelDelegate())
+	resumeModel.openSelector("Resume a session", []list.Item{sessionChoice{SessionSummary: e.summary}}, resumeModel.modelDelegate())
 	resumeModel.overlay.selectionKind = "session-resume"
 	selected, command := resumeModel.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if command == nil {
@@ -380,7 +380,7 @@ func TestAskPolicyAndApprovalKeyboardReview(t *testing.T) {
 		m.service = capture
 		m.finishRun(&execution.Result{ID: "review-run", State: "awaiting_approval", ExitCode: 3, Approval: &execution.Approval{ID: "decision", Tool: "write_file", Path: strings.Repeat("界/", 40) + "proof.txt", Diff: "+verified"}}, nil)
 		send(tea.WindowSizeMsg{Width: 44, Height: 12})
-		if view := m.View().Content; !strings.Contains(view, "proof.txt") || !strings.Contains(view, "› Allow operation") || strings.Contains(view, "\x1b[") {
+		if view := m.View().Content; !strings.Contains(view, "proof.txt") || !strings.Contains(view, "› Review operation") || strings.Contains(view, "\x1b[") {
 			t.Fatalf("approval: %q", view)
 		}
 		m.composer.editor.SetValue("/details")
@@ -389,6 +389,7 @@ func TestAskPolicyAndApprovalKeyboardReview(t *testing.T) {
 			t.Fatal("approval details unavailable")
 		}
 		key(tea.KeyEscape)
+		key(tea.KeyDown)
 		if deny {
 			key(tea.KeyDown)
 		}

@@ -100,7 +100,7 @@ func (m model) updateSessionNavigation(message sessionNavigationResult) (tea.Mod
 	case sessionsMsg:
 		items := make([]list.Item, 0, len(msg.values))
 		for _, value := range msg.values {
-			items = append(items, sessionChoice{value})
+			items = append(items, sessionChoice{SessionSummary: value})
 		}
 		if len(items) == 0 {
 			m.status = "No sessions are available for this workspace"
@@ -108,7 +108,8 @@ func (m model) updateSessionNavigation(message sessionNavigationResult) (tea.Mod
 		}
 		kind, title := "session-resume", "Resume a session"
 		if msg.tree {
-			kind, title = "session-tree", "Session branches and checkpoints"
+			kind, title = "session-tree", "Session tree"
+			items = sessionTree(msg.values)
 		}
 		if m.workspace != "" {
 			title += " · " + m.workspace
@@ -216,7 +217,7 @@ func (m *model) loadSessionView(view SessionView) {
 	m.approval = nil
 	m.lastError = ""
 	m.runDetails = fmt.Sprintf("Session: %s\nRun: %s\nState: %s\nCheckpoint: %d", view.Summary.SessionID, view.Summary.ID, view.Summary.State, view.Summary.Checkpoint)
-	m.newConversationItems = false
+	m.readThrough = 0
 	m.conversation.resetLedger()
 	m.queuedMessages = nil
 	m.text = ""
@@ -253,6 +254,7 @@ func (m *model) loadSession(id string, version uint64, mode sessionViewMode) tea
 }
 
 func (m *model) clearConversation() {
+	m.recentSession = ""
 	m.previous = ""
 	m.resume = app.Request{}
 	m.retryPrevious = false
@@ -275,7 +277,7 @@ func (m *model) clearConversation() {
 	m.navigation.selected = nil
 	m.overlay.dismissPanel()
 	m.overlay.panelTitle = ""
-	m.newConversationItems = false
+	m.readThrough = 0
 	m.composer.editor.Reset()
 	m.refreshContext()
 	m.resize()
@@ -310,7 +312,7 @@ func (m *model) openCheckpointPicker(summary SessionSummary) {
 		m.status = "No saved checkpoints are available for this run"
 		return
 	}
-	m.openSelector("Checkpoints · "+summary.SessionID, items, m.modelDelegate())
+	m.openSelector("Checkpoints · "+summary.Title, items, m.modelDelegate())
 	m.overlay.selectionKind = "checkpoint-list"
 }
 
@@ -381,4 +383,52 @@ func (m *model) selectSession(item list.Item, kind string) (tea.Cmd, bool) {
 		return nil, true
 	}
 	return nil, false
+}
+
+// Attach a branch to its origin when that run is available. Missing parents
+// and cycles must not make a saved session unreachable.
+func sessionTree(values []SessionSummary) []list.Item {
+	known := map[string]bool{}
+	for _, s := range values {
+		known[s.ID] = true
+	}
+	children := map[string][]SessionSummary{}
+	for _, s := range values {
+		parent := s.Origin
+		if !known[parent] {
+			parent = s.Parent
+		}
+		if !known[parent] || parent == s.ID {
+			parent = ""
+		}
+		children[parent] = append(children[parent], s)
+	}
+	seen := map[string]bool{}
+	var items []list.Item
+	var visit func(SessionSummary, string, string)
+	visit = func(s SessionSummary, prefix, indent string) {
+		if seen[s.ID] {
+			return
+		}
+		seen[s.ID] = true
+		items = append(items, sessionChoice{s, prefix})
+		group := children[s.ID]
+		for i, child := range group {
+			branch, next := "├─ ", "│  "
+			if i == len(group)-1 {
+				branch, next = "└─ ", "   "
+			}
+			if len(indent) > 72 {
+				indent = "… "
+			}
+			visit(child, indent+branch, indent+next)
+		}
+	}
+	for _, s := range children[""] {
+		visit(s, "", "")
+	}
+	for _, s := range values {
+		visit(s, "", "")
+	}
+	return items
 }

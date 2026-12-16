@@ -7,24 +7,26 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/list"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
 )
 
 // SessionSummary is the durable identity and preview shown by the session and
 // checkpoint pickers. It contains no execution capability or approval token.
 type SessionSummary struct {
-	ID          string
-	SessionID   string
-	Title       string
-	Preview     string
-	Provider    string
-	Model       string
-	State       string
-	Parent      string
-	Origin      string
-	Checkpoint  uint64
-	Checkpoints []uint64
-	Updated     time.Time
+	ID                 string
+	SessionID          string
+	Title              string
+	Preview            string
+	Provider           string
+	Model              string
+	State              string
+	Parent             string
+	Origin             string
+	Checkpoint         uint64
+	Checkpoints        []uint64
+	CheckpointPreviews map[uint64]string
+	Updated            time.Time
 }
 
 type HistoryMessage struct {
@@ -94,14 +96,19 @@ type ModelCatalogProvider interface {
 	ModelCatalog(context.Context, string) ([]ModelOption, error)
 }
 
-type sessionChoice struct{ SessionSummary }
+type sessionChoice struct {
+	SessionSummary
+	prefix string
+}
 
 func (c sessionChoice) Title() string {
 	title := strings.TrimSpace(c.TitleText())
 	if title == "" {
 		title = c.ID
 	}
-	if c.Origin != "" {
+	if c.prefix != "" {
+		title = c.prefix + title
+	} else if c.Origin != "" {
 		title = "↳ " + title
 	}
 	return safeText(fmt.Sprintf("%s · %s", title, c.State))
@@ -135,7 +142,10 @@ type checkpointChoice struct {
 }
 
 func (c checkpointChoice) Title() string {
-	return safeText(fmt.Sprintf("Checkpoint %d · %s", c.Version, c.State))
+	if preview := c.CheckpointPreviews[c.Version]; preview != "" {
+		return fmt.Sprintf("%d  %s", c.Version, activityPreview(preview))
+	}
+	return fmt.Sprintf("Checkpoint %d", c.Version)
 }
 func (c checkpointChoice) Description() string {
 	return safeText(fmt.Sprintf("Run %s · branch destination: new session from checkpoint %d", c.ID, c.Version))
@@ -166,10 +176,10 @@ func (c settingChoice) Title() string {
 	if value == "" {
 		return safeText(label)
 	}
-	return safeText(label + " · " + value)
+	return safeText(label + strings.Repeat(" ", max(2, 19-ansi.StringWidth(label))) + value)
 }
 func (c settingChoice) Description() string {
-	return safeText(c.SettingItem.Description + " · " + c.Scope + " · from " + c.Source)
+	return safeText(c.Source + " · " + c.SettingItem.Description)
 }
 func (c settingChoice) FilterValue() string {
 	return c.Key + " " + c.Label + " " + c.Value + " " + c.DisplayValue + " " + c.SettingItem.Description + " " + c.Source

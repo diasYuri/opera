@@ -125,8 +125,10 @@ opera config --provider openai --model your-model-id --format jsonl
 `--accessible --no-motion` selects append-only screen-reader input; see [keyboard behavior](accessibility.md).
 The interactive `/settings` menu lets you choose the terminal palette. Built-in
 choices are `system`, `midnight`, `ocean`, `forest`, `sunset`,
-`mono`, `dark` and `light`; the five curated palettes are Midnight, Ocean,
-Forest, Sunset and Mono. The choice is stored in private per-workspace user
+`mono`, `dark` and `light`; System, Midnight, Ocean, Forest, Sunset and Mono
+adapt to the terminal background. Dark and Light fix the System variant.
+Use Left and Right to cycle through the palette previews. Enter saves
+the selection and Esc leaves the previous theme in place. The choice is stored in private per-workspace user
 settings and does not change the terminal background. `NO_COLOR` still disables
 all color output.
 
@@ -138,8 +140,8 @@ mode directly. The choice is saved in private per-workspace user settings.
 
 | `ui.activity` | Chat display |
 | --- | --- |
-| `full` (default) | Thinking, comments, tools and responses in the history. Ctrl+O expands tool details. |
-| `auto` | Comments and responses stay in the conversation. Live thinking text from the provider replaces `Thinking…` in the conversation. It collapses to `Thought` when the assistant starts replying or using a tool. A one-line reply preview appears in the conversation. Thinking and consecutive tools leave compact groups such as `Thought` and `Ran 2 tools`. Tool status and other operational updates appear above the composer. |
+| `full` | Thinking, comments, tool calls and responses in the history. Ctrl+O expands tool details. |
+| `auto` (default) | Comments and responses stay in the conversation. Live thinking text from the provider replaces `Thinking…` in the conversation. It collapses to `Thought` when the assistant starts replying or using a tool. A one-line reply preview appears in the conversation. Consecutive tool calls share one line, for example `Read one.go · Edited two.go`. Tool status and other operational updates appear above the composer. |
 | `hidden` | Responses and essential notices, including errors and approval requests. A generic status indicates a running execution. |
 
 Auto and Hidden classify each response when the SDK completes its message. In

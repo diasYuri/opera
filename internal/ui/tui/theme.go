@@ -6,12 +6,15 @@ import (
 
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/textarea"
+	glamansi "charm.land/glamour/v2/ansi"
+	"charm.land/glamour/v2/styles"
+	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 )
 
 func (m *model) applyThemePreference() {
 	switch m.themeMode {
-	case "dark", "midnight", "ocean", "forest", "sunset", "mono":
+	case "dark":
 		m.dark = true
 	case "light":
 		m.dark = false
@@ -27,45 +30,107 @@ type palette struct {
 	composer, added, removed, userBubble                      lipgloss.Style
 }
 
-func (m model) theme() palette {
-	plain := lipgloss.NewStyle()
-	if _, disabled := os.LookupEnv("NO_COLOR"); disabled {
-		return palette{text: plain, muted: plain, accent: plain, info: plain, model: plain, warning: plain, error: plain, success: plain, composer: plain, added: plain, removed: plain, userBubble: plain}
-	}
-	// Each theme uses semantic colors so all UI components stay consistent.
-	// Only user messages and the composer tint the terminal background.
-	colors := map[string][9]string{
-		"midnight": {"245", "103", "103", "179", "179", "167", "108", "236", "237"},
-		"ocean":    {"245", "109", "109", "179", "179", "167", "108", "236", "237"},
-		"forest":   {"245", "108", "108", "179", "179", "167", "108", "236", "237"},
-		"sunset":   {"245", "137", "137", "179", "179", "167", "108", "236", "237"},
-		"mono":     {"245", "250", "250", "252", "252", "248", "252", "236", "237"},
-	}
-	if c, ok := colors[m.themeMode]; ok {
-		return palette{
-			text: plain, muted: plain.Foreground(lipgloss.Color(c[0])), accent: plain.Foreground(lipgloss.Color(c[1])),
-			info: plain.Foreground(lipgloss.Color(c[2])), warning: plain.Foreground(lipgloss.Color(c[3])), model: plain.Foreground(lipgloss.Color(c[4])), error: plain.Foreground(lipgloss.Color(c[5])),
-			success: plain.Foreground(lipgloss.Color(c[6])), composer: plain.Background(lipgloss.Color(c[7])),
-			added: plain.Foreground(lipgloss.Color(c[6])), removed: plain.Foreground(lipgloss.Color(c[5])),
-			userBubble: plain.Foreground(lipgloss.Color("255")).Background(lipgloss.Color(c[8])),
+// ANSI 256 indexes in semantic order. Named palettes follow the terminal.
+type inks struct{ accent, info, model, warning, failure, success string }
+
+func (m model) inks() inks {
+	switch m.themeMode {
+	case "midnight":
+		if m.dark {
+			return inks{"183", "147", "189", "222", "211", "151"}
 		}
+		return inks{"91", "60", "54", "94", "125", "22"}
+	case "ocean":
+		if m.dark {
+			return inks{"80", "117", "159", "222", "210", "120"}
+		}
+		return inks{"23", "25", "24", "94", "124", "22"}
+	case "forest":
+		if m.dark {
+			return inks{"150", "115", "186", "215", "210", "121"}
+		}
+		return inks{"58", "23", "94", "94", "124", "22"}
+	case "sunset":
+		if m.dark {
+			return inks{"216", "211", "223", "221", "204", "151"}
+		}
+		return inks{"88", "125", "52", "94", "124", "22"}
+	case "mono":
+		if m.dark {
+			return inks{"253", "249", "252", "255", "251", "250"}
+		}
+		return inks{"235", "240", "238", "234", "236", "239"}
+	default:
+		if m.dark {
+			return inks{"153", "116", "187", "222", "210", "114"}
+		}
+		return inks{"24", "23", "58", "94", "124", "22"}
 	}
+}
+
+func (m model) neutrals() (muted, composer, bubble, text string) {
 	if m.dark {
-		return palette{
-			text: plain, muted: plain.Foreground(lipgloss.Color("245")), accent: plain.Foreground(lipgloss.Color("109")),
-			info: plain.Foreground(lipgloss.Color("109")), model: plain.Foreground(lipgloss.Color("179")), warning: plain.Foreground(lipgloss.Color("179")), error: plain.Foreground(lipgloss.Color("167")),
-			success: plain.Foreground(lipgloss.Color("108")), composer: plain.Background(lipgloss.Color("236")),
-			added: plain.Foreground(lipgloss.Color("108")), removed: plain.Foreground(lipgloss.Color("167")),
-			userBubble: plain.Foreground(lipgloss.Color("255")).Background(lipgloss.Color("237")),
-		}
+		return "248", "235", "236", "255"
 	}
+	return "240", "254", "253", "235"
+}
+
+func (m model) theme() palette {
+	if _, off := os.LookupEnv("NO_COLOR"); off {
+		return palette{}
+	}
+	c := m.inks()
+	muted, composer, bubble, text := m.neutrals()
+	fg := func(index string) lipgloss.Style { return lipgloss.NewStyle().Foreground(lipgloss.Color(index)) }
 	return palette{
-		text: plain, muted: plain.Foreground(lipgloss.Color("240")), accent: plain.Foreground(lipgloss.Color("67")),
-		info: plain.Foreground(lipgloss.Color("67")), model: plain.Foreground(lipgloss.Color("137")), warning: plain.Foreground(lipgloss.Color("137")), error: plain.Foreground(lipgloss.Color("131")),
-		success: plain.Foreground(lipgloss.Color("65")), composer: plain.Background(lipgloss.Color("254")),
-		added: plain.Foreground(lipgloss.Color("65")), removed: plain.Foreground(lipgloss.Color("131")),
-		userBubble: plain.Foreground(lipgloss.Color("238")).Background(lipgloss.Color("253")),
+		muted: fg(muted), accent: fg(c.accent),
+		info: fg(c.info), model: fg(c.model), warning: fg(c.warning),
+		error: fg(c.failure), success: fg(c.success),
+		added: fg(c.success), removed: fg(c.failure),
+		composer:   lipgloss.NewStyle().Background(lipgloss.Color(composer)),
+		userBubble: fg(text).Background(lipgloss.Color(bubble)),
 	}
+}
+
+func (m model) markdownStyle() glamansi.StyleConfig {
+	if _, off := os.LookupEnv("NO_COLOR"); off {
+		return styles.NoTTYStyleConfig
+	}
+	c := m.inks()
+	muted, _, _, text := m.neutrals()
+	s := styles.DarkStyleConfig
+	s.Document.Color = nil
+	s.Heading.Color, s.H1.Color, s.H6.Color = &c.accent, &c.accent, &c.accent
+	s.H1.BackgroundColor = nil
+	s.HorizontalRule.Color = &muted
+	s.Link.Color, s.LinkText.Color = &c.info, &c.info
+	s.Image.Color, s.ImageText.Color = &c.info, &muted
+	s.Code.Color, s.Code.BackgroundColor = &c.model, nil
+	s.CodeBlock.Color = &text
+	// Glamour registers inline Chroma definitions under one process-wide name.
+	// Named styles allow the next render to switch palettes safely.
+	s.CodeBlock.Chroma = nil
+	s.CodeBlock.Theme = m.syntaxTheme()
+	return s
+}
+
+func (m model) formTheme() huh.Theme {
+	t := m.theme()
+	return huh.ThemeFunc(func(bool) *huh.Styles {
+		s := huh.ThemeBase(m.dark)
+		for _, f := range []*huh.FieldStyles{&s.Focused, &s.Blurred} {
+			f.Base = f.Base.BorderForeground(t.accent.GetForeground())
+			f.Title, f.Description = t.text.Bold(true), t.muted
+			f.ErrorIndicator = f.ErrorIndicator.Inherit(t.error)
+			f.ErrorMessage = f.ErrorMessage.Inherit(t.error)
+			f.SelectSelector = t.accent.Bold(true).SetString("› ")
+			f.SelectedOption = t.accent.Bold(true)
+			f.TextInput.Prompt, f.TextInput.Placeholder, f.TextInput.Cursor = t.accent, t.muted, t.accent
+			f.FocusedButton = t.accent.Bold(true).PaddingRight(2).Transform(func(label string) string { return "› " + label })
+			f.BlurredButton = t.text.PaddingRight(2).Transform(func(label string) string { return "  " + label })
+		}
+		return s
+	})
 }
 
 func (m *model) styleEditor() {
@@ -79,10 +144,10 @@ func (m *model) styleEditor() {
 	// A steady virtual cursor keeps idle chat free of redraw timers.
 	styles.Cursor.Blink = false
 	if _, disabled := os.LookupEnv("NO_COLOR"); !disabled {
-		styles.Cursor.Color = lipgloss.Color("67")
-		if m.dark {
-			styles.Cursor.Color = lipgloss.Color("109")
-		}
+		styles.Cursor.Color = promptStyle.GetForeground()
+	}
+	if m.question != nil {
+		m.question.input.SetStyles(styles)
 	}
 	m.composer.editor.SetStyles(styles)
 }
@@ -93,6 +158,7 @@ func (m model) modelDelegate() list.DefaultDelegate {
 	d.SetSpacing(0)
 	d.SetHeight(2)
 	t := m.theme()
+	d.Styles.FilterMatch = t.info.Underline(true)
 	d.Styles.NormalTitle = t.text.PaddingLeft(2)
 	d.Styles.SelectedTitle = t.accent.Bold(true).PaddingLeft(1).Border(lipgloss.NormalBorder(), false, false, false, true)
 	d.Styles.DimmedTitle = t.muted.PaddingLeft(2)
@@ -100,4 +166,42 @@ func (m model) modelDelegate() list.DefaultDelegate {
 	d.Styles.SelectedDesc = t.muted.PaddingLeft(2)
 	d.Styles.DimmedDesc = t.muted.PaddingLeft(2)
 	return d
+}
+
+func (m model) syntaxTheme() string {
+	pair := func(dark, light string) string {
+		if m.dark {
+			return dark
+		}
+		return light
+	}
+	switch m.themeMode {
+	case "midnight":
+		return pair("catppuccin-mocha", "catppuccin-latte")
+	case "ocean":
+		return pair("tokyonight-night", "tokyonight-day")
+	case "forest":
+		return pair("evergarden", "kanagawa-lotus")
+	case "sunset":
+		return pair("rose-pine-moon", "rose-pine-dawn")
+	case "mono":
+		return ""
+	default:
+		return pair("nord", "github")
+	}
+}
+
+func (m *model) styleSelector() {
+	m.overlay.selector.Styles = list.DefaultStyles(m.dark)
+	t := m.theme()
+	m.overlay.selector.Styles.Title = t.accent.Bold(true)
+	m.overlay.selector.Styles.NoItems = t.muted
+	m.overlay.selector.Paginator.ActiveDot = t.accent.Render("●")
+	m.overlay.selector.Paginator.InactiveDot = t.muted.Render("·")
+	styles := m.overlay.selector.FilterInput.Styles()
+	styles.Cursor.Blink = false
+	styles.Cursor.Color = t.accent.GetForeground()
+	styles.Focused.Prompt, styles.Focused.Placeholder, styles.Focused.Suggestion = t.accent, t.muted, t.muted
+	styles.Blurred = styles.Focused
+	m.overlay.selector.FilterInput.SetStyles(styles)
 }

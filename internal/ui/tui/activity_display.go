@@ -31,6 +31,7 @@ func (c conversationModel) shows(entry conversationEntry) bool {
 
 type conversationBlock struct {
 	start, end int
+	failed     bool
 	summary    string
 }
 
@@ -40,7 +41,8 @@ func (c conversationModel) blocks(yield func(conversationBlock) bool) {
 	for i := 0; i < len(c.entries); {
 		entry := c.entries[i]
 		if c.display == "auto" && (entry.kind == conversationTool || entry.kind == conversationThinking) {
-			end, count, failed, running := i, 0, 0, 0
+			end, count, failed, running, missing := i, 0, 0, 0, 0
+			var actions []string
 			for ; end < len(c.entries); end++ {
 				next := c.entries[end]
 				if next.kind != entry.kind {
@@ -50,18 +52,29 @@ func (c conversationModel) blocks(yield func(conversationBlock) bool) {
 					break
 				}
 				count++
+				if next.kind == conversationTool && next.state == "Completed" && len(actions) < 3 {
+					actions = append(actions, completedAction(next))
+				}
 				if next.failed {
 					failed++
 				}
-				if next.state == "Running" {
+				switch next.state {
+				case "Running":
 					running++
+				case "No result":
+					missing++
 				}
 			}
 			summary := "Thought"
 			if entry.kind == conversationTool {
-				summary = toolGroupSummary(count, failed, running)
+				summary = toolGroupSummary(count, failed, running, missing)
+				if len(actions) == count {
+					summary = strings.Join(actions, " · ")
+				} else if count == 1 {
+					summary += " · " + toolTarget(entry)
+				}
 			}
-			if !yield(conversationBlock{start: i, end: end, summary: summary}) {
+			if !yield(conversationBlock{start: i, end: end, summary: summary, failed: failed > 0}) {
 				return
 			}
 			i = end
@@ -74,27 +87,101 @@ func (c conversationModel) blocks(yield func(conversationBlock) bool) {
 	}
 }
 
-func toolGroupSummary(count, failed, running int) string {
-	noun := "tools"
-	if count == 1 {
-		noun = "tool"
+// Include only terminal tool results. A progress stream closing is not a
+// successful edit, and shell output alone cannot certify a test outcome.
+func (c conversationModel) resultSummary(runID string) string {
+	if runID == "" {
+		return ""
 	}
-	summary := fmt.Sprintf("Ran %d %s", count, noun)
-	if running > 0 {
-		summary = fmt.Sprintf("%d %s · %d running", count, noun, running)
+	calls, failed, writes := 0, 0, 0
+	for _, entry := range c.entries {
+		if entry.kind != conversationTool || entry.resultRunID != runID {
+			continue
+		}
+		calls++
+		if entry.failed {
+			failed++
+			continue
+		}
+		switch entry.toolName {
+		case "write_file", "edit", "patch":
+			writes++
+		}
+	}
+	if calls == 0 {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("Tool calls %d", calls)}
+	if writes > 0 {
+		parts = append(parts, fmt.Sprintf("Write operations %d", writes))
 	}
 	if failed > 0 {
-		summary += fmt.Sprintf(" · %d failed", failed)
+		parts = append(parts, fmt.Sprintf("Failed %d", failed))
 	}
-	return summary
+	return strings.Join(parts, " · ")
+}
+
+func toolGroupSummary(count, failed, running, missing int) string {
+	if count == 1 {
+		switch {
+		case failed > 0:
+			return "Failed"
+		case running > 0:
+			return "Running"
+		case missing > 0:
+			return "No result"
+		default:
+			return "Completed"
+		}
+	}
+	state := fmt.Sprintf("%d calls", count)
+	if running > 0 {
+		state += fmt.Sprintf(" · %d running", running)
+	}
+	if failed > 0 {
+		state += fmt.Sprintf(" · %d failed", failed)
+	}
+	if missing > 0 {
+		state += fmt.Sprintf(" · %d without result", missing)
+	}
+	return state
+}
+
+func completedAction(entry conversationEntry) string {
+	if entry.toolPath != "" {
+		switch entry.toolName {
+		case "read_file":
+			return "Read " + entry.toolPath
+		case "write_file":
+			return "Wrote " + entry.toolPath
+		case "edit":
+			return "Edited " + entry.toolPath
+		}
+	}
+	return "Ran " + toolTarget(entry)
+}
+
+func toolTarget(entry conversationEntry) string {
+	name := activityPreview(entry.toolName)
+	if name == "" {
+		name = "tool"
+	}
+	if entry.toolPath != "" {
+		return name + "  " + entry.toolPath
+	}
+	return name
 }
 
 func (m model) renderConversationBlock(block conversationBlock) string {
+	entry := m.conversation.entries[block.start]
 	if block.summary == "" {
-		return m.renderEntry(m.conversation.entries[block.start])
+		return m.renderEntry(entry)
 	}
-	width := max(1, m.conversationWidth()-2)
-	return "  " + m.theme().muted.Render(ansi.Truncate("› "+block.summary, width, "…"))
+	style := m.theme().muted
+	if block.failed {
+		style = m.theme().error
+	}
+	return "  " + style.Render(ansi.Truncate(block.summary, max(1, m.conversationWidth()-2), "…"))
 }
 
 type activityGroupChoice struct {
@@ -117,6 +204,9 @@ func (m *model) inspectActivity() {
 		if entry.kind == conversationTool {
 			detail = activityPreview(entry.toolName)
 		}
+		if entry.observedAt != "" {
+			block.summary = entry.observedAt + "  " + block.summary
+		}
 		items = append(items, activityGroupChoice{block: block, detail: detail})
 	}
 	slices.Reverse(items)
@@ -135,7 +225,7 @@ func (m *model) openActivityGroup(block conversationBlock) {
 			continue
 		}
 		if kind == conversationTool {
-			parts = append(parts, toolActivity(entry.state, entry.toolName)+"\n"+toolBody(entry, m.contentWidth()-4, true))
+			parts = append(parts, strings.TrimSpace(entry.observedAt+"  "+toolActivity(entry.state, entry.toolName))+"\n"+toolBody(entry, m.contentWidth()-4, true))
 		} else {
 			parts = append(parts, entry.text)
 		}
@@ -160,9 +250,9 @@ func (m *model) openActivitySetting() tea.Cmd {
 	value := m.conversation.display
 	field := huh.NewSelect[string]().Key("value").
 		Options(
-			huh.NewOption("Full · thinking, comments and tool details", "full"),
-			huh.NewOption("Auto · comments and collapsed activity", "auto"),
-			huh.NewOption("Hidden · responses and essential notices", "hidden"),
+			huh.NewOption("Full     read_file · output and thinking", "full"),
+			huh.NewOption("Auto     Read one.go · Edited two.go", "auto"),
+			huh.NewOption("Hidden   Running · essential notices", "hidden"),
 		).Value(&value)
 	form := huh.NewForm(huh.NewGroup(field))
 	return m.openForm("Activity display", form, "activity-display", "ui.activity", value)

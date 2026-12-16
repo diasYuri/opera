@@ -473,12 +473,27 @@ func TestCompletedWindowIncludesAdvertisedToolSchemas(t *testing.T) {
 func TestChildCompactionKeepsItsProjectionPrivate(t *testing.T) {
 	ctx := context.Background()
 	cfg := configuration(t)
-	cfg.Values["limits.context_tokens"] = config.Value{Value: 12000, Source: "test"}
 	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "large.txt"), []byte(strings.Repeat("large unneeded output ", 2400)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	provider := agenttest.NewScriptProvider(t,
+	// Keep the parent's short transcript below its own compaction threshold;
+	// reopen with the child limit to exercise only the child's projection.
+	parentCfg := cfg
+	parentCfg.Values["limits.context_tokens"] = config.Value{Value: 24000, Source: "test"}
+	parentRuntime := openContextRuntime(t, ctx, parentCfg, namedProvider{agenttest.NewScriptProvider(t,
 		agenttest.TextTurn("root complete"),
+	)}, core.Options{Profile: core.ProfileHeadless})
+	parent, err := parentRuntime.Service.Execute(ctx, execution.Request{Prompt: "root task"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parentRuntime.Service.SessionMemory.Note(ctx, parent.SessionID, "root handoff fact"); err != nil {
+		t.Fatal(err)
+	}
+	closeRuntime(t, parentRuntime)
+
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 12000, Source: "test"}
+	provider := agenttest.NewScriptProvider(t,
 		agenttest.ToolTurn("read_file", `{"path":"large.txt"}`),
 		agenttest.TextTurn(layeredSummary),
 		agenttest.TextTurn(layeredSummary),
@@ -486,13 +501,6 @@ func TestChildCompactionKeepsItsProjectionPrivate(t *testing.T) {
 	)
 	runtime := openContextRuntime(t, ctx, cfg, namedProvider{provider}, core.Options{Profile: core.ProfileHeadless})
 	defer closeRuntime(t, runtime)
-	parent, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "root task"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := runtime.Service.SessionMemory.Note(ctx, parent.SessionID, "root handoff fact"); err != nil {
-		t.Fatal(err)
-	}
 	before, err := runtime.Service.SessionMemory.Read(ctx, parent.SessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -509,8 +517,17 @@ func TestChildCompactionKeepsItsProjectionPrivate(t *testing.T) {
 	if err != nil || private.Projection.Count == 0 {
 		t.Fatal("child has no private projection", err)
 	}
+	checkpoint, err := runtime.Service.Store.Load(ctx, child.ID)
+	if err != nil || !private.Projection.Matches(checkpoint.Agent.Transcript) {
+		t.Fatalf("child projection does not cover its own transcript: %+v %v", private.Projection, err)
+	}
 	requests := provider.Requests()
-	last := requests[len(requests)-1].Context.Messages
+	if len(requests) != 4 || !strings.HasPrefix(requests[1].Options.SessionID, "compaction-") ||
+		requests[1].Options.SessionID != requests[2].Options.SessionID ||
+		requests[1].Options.SessionID == requests[0].Options.SessionID {
+		t.Fatalf("child did not use an isolated compaction thread: %+v", requests)
+	}
+	last := requests[3].Context.Messages
 	if len(last) != 3 || !strings.Contains(last[0].Content[0].Text, "root handoff fact") ||
 		!strings.Contains(last[1].Content[0].Text, layeredSummary) || last[2].Content[0].Text != "inspect child file" {
 		t.Fatal("child lost its task, shared notes or compacted evidence")

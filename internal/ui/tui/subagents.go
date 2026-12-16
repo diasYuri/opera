@@ -159,3 +159,23 @@ func elapsed(start time.Time) string {
 		return fmt.Sprintf("%ds", int(d/time.Second))
 	}
 }
+
+func (m model) compactAgents(rows int) string {
+	var lines []string
+	for _, item := range m.subagents {
+		if item.Status != "running" {
+			continue
+		}
+		name := activityPreview(item.Name)
+		if name == "" {
+			name = "Subagent"
+		}
+		timing := "  " + elapsed(item.StartedAt)
+		lines = append(lines, ansi.Truncate(name+" · "+activityPreview(item.Task), max(1, m.contentWidth()-len(timing)), "…")+timing)
+	}
+	if len(lines) > rows {
+		lines[rows-1] = fmt.Sprintf("+%d running · /agents", len(lines)-rows+1)
+		lines = lines[:rows]
+	}
+	return strings.Join(lines, "\n")
+}

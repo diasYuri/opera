@@ -5,6 +5,7 @@ import (
 
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 )
 
@@ -127,9 +128,17 @@ func (m model) surfaceParts() []string {
 		if m.width < 48 {
 			hint = "↑↓ · " + submit + " · " + back
 		}
-	if m.overlay.selector.SettingFilter() {hint="Enter apply filter · Esc clear"}
-    case m.approvalForm != nil:
-        title, body = m.overlay.panelTitle, m.approvalForm.View()
+		if m.overlay.selectionKind == "help" {
+			hint = "↑↓ choose · Enter insert command · / filter"
+		}
+		if m.overlay.selector.SettingFilter() {
+			hint = "Enter apply filter · Esc clear"
+			if m.overlay.selectionKind == "help" {
+				hint = "Enter insert command · Esc clear"
+			}
+		}
+	case m.approvalForm != nil:
+		title, body = m.overlay.panelTitle, m.approvalForm.View()
 		hint = submit + " submit · " + back + " back"
 		switch m.approvalForm.GetFocusedField().(type) {
 		case *huh.Select[string]:
@@ -149,7 +158,19 @@ func (m model) surfaceParts() []string {
 	}
 	parts := m.surfaceHeader()
 	if m.height >= 2 {
-		parts = append(parts, t.accent.Bold(true).Render(strings.ReplaceAll(safeText(title), "\n", " ")))
+		heading := t.accent.Bold(true).Render(strings.ReplaceAll(safeText(title), "\n", " "))
+		if m.overlay.selecting && m.overlay.selectionKind == "theme" {
+			if choice, ok := m.overlay.selector.SelectedItem().(themeChoice); ok {
+				preview := m
+				preview.themeMode = choice.value
+				preview.applyThemePreference()
+				swatch := preview.theme()
+				heading = swatch.accent.Bold(true).Render(choice.Title())
+				body = swatch.accent.Render("◯ Opera") + "  ·  " + swatch.model.Render("model") + "\n" + swatch.success.Render("+ added") + "\n" + swatch.error.Render("− removed") + "\n" + swatch.warning.Render("! review") + "\n\n" + swatch.muted.Render(choice.Description())
+				hint = "← → theme · Enter save · Esc back"
+			}
+		}
+		parts = append(parts, heading)
 	}
 	rows := strings.Split(body, "\n")
 	height := m.surfaceBodyHeight()
@@ -161,4 +182,18 @@ func (m model) surfaceParts() []string {
 		parts = append(parts, t.muted.Render(hint))
 	}
 	return parts
+}
+
+// Keep matches local to this selector. A delayed filter result from another
+// list must never replace the items under the user's cursor.
+func (o *overlayModel) updateFilter(message tea.Msg) tea.Cmd {
+	previous := o.selector.FilterValue()
+	var cmd tea.Cmd
+	o.selector, cmd = o.selector.Update(message)
+	if o.selector.SettingFilter() && o.selector.FilterValue() != previous {
+		o.selector.SetFilterText(o.selector.FilterValue())
+		o.selector.SetFilterState(list.Filtering)
+		return nil
+	}
+	return cmd
 }

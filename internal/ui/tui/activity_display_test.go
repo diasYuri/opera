@@ -28,7 +28,7 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 		t.Fatalf("comment status = %q", got)
 	}
 	send("message_completed", "", `{"message":{"role":"assistant","tool_calls":[{"name":"read_file"}]}}`)
-	if got := m.renderConversation(); !strings.Contains(got, "Checking") || !strings.Contains(got, "› Thought") {
+	if got := m.renderConversation(); !strings.Contains(got, "Checking") || !strings.Contains(got, "Thought") {
 		t.Fatalf("confirmed commentary and collapsed thinking missing from %q", got)
 	}
 	send("tool_started", "", `{"tool_call":{"id":"read","name":"read_file","arguments":{"path":"file.txt"}}}`)
@@ -44,7 +44,7 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 		t.Fatal("expected one inline preview while awaiting classification")
 	}
 	send("message_completed", "", `{"message":{"role":"assistant"}}`)
-	for _, want := range []string{"Final answer", "› Ran 2 tools · 1 failed", "secondary line"} {
+	for _, want := range []string{"Final answer", "2 calls · 1 failed", "secondary line"} {
 		if got := m.renderConversation(); !strings.Contains(got, want) || strings.Contains(got, "raw tool output") {
 			t.Fatalf("auto history is missing %q or includes raw output: %q", want, got)
 		}
@@ -56,7 +56,7 @@ func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 	}
 	selected, _ := inspector.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	inspector = selected.(model)
-	if got := inspector.overlay.panel.GetContent(); !strings.Contains(got, "raw tool output") || !strings.Contains(got, "list_files") {
+	if got := inspector.overlay.panel.GetContent(); !strings.Contains(got, "raw tool output") || !strings.Contains(got, "file.txt") || !strings.Contains(got, "list_files") {
 		t.Fatalf("tool group detail = %q", got)
 	}
 
@@ -130,7 +130,7 @@ func TestAutoThinkingRendersInScrollableConversation(t *testing.T) {
 				t.Fatal("thinking text stayed visible after scrolling up")
 			}
 			m.updateConversationEvent(&execution.Event{RunID: "run", Type: "message_delta", Text: "Response"})
-			if got := m.renderConversation(); !strings.Contains(got, "› Thought") || strings.Contains(got, "Conferindo") || !strings.Contains(got, "Response") {
+			if got := m.renderConversation(); !strings.Contains(got, "Thought") || strings.Contains(got, "Conferindo") || !strings.Contains(got, "Response") {
 				t.Fatalf("completed thought did not replace the indicator in %q", got)
 			}
 		})
@@ -166,6 +166,7 @@ func TestCompactActivityPreservesApprovalsErrorsAndStopsAnimation(t *testing.T) 
 func TestActivitySelectorRestoresFocusAndSavesSelection(t *testing.T) {
 	service := &navigationTestExecutor{}
 	m := newModel(context.Background(), service, execution.Request{}, true)
+	m.conversation.display = "full"
 	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
 	m.composer.editor.SetValue("/activity")
 	opened, _ := m.Update(enter)

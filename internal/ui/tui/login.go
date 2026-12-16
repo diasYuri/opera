@@ -48,13 +48,7 @@ func (m *model) openLoginProviders() {
 	for _, provider := range providers {
 		items = append(items, loginChoice{provider})
 	}
-	delegate := m.modelDelegate()
-	delegate.ShowDescription = true
-	delegate.SetHeight(2)
-	delegate.Styles.NormalDesc = m.theme().muted.PaddingLeft(2)
-	delegate.Styles.SelectedDesc = m.theme().muted.PaddingLeft(2)
-	delegate.Styles.DimmedDesc = m.theme().muted.PaddingLeft(2)
-	m.openSelector("Connect a provider", items, delegate)
+	m.openSelector("Connect a provider", items, m.modelDelegate())
 	m.overlay.selectionKind = "login"
 	m.lastError = ""
 }
@@ -62,8 +56,7 @@ func (m *model) openLoginProviders() {
 func (m *model) openSelector(title string, items []list.Item, delegate list.DefaultDelegate) {
 	m.overlay.selector = list.New(items, delegate, m.contentWidth(), m.surfaceBodyHeight())
 	m.overlay.selector.Title = title
-	m.overlay.selector.Styles = list.DefaultStyles(m.dark)
-	m.overlay.selector.Styles.Title = m.theme().accent.Bold(true)
+	m.styleSelector()
 	m.overlay.selector.SetShowTitle(false)
 	m.overlay.selector.SetShowStatusBar(false)
 	m.overlay.selector.SetShowHelp(false)
@@ -159,12 +152,7 @@ func (m model) updateLogin(event loginEvent) (tea.Model, tea.Cmd) {
 			for _, option := range m.loginPrompt.Options {
 				items = append(items, loginStorageChoice{option})
 			}
-			delegate := m.modelDelegate()
-			delegate.ShowDescription = true
-			delegate.SetHeight(2)
-			delegate.Styles.NormalDesc = m.theme().muted.PaddingLeft(2)
-			delegate.Styles.SelectedDesc = m.theme().muted.PaddingLeft(2)
-			m.openSelector(m.loginPrompt.Title, items, delegate)
+			m.openSelector(m.loginPrompt.Title, items, m.modelDelegate())
 			m.overlay.selectionKind = "login-storage"
 			m.status = event.notice.Message
 			return m, awaitLogin(event.flow)
@@ -248,6 +236,10 @@ func (m model) updateLoginPrompt(message tea.Msg, key tea.KeyPressMsg) (tea.Mode
 			m.resize()
 			return m, m.composer.editor.Focus()
 		}
+		return m, cmd
+	}
+	if m.overlay.selector.SettingFilter() && key.String() != "ctrl+c" {
+		cmd := m.overlay.updateFilter(message)
 		return m, cmd
 	}
 	switch key.String() {

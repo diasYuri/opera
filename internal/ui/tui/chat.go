@@ -55,16 +55,16 @@ type model struct {
 	pastedImages           []string
 	activeImagePaths       []string
 
-	assistantSegment     uint64
-	currentAssistantID   string
-	todoTasks            []TaskItem
-	todoRunID            string
-	todoGeneration       uint64
-	subagents            []SubagentItem
-	subagentRunID        string
-	subagentGeneration   uint64
-	newConversationItems bool
-	toolDetailsExpanded  bool
+	assistantSegment    uint64
+	currentAssistantID  string
+	todoTasks           []TaskItem
+	todoRunID           string
+	todoGeneration      uint64
+	subagents           []SubagentItem
+	subagentRunID       string
+	subagentGeneration  uint64
+	readThrough         int
+	toolDetailsExpanded bool
 
 	run               runObservation
 	navigation        sessionNavigation
@@ -89,6 +89,7 @@ type model struct {
 	actionPending, quitting bool
 	dark, noMotion          bool
 	systemDark              bool
+	recentSession           string
 	themeMode               string
 	activity                activityModel
 }
@@ -140,6 +141,7 @@ type ModelChooser interface {
 type ProviderModelChooser interface {
 	ModelCatalogProvider
 }
+type recentSessionMsg SessionSummary
 type panelMsg struct {
 	text          string
 	err           error
@@ -202,6 +204,17 @@ func (m model) nextWarning() tea.Cmd {
 func (m model) Init() tea.Cmd {
 	commands := []tea.Cmd{tea.RequestBackgroundColor}
 	var background []tea.Cmd
+	if reader, ok := m.service.(interface {
+		RecentSession(context.Context) (SessionSummary, error)
+	}); ok && m.resume.ID == "" && m.resume.Prompt == "" && m.modelName != "" {
+		background = append(background, func() tea.Msg {
+			recent, err := reader.RecentSession(m.ctx)
+			if err != nil || recent.ID == "" {
+				return nil
+			}
+			return recentSessionMsg(recent)
+		})
+	}
 	if m.warnings != nil {
 		background = append(background, m.nextWarning())
 	}
@@ -245,6 +258,14 @@ func (m model) busy() bool {
 
 func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
+	case recentSessionMsg:
+		if m.previous == "" && len(m.conversation.entries) == 0 {
+			m.recentSession = activityPreview(msg.Title)
+			if !msg.Updated.IsZero() {
+				m.recentSession += " · " + msg.Updated.Local().Format("15:04")
+			}
+		}
+		return m, nil
 	case app.ContextWarning:
 		text := "Warning: " + msg.Message + " · " + msg.Key + "=" + msg.ID
 		m.appendEntry(conversationEntry{id: "warning:" + text, kind: conversationSystem, text: text})
@@ -282,7 +303,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		delegate := m.modelDelegate()
 		delegate.ShowDescription = false
 		delegate.SetHeight(1)
-		m.openSelector("Models", items, delegate)
+		m.openSelector(m.modelTitle(), items, delegate)
 		m.overlay.selectionKind = "model-menu"
 		return m, nil
 	case modelSelectionMsg:
@@ -326,7 +347,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		for _, value := range msg.values {
 			items = append(items, settingChoice{value})
 		}
-		m.openSelector("Workspace settings", items, m.modelDelegate())
+		m.openSelector("Settings           Value", items, m.modelDelegate())
 		m.overlay.selectionKind = "settings"
 		return m, nil
 	case visualExtensionsMsg:
@@ -365,7 +386,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "No models are available for this account · /login to reconnect"
 			return m, m.composer.editor.Focus()
 		}
-		m.openSelector("Models", items, m.modelDelegate())
+		m.openSelector(m.modelTitle(), items, m.modelDelegate())
 		m.overlay.selectionKind = "model"
 
 		return m, nil
@@ -379,8 +400,9 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if title == "" {
 			title = "Session details"
 		}
-		m.openPanel(title, msg.text)
-		if msg.err != nil {
+		if msg.err == nil {
+			m.showReport(title, msg.text)
+		} else {
 			m.lastError = msg.err.Error()
 			m.openPanel("Error details", m.lastError)
 		}
@@ -428,8 +450,17 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.systemDark = msg.IsDark()
 		m.applyThemePreference()
 		m.styleEditor()
+		if m.overlay.selecting {
+			delegate := m.modelDelegate()
+			if m.overlay.selectionKind == "model-menu" {
+				delegate.ShowDescription = false
+				delegate.SetHeight(1)
+			}
+			m.overlay.selector.SetDelegate(delegate)
+			m.styleSelector()
+		}
 		if m.approvalForm != nil {
-			m.approvalForm.WithTheme(approvalTheme(m.dark))
+			m.approvalForm.WithTheme(m.formTheme())
 		}
 		m.refreshConversation()
 		return m, nil
@@ -459,13 +490,16 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if m.login == nil && !m.overlay.selecting && msg.Y >= top && msg.Y < top+m.conversation.Height() {
 			var cmd tea.Cmd
 			m.conversation.Model, cmd = m.conversation.Update(msg)
-			m.newConversationItems = !m.conversation.AtBottom()
+			m.trackReadingPosition()
 			return m, cmd
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.approval != nil && !m.approvalChoicesFit() {
+			m.approvalSelection = 0
+		}
 		m.resize()
 		if m.overlay.panelOpen && m.approvalForm != nil {
 			_, cmd := m.approvalForm.Update(tea.WindowSizeMsg{Width: m.contentWidth(), Height: m.surfaceBodyHeight()})
@@ -497,12 +531,44 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return nextModel, cmd
 		}
 		if m.overlay.selecting {
-            if m.overlay.selector.SettingFilter() && !keyMatches(msg, keys.quit) {
-                var cmd tea.Cmd
-                m.overlay.selector,cmd=m.overlay.selector.Update(message)
-                return m,cmd
-            }
-            switch {
+			if m.overlay.selectionKind == "theme" {
+				switch msg.String() {
+				case "left", "up":
+					if m.overlay.selector.Index() == 0 {
+						m.overlay.selector.Select(len(m.overlay.selector.Items()) - 1)
+					} else {
+						m.overlay.selector.CursorUp()
+					}
+					return m, nil
+				case "right", "down":
+					m.overlay.selector.Select((m.overlay.selector.Index() + 1) % len(m.overlay.selector.Items()))
+					return m, nil
+				case "esc", "enter", "ctrl+c":
+				default:
+					return m, nil
+				}
+			}
+			if m.overlay.selectionKind == "help" && m.overlay.selector.SettingFilter() {
+				switch msg.String() {
+				case "up":
+					m.overlay.selector.CursorUp()
+					return m, nil
+				case "down":
+					m.overlay.selector.CursorDown()
+					return m, nil
+				}
+			}
+			if m.overlay.selectionKind == "help" && m.overlay.selector.SettingFilter() && keyMatches(msg, keys.submit) {
+				if m.overlay.selector.SelectedItem() == nil {
+					return m, nil
+				}
+				return m.selectCurrent()
+			}
+			if m.overlay.selector.SettingFilter() && !keyMatches(msg, keys.quit) {
+				cmd := m.overlay.updateFilter(message)
+				return m, cmd
+			}
+			switch {
 			case keyMatches(msg, keys.cancel):
 				m.overlay.dismissSelector()
 				m.resize()
@@ -646,19 +712,19 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case keyMatches(msg, keys.pageUp):
 			m.conversation.PageUp()
-			m.newConversationItems = !m.conversation.AtBottom()
+			m.trackReadingPosition()
 			return m, nil
 		case keyMatches(msg, keys.pageDown):
 			m.conversation.PageDown()
-			m.newConversationItems = !m.conversation.AtBottom()
+			m.trackReadingPosition()
 			return m, nil
 		case keyMatches(msg, keys.top):
 			m.conversation.GotoTop()
-			m.newConversationItems = true
+			m.trackReadingPosition()
 			return m, nil
 		case keyMatches(msg, keys.bottom):
 			m.conversation.GotoBottom()
-			m.newConversationItems = false
+			m.readThrough = 0
 			return m, nil
 		case keyMatches(msg, keys.historyPrevious) && (msg.Mod == tea.ModAlt || m.composer.shouldNavigateHistory(true)),
 			keyMatches(msg, keys.historyNext) && m.composer.shouldNavigateHistory(false):
@@ -804,6 +870,17 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, m.openSessionPicker(commandName == "/tree")
 			}
+			if text == "/help" {
+				items := make([]list.Item, 0, len(app.Commands))
+				for _, c := range app.Commands {
+					items = append(items, sessionActionChoice{key: c.Name, title: c.Usage, description: c.Description})
+				}
+				m.openSelector("Find a command", items, m.modelDelegate())
+				m.overlay.selectionKind = "help"
+				m.overlay.selector.SetFilterText("")
+				m.overlay.selector.SetFilterState(list.Filtering)
+				return m, nil
+			}
 			if commandName == "/messages" {
 				m.openMessagePicker()
 				return m, nil
@@ -841,7 +918,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 			if commandName == "/details" {
 				if m.approval != nil {
-					m.openPanel("Review operation", approvalText(m.approval))
+					m.reviewApproval()
 				} else if m.lastError != "" {
 					m.openPanel("Error details", m.runDetails+"\n\n"+m.lastError)
 				} else if m.runDetails != "" {
@@ -860,6 +937,14 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.openSettingsPicker()
 				}
 				if commandName == "/model" {
+					if _, ok := m.service.(SettingsManager); ok && m.modelName != "" {
+						m.openSelector(m.modelTitle(), []list.Item{
+							settingChoice{SettingItem{Key: "model", Label: "Change model", Value: m.modelName, Source: displayProvider(m.provider), Description: "Choose a provider and model"}},
+							settingChoice{SettingItem{Key: "thinking", Label: "Change thinking", Value: m.reasoningLevel, Source: "Workspace", Description: "Reasoning level"}},
+						}, m.modelDelegate())
+						m.overlay.selectionKind = "model-settings"
+						return m, nil
+					}
 					return m, m.openModelPicker()
 				}
 				manager, ok := m.service.(SettingsManager)
@@ -1038,7 +1123,17 @@ func (m *model) openWebSearchMenu(setting SettingItem) {
 		settingChoice{SettingItem: SettingItem{Key: "search.provider", Label: "Provider", Value: setting.Value, DisplayValue: webSearchSelectionLabel(setting.Value), Source: setting.Source, Scope: setting.Scope, Description: "Automatic, hosted search, Brave Search, or disabled"}},
 		sessionActionChoice{key: "options", title: "Options", description: "Choose a search provider and edit its configuration defaults"},
 	}
-	m.openSelector("Web search", items, m.modelDelegate())
+	if manager, ok := m.service.(WebSearchSettingsManager); ok && setting.Value != "" && setting.Value != "disabled" {
+		for _, provider := range manager.WebSearchProviders() {
+			if provider.ID == setting.Value && len(provider.AuthOptions) > 0 {
+				items = append(items, webSearchProviderAction{provider: provider, key: "authentication", title: "Credentials", detail: "Manage sign-in methods"})
+			}
+		}
+		for _, opt := range manager.WebSearchSettings(setting.Value) {
+			items = append(items, webSearchOptionChoice{settingChoice{opt}})
+		}
+	}
+	m.openSelector("Web search · "+webSearchSelectionLabel(setting.Value), items, m.modelDelegate())
 	m.overlay.selectionKind = "web-search"
 }
 
@@ -1141,7 +1236,7 @@ func (m *model) openMessagePicker() {
 
 func (m *model) openForm(title string, form *huh.Form, kind, keyName, value string) tea.Cmd {
 	m.overlay.showPanel(title, viewport.New())
-	m.approvalForm = form.WithShowHelp(false).WithTheme(approvalTheme(m.dark))
+	m.approvalForm = form.WithShowHelp(false).WithTheme(m.formTheme())
 	m.formKind, m.formKey, m.formValue = kind, keyName, value
 	m.composer.editor.Blur()
 	m.resize()
@@ -1183,19 +1278,25 @@ func (m *model) openSetting(setting SettingItem) tea.Cmd {
 	case "ui.theme":
 		options := []themeChoice{
 			{value: "system", name: "System", description: "Follow the terminal background", current: setting.Value == "system"},
-			{value: "midnight", name: "Midnight", description: "Violet accents on deep gray", current: setting.Value == "midnight"},
-			{value: "ocean", name: "Ocean", description: "Blue and cyan accents", current: setting.Value == "ocean"},
-			{value: "forest", name: "Forest", description: "Green and moss accents", current: setting.Value == "forest"},
-			{value: "sunset", name: "Sunset", description: "Warm amber and coral accents", current: setting.Value == "sunset"},
+			{value: "midnight", name: "Midnight", description: "Lavender and periwinkle", current: setting.Value == "midnight"},
+			{value: "ocean", name: "Ocean", description: "Turquoise and blue", current: setting.Value == "ocean"},
+			{value: "forest", name: "Forest", description: "Sage and moss", current: setting.Value == "forest"},
+			{value: "sunset", name: "Sunset", description: "Peach and rose", current: setting.Value == "sunset"},
 			{value: "mono", name: "Mono", description: "Grayscale palette", current: setting.Value == "mono"},
-			{value: "dark", name: "Dark", description: "Classic cool blue palette", current: setting.Value == "dark"},
-			{value: "light", name: "Light", description: "Classic light-terminal palette", current: setting.Value == "light"},
+			{value: "dark", name: "Dark", description: "Mist blue and sand · dark terminal", current: setting.Value == "dark"},
+			{value: "light", name: "Light", description: "Mist blue and sand · light terminal", current: setting.Value == "light"},
 		}
 		items := make([]list.Item, 0, len(options))
 		for _, option := range options {
 			items = append(items, option)
 		}
 		m.openSelector("Interface theme", items, m.modelDelegate())
+		for i, option := range options {
+			if option.current {
+				m.overlay.selector.Select(i)
+				break
+			}
+		}
 		m.overlay.selectionKind = "theme"
 		return nil
 	case "policy":
@@ -1204,10 +1305,16 @@ func (m *model) openSetting(setting SettingItem) tea.Cmd {
 			huh.NewOption("Ask · request approval for effects", "ask"),
 			huh.NewOption("Trusted · allow effects without per-operation approval", "trusted"),
 		}
-		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Workspace tool policy").Description("Changing this affects which tool effects can run.").Options(options...).Value(&setting.Value)))
+		form := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Key("value").Title("Policy · " + setting.Value).Description("Choose when workspace effects require approval.").Options(options...).Value(&setting.Value)))
 		return m.openForm("Policy settings", form, "policy-select", setting.Key, setting.Value)
 	case "context":
-		return m.openContextInput()
+		items := []list.Item{sessionActionChoice{key: "context-add", title: "Attach context", description: "Add a workspace file"}, sessionActionChoice{key: "memory", title: "Inspect memory", description: "Session memory and persistence"}}
+		for _, file := range m.attachments {
+			items = append(items, inspectionChoice{"Workspace   " + file.Path, formatBytes(file.Bytes), fmt.Sprintf("%s · %s · %s", file.Path, file.Kind, formatBytes(file.Bytes))})
+		}
+		m.openSelector("Attached context", items, m.modelDelegate())
+		m.overlay.selectionKind = "context-actions"
+		return nil
 	default:
 		return nil
 	}
@@ -1241,6 +1348,9 @@ func (m *model) openWebSearchOption(setting SettingItem) tea.Cmd {
 	return m.openForm("Web search · "+setting.Label, form, "search-option", setting.Key, setting.Value)
 }
 
+func (m model) modelTitle() string {
+	return strings.TrimSpace("Models   " + displayProvider(m.provider) + "  " + m.modelName + "  " + m.reasoningLevel)
+}
 func (m *model) openModelPicker() tea.Cmd {
 	providers, ok := m.service.(ProviderModelChooser)
 	if ok {
@@ -1427,6 +1537,9 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	switch selected := item.(type) {
+	case inspectionChoice:
+		m.openPanel(selected.Title(), selected.body)
+		return m, nil
 	case loginChoice:
 		return m, m.beginLogin(selected)
 	case choice:
@@ -1463,7 +1576,7 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case webSearchProviderAction:
-		if kind == "web-search-provider" {
+		if kind == "web-search-provider" || kind == "web-search" {
 			switch selected.key {
 			case "authentication":
 				m.openWebSearchAuthOptions(selected.provider)
@@ -1487,7 +1600,16 @@ func (m model) selectCurrent() (tea.Model, tea.Cmd) {
 			}
 		}
 	case sessionActionChoice:
+		if kind == "help" {
+			m.composer.editor.SetValue(selected.key)
+			m.composer.editor.CursorEnd()
+			return m, m.composer.editor.Focus()
+		}
 		if kind == "context-actions" {
+			if selected.key == "memory" {
+				cmd := m.inspectCommand("/memory")
+				return m, cmd
+			}
 			if selected.key == "context-add" {
 				return m, m.openContextInput()
 			}
@@ -1537,10 +1659,11 @@ func (m *model) jumpToEntry(index int) {
 		offset += strings.Count(wrapped, "\n") + 1
 	}
 	m.conversation.SetYOffset(offset)
-	m.newConversationItems = !m.conversation.AtBottom()
+	m.trackReadingPosition()
 }
 
-func approvalText(view *app.Approval) string {
+func (m *model) reviewApproval() {
+	view := m.approval
 	var args any
 	arguments := string(view.Arguments)
 	if json.Unmarshal(view.Arguments, &args) == nil {
@@ -1548,9 +1671,26 @@ func approvalText(view *app.Approval) string {
 			arguments = string(pretty)
 		}
 	}
-	changes:=view.Diff
-    if changes=="" { changes="No preview available. Review the arguments below." }
-    return fmt.Sprintf("Tool: %s\nPath: %s\n\nProposed changes\n%s\n\nArguments\n%s\n\nAgent: %s\nTask: %s\nApproval: %s", view.Tool, view.Path, changes, arguments, view.Agent, view.TaskID, view.ID)
+	changes := safeText(contextualDiff(view))
+	if changes == "" {
+		changes = "No preview available. Review the arguments below."
+	} else if view.Tool == "write_file" {
+		t := m.theme()
+		lines := strings.Split(changes, "\n")
+		for i, line := range lines {
+			switch {
+			case strings.HasPrefix(line, "+"):
+				lines[i] = t.added.Render(line)
+			case strings.HasPrefix(line, "-"):
+				lines[i] = t.removed.Render(line)
+			}
+		}
+		changes = strings.Join(lines, "\n")
+	}
+	header := fmt.Sprintf("Tool: %s\nPath: %s\n\nProposed changes\n", view.Tool, view.Path)
+	details := fmt.Sprintf("\n\nArguments\n%s\n\nAgent: %s\nTask: %s\nApproval: %s", arguments, view.Agent, view.TaskID, view.ID)
+	m.openPanel("Review operation", "")
+	m.overlay.panel.SetContent(safeText(header) + changes + safeText(details))
 }
 
 func (m *model) openApproval() tea.Cmd {
@@ -1565,33 +1705,51 @@ func (m *model) openApproval() tea.Cmd {
 	return nil
 }
 
+// Reserve the title, path, three choices and two footer lines before
+// fitting the editor. A compact decision temporarily owns the whole screen.
 func (m model) compactApproval() bool {
-    return m.approval != nil && !m.overlay.panelOpen && !m.overlay.selecting && !m.loginInProgress() &&
-        m.height-m.historyTop() < 7+m.composer.editor.Height()+2*m.surfacePadding()
+	return m.approval != nil && !m.overlay.panelOpen && !m.overlay.selecting && !m.loginInProgress() &&
+		m.height-m.historyTop() < 7+m.composer.editor.Height()+2*m.surfacePadding()
+}
+
+func (m model) approvalChoicesFit() bool {
+	return m.height >= 4 && m.contentWidth() >= 16
 }
 
 func (m model) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
-    if m.approval == nil || m.overlay.panelOpen || m.overlay.selecting { return m,nil,false }
-    keys:=m.keyBindings()
-    switch msg.String() {
-    case "up","left":
-        m.approvalSelection=max(0,m.approvalSelection-1)
-        return m,nil,true
-    case "down","right":
-        m.approvalSelection=min(2,m.approvalSelection+1)
-        return m,nil,true
-    }
-    compact:=m.compactApproval()
-    if !compact && strings.HasPrefix(m.composer.editor.Value(),"/") {return m,nil,false}
-    if keyMatches(msg, keys.submit) {
-        if m.approvalSelection==0 || m.height<4 || m.contentWidth()<16 {
-            m.openPanel("Review operation", approvalText(m.approval))
-            return m,nil,true
-        }
-        cmd:=m.resolveApproval(m.approvalSelection==1)
-        return m,cmd,true
-    }
-    return m,nil,compact && !keyMatches(msg,keys.quit)
+	if m.approval == nil || m.overlay.panelOpen || m.overlay.selecting {
+		return m, nil, false
+	}
+	keys := m.keyBindings()
+	if !m.approvalChoicesFit() && !keyMatches(msg, keys.submit) {
+		return m, nil, !keyMatches(msg, keys.quit)
+	}
+	switch msg.String() {
+	case "up", "left":
+		m.approvalSelection = max(0, m.approvalSelection-1)
+		return m, nil, true
+	case "down", "right":
+		m.approvalSelection = min(2, m.approvalSelection+1)
+		return m, nil, true
+	}
+	compact := m.compactApproval()
+	if !compact && m.approvalSelection == 0 && strings.HasPrefix(strings.TrimSpace(m.composer.editor.Value()), "/") {
+		return m, nil, false
+	}
+	if keyMatches(msg, keys.submit) {
+		if m.approvalSelection == 0 || !m.approvalChoicesFit() {
+			m.approvalSelection = 0
+			m.reviewApproval()
+			return m, nil, true
+		}
+		cmd := m.resolveApproval(m.approvalSelection == 1)
+		return m, cmd, true
+	}
+	if !compact {
+		m.approvalSelection = 0
+		return m, nil, false
+	}
+	return m, nil, !keyMatches(msg, keys.quit)
 }
 
 func (m model) approvalView() string {
@@ -1602,15 +1760,17 @@ func (m model) approvalView() string {
 	rows := []string{
 		t.warning.Bold(true).Render("Approval required · " + activityPreview(m.approval.Tool)),
 	}
-	if m.approval.Path != "" && m.height>=5 {
+	if m.approval.Path != "" && m.height >= 5 {
 		path := strings.ReplaceAll(safeText(m.approval.Path), "\n", " ")
 		if cut := ansi.StringWidth(path) + len("Path: ") - m.contentWidth(); cut > 0 {
 			path = ansi.TruncateLeft(path, cut+1, "…")
 		}
 		rows = append(rows, t.muted.Render("Path: "+path))
 	}
-	if m.height<4 || m.contentWidth()<16 {return t.warning.Render("Enter review")}
-    choices := []string{"Review operation", "Allow once", "Deny operation"}
+	if !m.approvalChoicesFit() {
+		return t.warning.Render("Enter review")
+	}
+	choices := []string{"Review operation", "Allow once", "Deny operation"}
 	for i, choice := range choices {
 		marker, style := "  ", t.text
 		if i == m.approvalSelection {
@@ -1619,15 +1779,6 @@ func (m model) approvalView() string {
 		rows = append(rows, style.Render(marker+choice))
 	}
 	return strings.Join(rows, "\n")
-}
-
-func approvalTheme(dark bool) huh.Theme {
-	return huh.ThemeFunc(func(bool) *huh.Styles {
-		styles := huh.ThemeBase16(dark)
-		styles.Focused.FocusedButton = styles.Focused.FocusedButton.Transform(func(label string) string { return "› " + label })
-		styles.Focused.BlurredButton = styles.Focused.BlurredButton.Transform(func(label string) string { return "  " + label })
-		return styles
-	})
 }
 
 func (m *model) resolveApproval(allow bool) tea.Cmd {

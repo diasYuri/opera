@@ -25,7 +25,7 @@ func TestTerminalLoginSubmenuAndCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	markers := []string{"/login connect", "Connect a provider", "Finish sign-in in your browser", "Login cancelled", "\x1b[?1049l"}
+	markers := []string{"Connect a provider to begin.", "Connect a provider", "Finish sign-in in your browser", "Login cancelled", "\x1b[?1049l"}
 	stages := make([]chan struct{}, len(markers))
 	for i := range stages {
 		stages[i] = make(chan struct{})

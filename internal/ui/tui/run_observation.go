@@ -269,6 +269,13 @@ func (m *model) receiveRunEvent(event *app.Event) tea.Cmd {
 }
 
 func (m *model) stopObserving() {
+	// An interrupted stream can end before a tool result arrives.
+	for i := range m.conversation.entries {
+		entry := &m.conversation.entries[i]
+		if entry.kind == conversationTool && entry.state == "Running" {
+			entry.state = "No result"
+		}
+	}
 	m.run.detach()
 	m.activity.Stop()
 	m.conversation.activity = conversationActivity{}
@@ -353,6 +360,7 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 		if result.State == "completed" && result.ExitCode == 0 && result.Approval == nil && runErr == nil {
 			if index, ok := m.conversation.entryIndexes[m.currentAssistantID]; ok && !started.IsZero() {
 				m.conversation.entries[index].completion = completionLabel(started, finished)
+				m.conversation.entries[index].toolSummary = m.conversation.resultSummary(result.ID)
 			} else if missingText == "" && ledgerText == "" {
 				m.status = "Completed with no text output"
 			}

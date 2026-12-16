@@ -8,7 +8,7 @@ import (
 
 	"charm.land/bubbles/v2/viewport"
 	"charm.land/glamour/v2"
-	"charm.land/glamour/v2/styles"
+
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -38,7 +38,7 @@ type conversationActivity struct {
 }
 
 func newConversationModel() conversationModel {
-	return conversationModel{Model: viewport.New(), display: "full"}
+	return conversationModel{Model: viewport.New(), display: "auto"}
 }
 
 type conversationKind string
@@ -73,10 +73,14 @@ type visualEvent struct {
 }
 
 type conversationEntry struct {
+	resultRunID, toolPath                        string
+	observedAt                                   string
+	toolSummary                                  string
 	id, text, toolID, toolName, arguments, state string
 	visual                                       visualEvent
 	rendered, completion                         string
 	renderedWidth                                int
+	renderedTheme                                string
 	renderedDark, renderedNoColor                bool
 	kind                                         conversationKind
 	failed                                       bool
@@ -197,10 +201,11 @@ func (m *model) refreshConversation() {
 	_, noColor := os.LookupEnv("NO_COLOR")
 	for i := range m.conversation.entries {
 		entry := &m.conversation.entries[i]
-		if entry.kind == conversationAssistant && m.conversation.shows(*entry) && (entry.rendered == "" || entry.renderedWidth != m.readingWidth() || entry.renderedDark != m.dark || entry.renderedNoColor != noColor) {
+		if entry.kind == conversationAssistant && m.conversation.shows(*entry) && (entry.rendered == "" || entry.renderedWidth != m.readingWidth() || entry.renderedDark != m.dark || entry.renderedTheme != m.themeMode || entry.renderedNoColor != noColor) {
 			entry.rendered = m.renderMarkdown(entry.text)
 			entry.renderedWidth = m.readingWidth()
 			entry.renderedDark = m.dark
+			entry.renderedTheme = m.themeMode
 			entry.renderedNoColor = noColor
 		}
 	}
@@ -211,9 +216,7 @@ func (m *model) refreshConversation() {
 	}
 	if wasAtBottom {
 		m.conversation.GotoBottom()
-		m.newConversationItems = false
-	} else if changed {
-		m.newConversationItems = true
+		m.readThrough = 0
 	}
 }
 
@@ -287,7 +290,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			if _, exists := m.conversation.entryIndexes[id]; exists {
 				text = m.conversation.entries[index].text + text
 			}
-			m.appendEntry(conversationEntry{id: id, kind: conversationThinking, text: text, state: "Thinking"})
+			m.appendEntry(conversationEntry{id: id, kind: conversationThinking, observedAt: eventTime(event), text: text, state: "Thinking"})
 			m.conversation.activity = conversationActivity{text: text, kind: liveThinking}
 		}
 	case "tool_started":
@@ -319,7 +322,15 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			}
 			m.appendVisualEvent("skill:"+id, visualSkill, name, body, "Active")
 		}
-		m.appendEntry(conversationEntry{id: "tool:" + id, kind: conversationTool, toolID: id, toolName: payload.ToolCall.Name, arguments: string(payload.ToolCall.Arguments), state: "Running"})
+		entry := conversationEntry{id: "tool:" + id, kind: conversationTool, toolID: id, toolName: payload.ToolCall.Name, observedAt: eventTime(event), arguments: string(payload.ToolCall.Arguments), state: "Running"}
+		switch entry.toolName {
+		case "read_file", "write_file", "edit":
+			var args struct{ Path string }
+			if json.Unmarshal(payload.ToolCall.Arguments, &args) == nil {
+				entry.toolPath = activityPreview(args.Path)
+			}
+		}
+		m.appendEntry(entry)
 		m.advanceAssistantSegment(event)
 		m.conversation.activity = conversationActivity{text: toolActivity("Running", payload.ToolCall.Name)}
 	case "tool_progress":
@@ -340,10 +351,9 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			}
 			entry.text += separator + chunk
 		}
-		if payload.ToolProgress.Done {
-			entry.state = "Completed"
-		} else {
-			entry.state = "Running"
+		// A closed progress stream does not confirm the tool result.
+		entry.state = "Running"
+		if !payload.ToolProgress.Done {
 			m.conversation.activity = conversationActivity{text: toolActivity("Running", entry.toolName)}
 		}
 		m.appendEntry(entry)
@@ -365,6 +375,10 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 				}
 			}
 			entry.text = strings.Join(lines, "\n")
+		}
+		entry.resultRunID = event.RunID
+		if entry.observedAt == "" {
+			entry.observedAt = eventTime(event)
 		}
 		entry.failed = payload.ToolResult.IsError
 		entry.state = "Completed"
@@ -532,6 +546,9 @@ func (m model) renderEntry(entry conversationEntry) string {
 			return ""
 		}
 		block := "\n" + t.muted.Render("• ") + strings.ReplaceAll(body, "\n", "\n  ")
+		if entry.toolSummary != "" && m.conversation.display == "full" {
+			block += "\n  " + t.muted.Render(ansi.Truncate(entry.toolSummary, m.contentWidth(), "…"))
+		}
 		if entry.completion != "" {
 			block += "\n\n  " + t.muted.Render(ansi.Truncate(entry.completion, m.contentWidth(), "…"))
 		}
@@ -548,13 +565,16 @@ func (m model) renderEntry(entry conversationEntry) string {
 		} else if entry.state == "Completed" {
 			stateStyle = t.success
 		}
-		toolLabel := safeText(entry.toolName)
+		toolLabel := activityPreview(entry.toolName)
 		if entry.toolName == "" {
 			toolLabel = "Tool"
 		}
 		label = m.extensionRendererLabel("tool", toolLabel) + " · " + entry.state
+		if entry.toolPath != "" {
+			label += "  " + entry.toolPath
+		}
 		body = toolBody(entry, m.conversationWidth(), m.toolDetailsExpanded)
-		return "\n" + t.accent.Bold(true).Render("  ▸ "+label) + "\n" + lipgloss.NewStyle().PaddingLeft(4).Render(stateStyle.Render(body))
+		return "\n" + t.muted.Render("  "+label) + "\n" + lipgloss.NewStyle().PaddingLeft(4).Render(stateStyle.Render(body))
 	case conversationError:
 		label = m.extensionRendererLabel("error", "Opera · error")
 		body = ansi.Hardwrap(safeText(summarizeError(entry.text)), max(1, m.conversationWidth()-2), true)
@@ -602,13 +622,7 @@ func (m model) renderMarkdown(text string) string {
 	if clean == "" {
 		return ""
 	}
-	style := styles.DarkStyleConfig
-	if !m.dark {
-		style = styles.LightStyleConfig
-	}
-	if _, noColor := os.LookupEnv("NO_COLOR"); noColor {
-		style = styles.NoTTYStyleConfig
-	}
+	style := m.markdownStyle()
 	style.Document.Margin = new(uint)
 	width := m.readingWidth()
 	if len(clean) > 64*1024 {
@@ -618,7 +632,7 @@ func (m model) renderMarkdown(text string) string {
 	if err != nil {
 		return ansi.Hardwrap(clean, width, true)
 	}
-	rendered, err := renderer.Render(clean)
+	rendered, err := renderer.Render(labelCodeBlocks(clean))
 	closeErr := renderer.Close()
 	if err != nil || closeErr != nil {
 		return ansi.Hardwrap(clean, width, true)
@@ -632,6 +646,9 @@ func (m model) readingWidth() int      { return min(100, m.contentWidth()) }
 func toolBody(entry conversationEntry, width int, expanded bool) string {
 	var parts []string
 	if !expanded {
+		if entry.text == "" && entry.state == "No result" {
+			return "No result received"
+		}
 		if entry.text == "" && entry.state == "Running" {
 			return "Operation in progress · press Ctrl+O to inspect details"
 		}
@@ -661,4 +678,65 @@ func toolBody(entry conversationEntry, width int, expanded bool) string {
 	}
 	text := safeText(strings.Join(parts, "\n"))
 	return ansi.Hardwrap(text, max(1, width-6), true)
+}
+
+func eventTime(event *execution.Event) string {
+	if event.Timestamp.IsZero() {
+		return ""
+	}
+	return event.Timestamp.Local().Format("15:04:05")
+}
+
+func (m *model) trackReadingPosition() {
+	if m.conversation.AtBottom() {
+		m.readThrough = 0
+	} else if m.readThrough == 0 {
+		m.readThrough = len(m.conversation.entries)
+	}
+}
+
+func (m model) unreadMessages() int {
+	if m.readThrough == 0 || m.conversation.AtBottom() {
+		return 0
+	}
+	n := 0
+	for _, entry := range m.conversation.entries[min(m.readThrough, len(m.conversation.entries)):] {
+		if (entry.kind == conversationAssistant || entry.kind == conversationUser) && m.conversation.shows(entry) {
+			n++
+		}
+	}
+	return n
+}
+
+// Only use explicit fence metadata. Never guess a filename from nearby prose.
+func labelCodeBlocks(text string) string {
+	lines := strings.Split(text, "\n")
+	fence := ""
+	for i, line := range lines {
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]+" ") == "" {
+				fence = ""
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "```") && !strings.HasPrefix(line, "~~~") {
+			continue
+		}
+		fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
+		fields := strings.Fields(line[len(fence):])
+		if len(fields) == 0 || strings.ContainsAny(fields[0], "`*[]<>") {
+			continue
+		}
+		label := fields[0]
+		if label == "go" {
+			label = "Go"
+		}
+		for _, field := range fields[1:] {
+			if path, ok := strings.CutPrefix(field, "file="); ok && path != "" && !strings.ContainsAny(path, "`*[]<>") {
+				label = path + " · " + label
+			}
+		}
+		lines[i] = "**" + label + "**\n\n" + line
+	}
+	return strings.Join(lines, "\n")
 }

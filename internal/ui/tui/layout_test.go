@@ -374,6 +374,7 @@ func TestComposerStaysPinnedWhileHistoryScrolls(t *testing.T) {
 func TestAssistantOutputAfterToolStaysAfterTool(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.conversation.display = "full"
 	m = m.withTestRun("run-1")
 	if len(m.conversation.entries) != 0 {
 		t.Fatal("execution start inserted an empty assistant item before any output")
@@ -403,6 +404,7 @@ func TestExternalControlCharactersCannotMoveTerminalCursor(t *testing.T) {
 
 func TestHistoryResizeAndStreamingPreserveReadingPosition(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.conversation.display = "full"
 	for i := 0; i < 40; i++ {
 		m.appendUser(fmt.Sprintf("history %d", i), "You")
 	}
@@ -479,12 +481,12 @@ func TestQuietChatLayout(t *testing.T) {
 	m = next.(model)
 	view := m.View().Content
 	lines := strings.Split(view, "\n")
-	for row, want := range map[int]string{0: "  ›_ Opera (v1.2.3)", 1: "     " + filepath.Join("~", "git", "opera"), 2: "", 3: "", 4: "› oi", 5: "", 6: "", 7: "• Oi! Como posso ajudar?", 8: "", 19: "", 20: "› Ask Opera to do anything", 21: "", 22: "  gpt-6-luna medium · opera", 23: "  /help shortcuts"} {
+	for row, want := range map[int]string{1: "", 2: "", 3: "› oi", 4: "", 5: "", 6: "• Oi! Como posso ajudar?", 7: "", 19: "", 20: "› Ask Opera to do anything", 21: "", 22: "  gpt-6-luna medium", 23: "  /help shortcuts"} {
 		if got := strings.TrimRight(lines[row], " "); got != want {
 			t.Fatalf("row %d: got %q, want %q", row, got, want)
 		}
 	}
-	if !strings.HasPrefix(lines[9], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
+	if !strings.HasPrefix(lines[0], "  ◯ Opera   "+filepath.Join("~", "git", "opera")) || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
 		t.Fatalf("unexpected idle view: %q", view)
 	}
 	next, _ = m.terminalUpdate(result)

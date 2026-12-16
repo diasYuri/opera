@@ -180,3 +180,23 @@ func (m model) todoRows(t palette) []todoRow {
 func (m model) todoListView() string {
 	return strings.Join(m.todoLines(), "\n")
 }
+
+func (m model) compactTask() string {
+	if len(m.todoTasks) == 0 {
+		return ""
+	}
+	done := 0
+	active := ""
+	for _, task := range m.todoTasks {
+		switch task.Status {
+		case "completed":
+			done++
+		case "in_progress":
+			active = activityPreview(task.Name)
+		}
+	}
+	if active == "" {
+		active = "Todos"
+	}
+	return ansi.Truncate(fmt.Sprintf("%d/%d  %s", done, len(m.todoTasks), active), m.contentWidth(), "…")
+}

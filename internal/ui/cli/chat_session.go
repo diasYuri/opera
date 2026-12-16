@@ -147,7 +147,7 @@ func chooseLoginMethod(ctx context.Context, notify func(execution.LoginNotice) e
 	}
 	response := make(chan string, 1)
 	if err := notify(execution.LoginNotice{Message: "Choose a sign-in method.", Prompt: &execution.LoginPrompt{
-		Kind: "select", Title: descriptor.Name + " sign-in", Options: options, Response: response,
+		Kind: "select", Title: "Connect · " + descriptor.Name, Options: options, Response: response,
 	}}); err != nil {
 		return providercatalog.LoginMethod{}, err
 	}
@@ -795,6 +795,24 @@ func (s *chatSession) inspectionService(ctx context.Context) (*execution.Service
 	}, nil
 }
 
+func (s *chatSession) RecentSession(ctx context.Context) (ui.SessionSummary, error) {
+	service, closeService, err := s.inspectionService(ctx)
+	if err != nil {
+		return ui.SessionSummary{}, err
+	}
+	defer closeService()
+	rows, err := service.Sessions(ctx, 0, 1)
+	if err != nil || len(rows) == 0 {
+		return ui.SessionSummary{}, err
+	}
+	entry := rows[0]
+	metadata, err := service.Metadata(ctx, entry.ID)
+	if err != nil {
+		return ui.SessionSummary{}, err
+	}
+	return ui.SessionSummary{ID: entry.ID, Title: redactedPreview(metadata.InitialPrompt, 88), Updated: entry.Updated}, nil
+}
+
 func (s *chatSession) SessionChoices(ctx context.Context) ([]ui.SessionSummary, error) {
 	service, closeService, err := s.inspectionService(ctx)
 	if err != nil {
@@ -813,6 +831,7 @@ func (s *chatSession) SessionChoices(ctx context.Context) ([]ui.SessionSummary, 
 		}
 	}
 	versions := map[string][]uint64{}
+	previews := map[string]map[uint64]string{}
 	documents, err := service.Records.List(ctx, "boundaries")
 	if err != nil {
 		return nil, err
@@ -821,9 +840,16 @@ func (s *chatSession) SessionChoices(ctx context.Context) ([]ui.SessionSummary, 
 		var boundary struct {
 			RunID      string
 			Checkpoint uint64
+			Snapshot   struct {
+				Agent struct{ Transcript []ai.Message }
+			}
 		}
 		if json.Unmarshal(document.Data, &boundary) == nil && boundary.RunID != "" && boundary.Checkpoint > 0 {
 			versions[boundary.RunID] = append(versions[boundary.RunID], boundary.Checkpoint)
+			if previews[boundary.RunID] == nil {
+				previews[boundary.RunID] = map[uint64]string{}
+			}
+			previews[boundary.RunID][boundary.Checkpoint] = transcriptPreview(boundary.Snapshot.Agent.Transcript)
 		}
 	}
 	values := make([]ui.SessionSummary, 0, len(entries))
@@ -846,7 +872,7 @@ func (s *chatSession) SessionChoices(ctx context.Context) ([]ui.SessionSummary, 
 		values = append(values, ui.SessionSummary{
 			ID: entry.ID, SessionID: entry.SessionID, Title: title, Preview: preview,
 			Provider: metadata.Provider, Model: metadata.Model, State: entry.State, Parent: entry.Parent, Origin: metadata.Origin,
-			Checkpoint: entry.Checkpoint, Checkpoints: checkpointVersions, Updated: entry.Updated,
+			Checkpoint: entry.Checkpoint, Checkpoints: checkpointVersions, CheckpointPreviews: previews[entry.ID], Updated: entry.Updated,
 		})
 	}
 	return values, nil

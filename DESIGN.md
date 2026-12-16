@@ -21,7 +21,7 @@ components:
 
 **Creative North Star: "Quiet terminal conversation"**
 
-Opera is a quiet terminal conversation: authored text carries the work, a borderless composer marks the next action, and session context stays close to the input. Codex and pi are the confirmed visual references; minimalism is the chosen direction.
+Opera is a quiet terminal conversation: authored text carries the work, a borderless composer marks the next action, and session context stays close to the input. Libreto keeps the conversation in the foreground. A single line identifies the workspace, and a muted line summarizes consecutive operations. Details remain available on demand.
 
 The terminal owns the font, foreground and background. Hierarchy comes from whitespace, author markers, restrained foreground accents and explicit state words. Messages remain in an independently scrollable viewport; temporary viewers borrow focus and return it to the composer.
 
@@ -33,16 +33,13 @@ The terminal owns the font, foreground and background. Hierarchy comes from whit
 
 ## Colors
 
-Color is a sparse, low-saturation foreground aid. `internal/ui/tui/theme.go` is authoritative for ANSI palette indexes; these are terminal colors, not CSS colors, so the frontmatter deliberately has no invented hex palette.
+Libreto uses restrained foreground accents. The terminal supplies the canvas and body text. Only user messages and the composer receive neutral full-width tints. The source of truth for ANSI 256 indexes is `internal/ui/tui/theme.go`.
 
-- **Primary — washed blue-gray:** accent foreground, session mark, composer prompt and selection. ANSI 67 for light terminals; ANSI 109 for dark terminals.
-- **Model — muted ochre:** the active model and reasoning level in session context. ANSI 137 for light terminals; ANSI 179 for dark terminals.
-- **Workspace — green:** the active workspace in session context, using the success token.
-- **Mode — secondary accent:** the active mode uses the info token and follows the selected theme.
-- **Neutral — secondary gray:** context separators, shortcut descriptions and placeholders. ANSI 240 for light terminals; ANSI 245 for dark terminals. Body text inherits the terminal foreground.
-- **Warning — soft ochre:** approval state foregrounds. ANSI 137 for light terminals; ANSI 179 for dark terminals. States also have explicit text.
+System pairs mist blue with sand. Midnight uses lavender, Ocean uses turquoise, Forest uses sage, Sunset uses peach and rose, and Mono uses grayscale. All six follow the terminal background. Dark and Light pin the System palette to one variant.
 
-**The Terminal Ownership Rule.** Inherit the terminal canvas. Only the user message and composer have full-width neutral tints. Use ANSI 237 and 236 respectively on dark terminals, 253 and 254 on light terminals.
+Use the accent for the session mark, cursor, selection and Markdown headings. Use the secondary color for links and modes, the model color for inline code, and muted gray for metadata. Warnings include explicit review text. Additions and removals keep their signs. Fenced code uses matching named syntax styles, with plain code for Mono. Changing palettes invalidates rendered Markdown even when the terminal brightness stays the same.
+
+Check foreground contrast against the reference composer tint (ANSI 235 dark, 254 light) and user text against its own tint (236 dark, 253 light). The design target is 4.5:1 on these reference surfaces. Terminal remapping and custom backgrounds can change the result.
 
 **The Text Before Color Rule.** Every meaningful state has a readable text label when color is disabled.
 
@@ -60,7 +57,7 @@ Use one column with a two-column content inset where space permits. The live con
 
 Use the alternate screen for interactive chat and restore the prior terminal surface on exit. A compact header identifies Opera. The message viewport fills all rows between the header and the fixed composer region, including during streaming. Mouse wheel over history and PageUp/PageDown scroll only that viewport. Ctrl+End follows the latest output; new output preserves a reader’s position when scrolled up. Resize preserves the draft and navigation. On very small terminals, reduce history and auxiliary rows before hiding editable input.
 
-The composer grows from one to five rows, further constrained by terminal height. Put the model, reasoning level and workspace immediately below it, followed by shortcuts for the current state. Drop trailing hints that do not fit. Preserve the most relevant action first. Clip long context and constrained views to the available dimensions.
+The composer grows from one to five rows, further constrained by terminal height. Put the model, reasoning level and any workspace omitted from the header immediately below it, followed by shortcuts for the current state. Drop trailing hints that do not fit. Preserve the most relevant action first. Clip long context and constrained views to the available dimensions.
 
 ## Elevation & Depth
 
@@ -72,15 +69,20 @@ The composer has no borders or horizontal rules. A `›` prompt identifies input
 
 ## Components
 
-- **Session banner:** show Opera and its build version, then the workspace path with the home directory abbreviated. Shorten long paths from the left. Temporary views and short terminals use one title row.
+- **Session banner:** show `◯ Opera` and the abbreviated workspace path on one line. Right-align the build version if space remains. Shorten long paths from the left. Temporary views and short terminals use one title row.
+- **First prompt:** offer `/login` when no model is configured. Otherwise offer `/resume` with the most recent redacted session title and time when available. Remove the suggestions when editing starts or history appears.
 - **Composer:** Bubbles textarea with the `›` prompt, one-to-five-row growth and a steady virtual cursor. Drafts beginning with `!` use the warning foreground to identify a direct shell command before submission. For a single-line draft, `↑` recalls the previous prompt and `↓` advances through history when the cursor is at its boundary. In multiline drafts, both arrows move through the text; the textarea scrolls internally after five visible rows. Enter sends; Shift+Enter, Alt+Enter or Ctrl+J inserts a newline. Bracketed paste inserts without submitting.
+- **Queued messages and attachments:** show the first queued message and remaining count in one line. Put a bounded filename badge inside the prompt. Keep this decoration out of the draft, history and submission. Use the footer for the attachment count.
+- **Navigation:** `/help` filters the command catalog. Enter stages a command in the composer. Use `/tree` for session relationships and checkpoint previews. The theme selector previews one palette at a time with arrow keys. Enter saves and Esc cancels.
 - **Authored message:** use `›` for user messages and `•` for responses, including without color. Keep each completed response once per checkpoint. Show elapsed time and local completion time below successful responses observed in this chat. Do not infer timings for restored messages.
-- **Context footer:** model and effort, workspace and any non-default mode. Show `/help` at rest and contextual hints while editing, scrolling or running. Truncate context when needed.
+- **Context footer:** model and effort, any non-default mode and the workspace when the path is absent from the header. Show `/help` at rest and contextual hints while editing, scrolling or running. Truncate context when needed.
 - **Activity status:** words identify running/tool/approval/failure states. During execution only, a spinner and Harmonica spring drive an indeterminate trace at 20 frames per second. `--no-motion` removes both; idle chat has no activity timer or blinking cursor. Never add simulated typing delays.
-- **Activity display:** Full keeps the detailed transcript. Auto keeps authored comments and responses in the conversation, with subdued `Thought` and tool-count rows in chronological order. Show `Thinking…` until the provider streams thinking text. Render that text as a distinct, muted block in the scrollable conversation. Collapse it to `Thought` as the next activity begins. Show the first line of incoming assistant text in the response position. Replace the preview with the confirmed message. The status row is reserved for operational updates. Ctrl+O opens activity details. Hidden uses a generic running status. Responses, approval requests and run errors keep their normal presentation.
-- **Interactive questions** take keyboard focus above the composer. Keep the draft visible, summarize todos with progress and the current task, and separate background activity from the question with one blank row when space allows. Show details under the selected option only. Restore the full task list and composer shortcuts when the question closes.
+- **Activity display:** Auto is the default. It retains authored comments and responses and condenses consecutive tool calls to one unnumbered line. Full keeps the detailed transcript. Show `Thinking…` until the provider streams thinking text. Render that text as a distinct, muted block in the scrollable conversation. Collapse it to `Thought` as the next activity begins. Show the first line of incoming assistant text in the response position. Replace the preview with the confirmed message. The status row is reserved for operational updates. Ctrl+O opens activity details. Hidden uses a generic running status. Responses, approval requests and run errors keep their normal presentation.
+- **Interactive questions** take keyboard focus above the composer. Keep the draft visible, summarize todos with progress and the current task, and separate background activity from the question with one blank row when space allows. Show details under the selected option only. Restore the usual task layout and composer shortcuts when the question closes.
+- **Parallel work:** show the task tree above the composer and running subagents below it, with names, elapsed times and assigned tasks. Compact the agent list as space shrinks. The transcript activity setting does not collapse these controls. Full shows counts from observed results on completed replies. A write count measures operations, not unique files. Do not infer test success from shell output.
+- **Approval:** select review first. Present the proposed changes before arguments, preserving textual diff markers. Use contextual hunks when a bounded write preview includes both versions. Otherwise retain the supplied preview. On short screens the decision borrows the full surface and keeps the draft. If choices cannot fit, Enter only opens review. Require explicit selection of Allow once or Deny operation.
 - **Cancellation:** `Esc` in the main composer cancels an active response. In temporary selectors and viewers it closes the current surface and restores composer focus.
-- **Model selector and detail viewer:** Bubbles list/viewport fill the available rows. Arrows and page keys navigate or scroll; Esc restores the composer. Review approval arguments and changes before closing details and using `/approve` or `/deny`.
+- **Model selector and detail viewer:** Bubbles list/viewport fill the available rows. Arrows and page keys navigate or scroll. In lists, `/` starts filtering and Enter applies the filter. Esc cancels filter editing or returns from the viewer.
 - **Error summary:** short recovery text in the conversation; `/details` retains full diagnostics and available run/state/checkpoint metadata. Prefer useful provider messages over transport noise.
 - **Accessible chat:** append-only canonical input without raw-mode cursor movement or periodic redraw. Use `--accessible --no-motion`; preserve the documented command alternatives in [accessibility.md](docs/accessibility.md).
 

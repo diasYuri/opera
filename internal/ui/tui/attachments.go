@@ -127,58 +127,32 @@ func removePastedImages(paths []string, root string) {
 	}
 }
 
-func (m model) attachmentPreviewView() string {
-	if len(m.attachments) == 0 && len(m.pastedImages) == 0 {
-		return ""
+// The badge belongs to the prompt, never to the submitted text or history.
+func (m model) attachmentPrompt() string {
+	n := len(m.attachments) + len(m.pastedImages)
+	if n == 0 || m.width < 24 || m.approval != nil {
+		return "› "
 	}
-	maxItems := min(3, len(m.attachments))
-	rows := []string{m.theme().muted.Render(fmt.Sprintf("Attachments · %d", len(m.attachments)))}
-	previewUsed := false
-	for _, item := range m.attachments[:maxItems] {
-		label := "file"
-		if item.Kind == "image" {
-			label = item.MIMEType
-			if label == "" {
-				label = "image"
-			}
-			if item.Width > 0 && item.Height > 0 {
-				label += fmt.Sprintf(" · %d×%d", item.Width, item.Height)
-			}
-		}
-		row := fmt.Sprintf("  · %s · %s · %s", safeText(item.Path), label, formatBytes(item.Bytes))
-		canPreview := item.Kind == "image" && !previewUsed && item.Inline != "" && m.attachmentInlineAllowed()
-		if canPreview {
-			rows = append(rows, ansi.Truncate(row, m.contentWidth(), "…"), item.Inline)
-			for range 5 {
-				rows = append(rows, "")
-			}
-			previewUsed = true
-			continue
-		}
-		if item.Kind == "image" {
-			row += " · visual preview unavailable; attached to request"
-		}
-		rows = append(rows, ansi.Truncate(row, m.contentWidth(), "…"))
+	label := "clipboard.png"
+	if len(m.attachments) > 0 {
+		label = activityPreview(filepath.Base(m.attachments[0].Path))
 	}
-	if maxItems < len(m.attachments) {
-		rows = append(rows, m.theme().muted.Render(fmt.Sprintf("  … +%d more", len(m.attachments)-maxItems)))
+	if n > 1 {
+		label += fmt.Sprintf(" +%d", n-1)
 	}
-	if len(m.pastedImages) > 0 {
-		rows = append(rows, m.theme().info.Render(fmt.Sprintf("  · %d clipboard image(s) ready · ⌘V to add more", len(m.pastedImages))))
-	}
-	return strings.Join(rows, "\n")
+	return "› [" + ansi.Truncate(label, min(26, m.width/3), "…") + "] "
 }
 
-func (m model) attachmentInlineAllowed() bool {
-	if m.width < 48 || m.height-m.queuedStackHeight() < 26 || m.run.stream != nil {
-		return false
+func (m model) attachmentPreviewView() string {
+	if m.width < 48 || m.height < 26 || m.run.stream != nil {
+		return ""
 	}
-	for _, item := range m.attachments[:min(3, len(m.attachments))] {
-		if item.Kind == "image" && item.Inline != "" {
-			return true
+	for _, item := range m.attachments {
+		if item.Inline != "" {
+			return item.Inline + strings.Repeat("\n", 5)
 		}
 	}
-	return false
+	return ""
 }
 
 func (m *model) prepareAttachmentPreviews() {
