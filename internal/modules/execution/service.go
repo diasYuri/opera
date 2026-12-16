@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"sync"
 	"time"
 
@@ -240,6 +239,9 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		result.ExitCode = code
 		return result, err
 	}
+	if request.InteractiveQuestions {
+		ctx = context.WithValue(ctx, questionRunKey{}, id)
+	}
 	response, runErr := strategy.Run(ctx, s.Runner, run)
 	return s.finalizeRun(ctx, result, metadata, state.Version, response, runErr, observation, streamError)
 }
@@ -294,6 +296,8 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		run.Messages = []ai.Message{{Role: ai.RoleUser, Content: content}}
 	}
 	if initial {
+		// Older checkpoints carry a global deadline that also expires human input.
+		state.Agent.ToolTimeout = 0
 		run.InitialState = &state
 	}
 	// An explicit retry already has its unanswered user message in the
@@ -388,7 +392,7 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 	completed := runErr == nil && result.ExitCode == 0 && response.Snapshot.Status == agent.RunCompleted
 	if completed && s.SessionMemory != nil && metadata.ParentID == "" {
 		if err := s.useCompletedHead(cleanupCtx, id, metadata); err != nil && !errors.Is(err, errContextLineage) {
-			slog.Warn("update session head for Backstage", "run_id", id)
+			warnContext(cleanupCtx, "update session head for Backstage", "run_id", id)
 		}
 	}
 	done()

@@ -266,7 +266,8 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 	items := make([]ui.SubagentItem, 0, len(children))
 	for _, child := range children {
 		items = append(items, ui.SubagentItem{
-			ID: child.ID, Name: child.Name, Status: string(child.Status), StartedAt: child.StartedAt,
+			ID: child.ID, Name: child.Name, Task: child.Request.Prompt,
+			Status: string(child.Status), StartedAt: child.StartedAt,
 		})
 	}
 	return items, nil
@@ -341,19 +342,27 @@ func (s *chatSession) providerCatalog() (*providercatalog.Catalog, error) {
 	return core.DefaultCatalog(s.cfg.CustomProviders...)
 }
 
-func (s *chatSession) ModelProviders() []ui.ProviderOption {
+func (s *chatSession) ModelProviders(ctx context.Context) ([]ui.ProviderOption, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	cfg := s.cfg
+	cfg.Values = cloneValues(s.cfg.Values)
 	current := s.cfg.String("provider")
+	s.mu.Unlock()
 	catalog, err := s.providerCatalog()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	options := make([]ui.ProviderOption, 0, len(catalog.Entries()))
 	for _, entry := range catalog.Entries() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := s.app.credentialLookup(cfg)(ctx, entry.ID); err != nil {
+			continue
+		}
 		options = append(options, ui.ProviderOption{ID: entry.ID, Name: entry.Name, Description: entry.Description, Current: entry.ID == current})
 	}
-	return options
+	return options, nil
 }
 
 func (s *chatSession) ModelCatalog(ctx context.Context, provider string) ([]ui.ModelOption, error) {
@@ -989,6 +998,7 @@ func uniqueVersions(versions []uint64) []uint64 {
 // OpenRun adapts the foreground stream for Bubble Tea. Start retains the
 // interactive events, including child output and transient user questions.
 func (s *chatSession) OpenRun(ctx context.Context, request execution.Request) ui.RunStream {
+	request.InteractiveQuestions = true
 	return foregroundRun{s.Start(ctx, request)}
 }
 

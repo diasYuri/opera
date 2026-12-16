@@ -98,7 +98,7 @@ func DefaultComponentCatalog(additional ...ComponentRegistration) (*ComponentCat
 		entry("provider", "", withKeys(providerDefinition), "provider", "model", "base_url", "credential_ref", "accounting.prices_file"),
 		entry("tools", "", func(input ComponentBuildInput) component.Definition {
 			return toolsDefinition(input.keys, input.packs)
-		}, "policy", "limits.output_bytes", "extensions.file", "search.provider"),
+		}, "policy", "limits.process_timeout", "limits.output_bytes", "extensions.file", "search.provider"),
 		entry("runner", "", withKeys(runnerDefinition), "thinking", "limits.process_timeout", "limits.context_tokens", "limits.attachment_bytes"),
 		entry("application", "", withKeys(applicationDefinition), "limits.context_tokens", "limits.attachment_bytes"),
 		entry("inspection", "", withKeys(inspectionDefinition), "provider", "model", "policy", "agents.max_concurrent", "agents.max_depth", "limits.worker_tokens"),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/diasYuri/opera/internal/modules/execution"
 	operaext "github.com/diasYuri/opera/internal/modules/extensions"
@@ -29,6 +30,10 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 		engine := execution.Policy(cfg.String("policy"), policy.AuditSinkFunc(func(ctx context.Context, event policy.AuditEvent) error {
 			return records.Put(ctx, "decisions", event.EventID, event)
 		}))
+		timeout, err := time.ParseDuration(cfg.String("limits.process_timeout"))
+		if err != nil {
+			return err
+		}
 		registry := tools.NewRegistry(tools.WithPolicy(engine))
 		if err := scope.Track(registry.Close); err != nil {
 			return err
@@ -39,6 +44,9 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 				Response                tools.ToolResponse
 			}{req.RunID, req.ID, req.Name, response})
 		})); err != nil {
+			return err
+		}
+		if err := registry.AddExecutionMiddleware(execution.ToolTimeout(timeout, service.QuestionBroker)); err != nil {
 			return err
 		}
 		if err := registry.AddExecutionMiddleware(guard.Middleware); err != nil {

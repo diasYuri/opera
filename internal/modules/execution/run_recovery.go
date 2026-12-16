@@ -10,6 +10,7 @@ import (
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/policy"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func (s *Service) prepare(ctx context.Context, id string, request Request) (agent.Snapshot, Metadata, bool, error) {
@@ -46,6 +47,11 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		}
 		if err := s.recoverControls(ctx, id, &state); err != nil {
 			return state, metadata, false, err
+		}
+		if state.Status == agent.RunAborted && s.QuestionBroker != nil {
+			if err := s.closeInterruptedQuestions(ctx, id); err != nil {
+				return state, metadata, false, err
+			}
 		}
 		if state.Status != agent.RunCompleted && state.Status != agent.RunWaitingApproval {
 			state.Owner = ""
@@ -178,4 +184,24 @@ func repairTranscript(state *agent.Snapshot, operations []agent.OperationRecord)
 		}
 	}
 	state.Agent.Transcript = append(state.Agent.Transcript, missing...)
+}
+
+// An aborted run loses its in-memory answer channel. Record the missing
+// answer as a failure, never as consent or a successful tool result.
+func (s *Service) closeInterruptedQuestions(ctx context.Context, id string) error {
+	ops, err := s.Store.Operations(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.State != agent.OperationPending || !s.QuestionBroker.owns(op.ToolName) {
+			continue
+		}
+		const reason = "question interrupted without a recorded answer"
+		response := tools.ToolResponse{IsError: true, Content: []tools.ContentBlock{{Type: tools.ContentText, Text: reason + ". Ask again if needed."}}}
+		if err := s.Store.CompleteOperation(ctx, op.IdempotencyKey, response, errors.New(reason)); err != nil {
+			return fmt.Errorf("record interrupted question: %w", err)
+		}
+	}
+	return nil
 }

@@ -142,13 +142,24 @@ func (s *Service) CheckReconfiguration(ctx context.Context, exceptRun string) er
 	if err != nil {
 		return err
 	}
+	latest := make(map[string]SessionEntry, len(documents))
 	for _, doc := range documents {
-		if doc.Key == exceptRun {
-			continue
-		}
 		var entry SessionEntry
 		if err := json.Unmarshal(doc.Data, &entry); err != nil {
 			return err
+		}
+		sessionID := entry.SessionID
+		if sessionID == "" {
+			sessionID = entry.ID
+		}
+		previous, found := latest[sessionID]
+		if !found || entry.Updated.After(previous.Updated) {
+			latest[sessionID] = entry
+		}
+	}
+	for _, entry := range latest {
+		if entry.ID == exceptRun {
+			continue
 		}
 		if entry.State == "waiting_approval" || entry.State == "awaiting_approval" || entry.State == "waiting_children" {
 			return errors.New("resolve pending approvals before changing extension generations")

@@ -85,3 +85,25 @@ func TestBackstageCoalescesCompletedCheckpointObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBackstageRoutesCompactionFailureToChat(t *testing.T) {
+	b := NewBackstage()
+	defer func() { <-b.stop() }()
+	warnings := make(chan ContextWarning, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	failure := errors.New("private provider details")
+	task := b.submit(WithContextWarnings(ctx, warnings), backstageKey{session: "s"}, "run", true, false,
+		func(context.Context) error { return failure })
+	if err := task.wait(ctx); !errors.Is(err, failure) {
+		t.Fatalf("task error = %v", err)
+	}
+	select {
+	case got := <-warnings:
+		if got != (ContextWarning{Message: "automatic context compaction failed", Key: "run_id", ID: "run"}) {
+			t.Fatalf("unexpected warning: %+v", got)
+		}
+	default:
+		t.Fatal("missing chat warning")
+	}
+}

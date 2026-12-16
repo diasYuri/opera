@@ -55,6 +55,9 @@ type Approval struct {
 	RuntimeID   string          `json:"runtime_approval_id"`
 }
 type Request struct {
+	// InteractiveQuestions is enabled only for a live chat with an answer channel.
+	InteractiveQuestions bool `json:"-"`
+
 	Management   bool
 	newRun       bool
 	Worker       bool

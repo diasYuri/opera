@@ -10,6 +10,30 @@ import (
 	"github.com/diasYuri/opera/internal/modules/records"
 )
 
+type ContextWarning struct {
+	Message, Key, ID string
+}
+
+type contextWarningsKey struct{}
+
+// WithContextWarnings routes session diagnostics to the interactive owner.
+// The channel must stay open for jobs that outlive their originating run.
+func WithContextWarnings(ctx context.Context, warnings chan<- ContextWarning) context.Context {
+	return context.WithValue(ctx, contextWarningsKey{}, warnings)
+}
+
+func warnContext(ctx context.Context, message, key, id string) {
+	if warnings, _ := ctx.Value(contextWarningsKey{}).(chan<- ContextWarning); warnings != nil {
+		// Never block cleanup or write through the alternate screen on overflow.
+		select {
+		case warnings <- ContextWarning{Message: message, Key: key, ID: id}:
+		default:
+		}
+		return
+	}
+	slog.Warn(message, key, id)
+}
+
 type backstageKey struct {
 	session string
 	child   string
@@ -110,7 +134,7 @@ func (b *Backstage) process(task *backstageTask) {
 		err = task.runJob(task.ctx)
 	}
 	if err != nil && !errors.Is(err, records.ErrConflict) && !errors.Is(err, context.Canceled) {
-		slog.Warn("automatic context compaction failed", "run_id", task.run)
+		warnContext(task.ctx, "automatic context compaction failed", "run_id", task.run)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

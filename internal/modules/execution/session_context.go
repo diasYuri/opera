@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/diasYuri/opera/internal/modules/records"
@@ -323,7 +322,7 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 
 func (s *Service) materializeContext(ctx context.Context, session string) {
 	if err := s.SessionMemory.Materialize(ctx, session); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Warn("publish context.md from canonical memory", "session_id", session)
+		warnContext(ctx, "publish context.md from canonical memory", "session_id", session)
 	}
 }
 
