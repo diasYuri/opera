@@ -312,7 +312,7 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 	m.activeImagePaths = nil
 	if result.State != "" {
 		m.previous = result.ID
-		m.retryPrevious = result.Approval == nil && (result.State == "failed" && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
+		m.retryPrevious = result.Approval == nil && (result.ExitCode == 4 || result.State == "failed" && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
 	}
 	m.code = result.ExitCode
 	m.approval = result.Approval

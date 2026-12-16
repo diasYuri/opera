@@ -125,7 +125,6 @@ func (m model) updateSessionNavigation(message sessionNavigationResult) (tea.Mod
 			m.resume = app.Request{ID: msg.value.Summary.ID}
 			switch msg.value.Summary.State {
 			case "in_doubt":
-				m.retryPrevious = false
 				m.status = "Outcome uncertain · inspect and reconcile before resuming"
 			case "completed":
 				m.status = "Session ready · the next message continues from this checkpoint"

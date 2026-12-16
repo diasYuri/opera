@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +27,7 @@ type ImageFollowUp interface {
 }
 
 type model struct {
+	warnings     <-chan app.ContextWarning
 	ctx          context.Context
 	service      Executor
 	composer     composerModel
@@ -164,7 +166,9 @@ type ChatOptions struct {
 func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writer, initial app.Request, opts ChatOptions) (int, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	m := newModel(ctx, service, initial, opts.NoMotion)
+	warnings := make(chan app.ContextWarning, 32)
+	m := newModel(app.WithContextWarnings(ctx, warnings), service, initial, opts.NoMotion)
+	m.warnings = warnings
 	m.version = opts.Version
 	m.imageProtocol = terminalImageProtocol(output)
 	options := []tea.ProgramOption{tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx), tea.WithFPS(20)}
@@ -183,9 +187,24 @@ func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writ
 	removePastedImages(finished.pastedImages, finished.workspaceRoot)
 	return finished.code, nil
 }
+func (m model) nextWarning() tea.Cmd {
+	ctx, warnings := m.ctx, m.warnings
+	return func() tea.Msg {
+		select {
+		case warning := <-warnings:
+			return warning
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 func (m model) Init() tea.Cmd {
 	commands := []tea.Cmd{tea.RequestBackgroundColor}
 	var background []tea.Cmd
+	if m.warnings != nil {
+		background = append(background, m.nextWarning())
+	}
 	if cmd := m.loadVisualContributions(); cmd != nil {
 		background = append(background, cmd)
 	}
@@ -211,6 +230,11 @@ func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	settled := next.(model)
 	if _, animation := message.(frameMsg); !animation {
 		settled.resize()
+		if len(m.todoLines()) != len(settled.todoLines()) {
+			// Repaint the terminal after moving the boundary between history
+			// and the fixed todo panel so old task rows are erased.
+			cmd = tea.Sequence(tea.ClearScreen, cmd)
+		}
 	}
 	return settled, cmd
 }
@@ -221,6 +245,11 @@ func (m model) busy() bool {
 
 func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
+	case app.ContextWarning:
+		text := "Warning: " + msg.Message + " · " + msg.Key + "=" + msg.ID
+		m.appendEntry(conversationEntry{id: "warning:" + text, kind: conversationSystem, text: text})
+		m.refreshConversation()
+		return m, m.nextWarning()
 	case sessionNavigationResult:
 		return m.updateSessionNavigation(msg)
 	case runOpened, runUpdateMsg, runControlMsg, taskSnapshotMsg, subagentSnapshotMsg, subagentTickMsg:
@@ -468,7 +497,12 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return nextModel, cmd
 		}
 		if m.overlay.selecting {
-			switch {
+            if m.overlay.selector.SettingFilter() && !keyMatches(msg, keys.quit) {
+                var cmd tea.Cmd
+                m.overlay.selector,cmd=m.overlay.selector.Update(message)
+                return m,cmd
+            }
+            switch {
 			case keyMatches(msg, keys.cancel):
 				m.overlay.dismissSelector()
 				m.resize()
@@ -1219,7 +1253,13 @@ func (m *model) openModelPicker() tea.Cmd {
 				values []ModelOption
 				err    error
 			}
-			configured := providers.ModelProviders()
+			configured, err := providers.ModelProviders(m.ctx)
+			if err != nil {
+				return modelCatalogMsg{err: err}
+			}
+			if len(configured) == 0 {
+				return modelCatalogMsg{err: errors.New("no authenticated providers · use /login to connect a provider")}
+			}
 			results := make(chan catalogResult, len(configured))
 			for index, provider := range configured {
 				go func(index int, id string) {
@@ -1508,7 +1548,9 @@ func approvalText(view *app.Approval) string {
 			arguments = string(pretty)
 		}
 	}
-	return fmt.Sprintf("Tool: %s\nPath: %s\n\nArguments\n%s\n\nChanges\n%s\n\nAgent: %s\nTask: %s\nApproval: %s\n\nEsc back · /approve allow · /deny reject", view.Tool, view.Path, arguments, view.Diff, view.Agent, view.TaskID, view.ID)
+	changes:=view.Diff
+    if changes=="" { changes="No preview available. Review the arguments below." }
+    return fmt.Sprintf("Tool: %s\nPath: %s\n\nProposed changes\n%s\n\nArguments\n%s\n\nAgent: %s\nTask: %s\nApproval: %s", view.Tool, view.Path, changes, arguments, view.Agent, view.TaskID, view.ID)
 }
 
 func (m *model) openApproval() tea.Cmd {
@@ -1523,27 +1565,33 @@ func (m *model) openApproval() tea.Cmd {
 	return nil
 }
 
+func (m model) compactApproval() bool {
+    return m.approval != nil && !m.overlay.panelOpen && !m.overlay.selecting && !m.loginInProgress() &&
+        m.height-m.historyTop() < 7+m.composer.editor.Height()+2*m.surfacePadding()
+}
+
 func (m model) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
-	if m.approval == nil || m.overlay.panelOpen || m.overlay.selecting {
-		return m, nil, false
-	}
-	keys := m.keyBindings()
-	switch msg.String() {
-	case "up", "k", "left":
-		m.approvalSelection = 0
-		return m, nil, true
-	case "down", "j", "right":
-		m.approvalSelection = 1
-		return m, nil, true
-	}
-	if !keyMatches(msg, keys.submit) {
-		return m, nil, false
-	}
-	command := strings.TrimSpace(m.composer.editor.Value())
-	if command != "" {
-		return m, nil, false
-	}
-	return m, m.resolveApproval(m.approvalSelection == 0), true
+    if m.approval == nil || m.overlay.panelOpen || m.overlay.selecting { return m,nil,false }
+    keys:=m.keyBindings()
+    switch msg.String() {
+    case "up","left":
+        m.approvalSelection=max(0,m.approvalSelection-1)
+        return m,nil,true
+    case "down","right":
+        m.approvalSelection=min(2,m.approvalSelection+1)
+        return m,nil,true
+    }
+    compact:=m.compactApproval()
+    if !compact && strings.HasPrefix(m.composer.editor.Value(),"/") {return m,nil,false}
+    if keyMatches(msg, keys.submit) {
+        if m.approvalSelection==0 || m.height<4 || m.contentWidth()<16 {
+            m.openPanel("Review operation", approvalText(m.approval))
+            return m,nil,true
+        }
+        cmd:=m.resolveApproval(m.approvalSelection==1)
+        return m,cmd,true
+    }
+    return m,nil,compact && !keyMatches(msg,keys.quit)
 }
 
 func (m model) approvalView() string {
@@ -1552,16 +1600,17 @@ func (m model) approvalView() string {
 	}
 	t := m.theme()
 	rows := []string{
-		t.warning.Bold(true).Render("Approval required · " + safeText(m.approval.Tool)),
+		t.warning.Bold(true).Render("Approval required · " + activityPreview(m.approval.Tool)),
 	}
-	if m.approval.Path != "" {
+	if m.approval.Path != "" && m.height>=5 {
 		path := strings.ReplaceAll(safeText(m.approval.Path), "\n", " ")
 		if cut := ansi.StringWidth(path) + len("Path: ") - m.contentWidth(); cut > 0 {
 			path = ansi.TruncateLeft(path, cut+1, "…")
 		}
 		rows = append(rows, t.muted.Render("Path: "+path))
 	}
-	choices := []string{"Allow operation", "Deny operation"}
+	if m.height<4 || m.contentWidth()<16 {return t.warning.Render("Enter review")}
+    choices := []string{"Review operation", "Allow once", "Deny operation"}
 	for i, choice := range choices {
 		marker, style := "  ", t.text
 		if i == m.approvalSelection {

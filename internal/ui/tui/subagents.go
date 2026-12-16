@@ -16,6 +16,7 @@ import (
 type SubagentItem struct {
 	ID        string
 	Name      string
+	Task      string
 	Status    string
 	StartedAt time.Time
 }
@@ -84,8 +85,8 @@ func (m model) isSubagentToolCompletion(event *execution.Event) bool {
 	return strings.HasPrefix(payload.ToolResult.ToolName, "subagent_")
 }
 
-func (m model) subagentListView() string {
-	if m.run.stream == nil {
+func (m model) subagentListView(rows int) string {
+	if rows < 1 || m.run.stream == nil {
 		return ""
 	}
 	running := make([]SubagentItem, 0, len(m.subagents))
@@ -101,18 +102,42 @@ func (m model) subagentListView() string {
 		return running[i].StartedAt.Before(running[j].StartedAt)
 	})
 	t := m.theme()
-	lines := []string{t.accent.Bold(true).Render(fmt.Sprintf("Subagents (%d running)", len(running)))}
-	visible := min(len(running), max(1, m.height-12))
-	for _, item := range running[:visible] {
-		name := safeText(strings.TrimSpace(item.Name))
+	width := m.contentWidth()
+	title := fmt.Sprintf("● Subagents (%d running)", len(running))
+	lines := []string{t.accent.Bold(true).Render(ansi.Truncate(title, width, "…"))}
+	rows--
+	if rows == 0 {
+		return lines[0]
+	}
+	visible := min(len(running), rows)
+	if visible < len(running) && rows > 1 {
+		visible-- // Reserve a row for the remaining count.
+	}
+	expanded := rows >= 2*len(running)
+	for i, item := range running[:visible] {
+		name := strings.Join(strings.Fields(safeText(item.Name)), " ")
 		if name == "" {
 			name = "Subagent"
 		}
-		row := t.text.Render(name) + t.muted.Render(" - "+elapsed(item.StartedAt))
-		lines = append(lines, ansi.Truncate(row, max(1, m.contentWidth()), "…"))
+		task := strings.Join(strings.Fields(safeText(item.Task)), " ")
+		branch, indent := "├─ ", "│    "
+		if i == visible-1 && (visible == len(running) || rows == 1) {
+			branch, indent = "└─ ", "     "
+		}
+		timing := " · " + elapsed(item.StartedAt)
+		name = ansi.Truncate(name, max(1, width-3-ansi.StringWidth(timing)), "…")
+		row := t.muted.Render(branch) + t.text.Bold(true).Render(name) + t.muted.Render(timing)
+		if !expanded && task != "" {
+			row += t.muted.Render("  " + task)
+		}
+		lines = append(lines, ansi.Truncate(row, width, "…"))
+		if expanded && task != "" {
+			lines = append(lines, t.muted.Render(ansi.Truncate(indent+task, width, "…")))
+		}
 	}
-	if visible < len(running) {
-		lines = append(lines, t.muted.Render(fmt.Sprintf("… +%d more", len(running)-visible)))
+	if visible < len(running) && rows > 1 {
+		more := fmt.Sprintf("└─ +%d more", len(running)-visible)
+		lines = append(lines, t.muted.Render(ansi.Truncate(more, width, "…")))
 	}
 	return strings.Join(lines, "\n")
 }

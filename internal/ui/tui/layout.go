@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -80,6 +81,9 @@ func (m *model) resize() {
 	offset := m.conversation.YOffset()
 	m.composer.editor.SetWidth(max(1, m.width-2))
 	m.sizeEditor()
+	if m.question != nil {
+		m.question.input.SetWidth(m.contentWidth())
+	}
 	m.conversation.SetWidth(m.conversationWidth())
 	m.resizeSurface()
 	m.conversation.SetHeight(max(0, m.height-m.historyTop()-blockRows(m.defaultFixedParts())-historyComposerGap()))
@@ -105,7 +109,7 @@ func (m model) sessionLine() string {
 		name := strings.TrimPrefix(m.modelName, m.provider+"/")
 		parts = append(parts, t.model.Render(strings.Join(strings.Fields(safeText(name+" "+m.reasoningLevel)), " ")))
 	}
-	if m.workspace != "" {
+	if m.workspace != "" && (m.height < 12 || m.width < 12 || m.workspaceRoot == "") {
 		parts = append(parts, t.success.Render(strings.ReplaceAll(safeText(m.workspace), "\n", " ")))
 	}
 	line := strings.Join(parts, t.muted.Render(" · "))
@@ -191,7 +195,7 @@ func (m model) updateFrame(msg frameMsg) (tea.Model, tea.Cmd) {
 
 func (m model) header(compact bool) string {
 	t := m.theme()
-	title := t.accent.Render("›_ ") + t.text.Bold(true).Render("Opera")
+	title := t.accent.Bold(true).Render("O/ ") + t.text.Bold(true).Render("Opera")
 	if m.version != "" && m.width >= 32 {
 		title += t.muted.Render(" (" + strings.Join(strings.Fields(safeText(m.version)), " ") + ")")
 	}
@@ -276,7 +280,7 @@ func (m model) helpLine() string {
 	details := keyLabel(keys.details, "Ctrl+O")
 
 	if m.approval != nil {
-		return "↑↓ choose · Enter confirm · /details review · /approve · /deny"
+		return "↑↓ choose · Enter select · /details · /approve · /deny"
 	}
 	if m.status == "Outcome uncertain · reconcile before retry" {
 		return "Inspect operations, then reconcile before retry · /details"
@@ -305,16 +309,19 @@ func (m model) helpLine() string {
 	if !m.conversation.AtBottom() || m.newConversationItems {
 		return bottom + " latest · " + pageUp + "/" + pageDown + " scroll"
 	}
-	if m.modelName == "" {
-		return "/login connect · /model choose · /help"
-	}
+	if strings.HasPrefix(m.composer.editor.Value(), "!") {
+        return enter + " run shell command · ↑↓ history"
+    }
 	if strings.ContainsRune(m.composer.editor.Value(), '\n') {
 		return enter + " send · ↑↓ edit text"
 	}
 	if m.composer.editor.Value() != "" {
 		return enter + " send · ↑↓ history"
 	}
-	return "/help shortcuts"
+	if m.modelName == "" && !m.showWelcome() {
+        return "/login connect · /model choose · /help"
+    }
+    return "/help shortcuts"
 }
 
 func (m model) completionView() string {
@@ -388,7 +395,7 @@ func (m model) defaultFixedParts() []string {
 	if widgets := m.extensionWidgets(); widgets != "" {
 		parts = append(parts, widgets)
 	}
-	if m.showFixedStatus() {
+	if m.showFixedStatus() && (m.question == nil || m.status != questionWaiting) {
 		parts = append(parts, m.statusLine())
 	}
 	if queued := m.queuedStackView(); queued != "" {
@@ -400,33 +407,58 @@ func (m model) defaultFixedParts() []string {
 	if approval := m.approvalView(); approval != "" {
 		parts = append(parts, approval)
 	}
-	if question := m.questionView(); question != "" {
-		parts = append(parts, question)
+	budget := max(1, m.height-m.historyTop())
+	editor := m.composer.editor
+	questionIndex := len(parts)
+	if m.question != nil {
+		editor.Blur()
+		parts = append(parts, m.questionView(max(1, budget-1)))
 	}
 	composer := t.composer.Width(max(1, m.width)).Padding(m.surfacePadding(), 0)
 	composerIndex := len(parts)
-	parts = append(parts, composer.Render(m.composer.editor.View()))
-	if subagents := m.subagentListView(); subagents != "" {
-		parts = append(parts, subagents)
-	}
-	if len(m.completions) > 0 {
+	parts = append(parts, composer.Render(editor.View()))
+	if m.question == nil && len(m.completions) > 0 {
 		parts = append(parts, m.completionView())
 	}
 	if session := m.sessionLine(); session != "" {
 		parts = append(parts, ansi.Truncate(session, width, "…"))
 	}
-	if len(m.completions) == 0 {
+	if m.question == nil && len(m.completions) == 0 {
 		parts = append(parts, ansi.Truncate(m.renderHelpLine(), width, "…"))
 	}
 	if footer := m.extensionFooter(); footer != "" {
 		parts = append(parts, footer)
+	}
+	// Keep room for history and the existing controls before adding live tasks.
+	available := m.height - m.historyTop() - blockRows(parts) - historyComposerGap() - 1
+	if m.question != nil {
+		available = min(available, 1)
+	}
+	gap := available >= 6
+	if gap {
+		available--
+	}
+	if subagents := m.subagentListView(min(available, 9)); subagents != "" {
+		if gap {
+			subagents += "\n"
+		}
+		parts = slices.Insert(parts, 0, subagents)
+        composerIndex++
+        questionIndex++
+	}
+	focused := composerIndex
+	if m.question != nil {
+		focused = questionIndex
+		if questionIndex > 0 && blockRows(parts) < budget {
+			parts[questionIndex] = "\n" + parts[questionIndex]
+		}
 	}
 	for i := range parts {
 		if i != composerIndex {
 			parts[i] = m.inset(parts[i])
 		}
 	}
-	return fitComposerParts(parts, composerIndex, max(1, m.height-m.historyTop()))
+	return fitComposerParts(parts, focused, budget)
 }
 
 func (m model) surfacePadding() int {
@@ -445,8 +477,13 @@ func (m model) inset(block string) string {
 
 func (m model) View() tea.View {
 	var parts []string
-	if m.loginInProgress() || m.overlay.selecting || m.overlay.panelOpen {
-		for _, part := range m.surfaceParts() {
+	if m.compactApproval() {
+        parts = append(parts, m.inset(m.approvalView()))
+        if blockRows(parts) < m.height {
+            parts = append(parts, m.inset(m.renderHelpLine()))
+        }
+    } else if m.loginInProgress() || m.overlay.selecting || m.overlay.panelOpen {
+        for _, part := range m.surfaceParts() {
 			parts = append(parts, m.inset(part))
 		}
 	} else {
@@ -455,7 +492,11 @@ func (m model) View() tea.View {
 		}
 		fixed := m.defaultFixedParts()
 		if m.conversation.Height() > 0 {
-			parts = append(parts, m.conversationView(), "")
+			if m.showWelcome() {
+                parts = append(parts, m.welcomeView(), "")
+            } else {
+                parts = append(parts, m.conversationView(), "")
+            }
 		} else if blockRows(parts)+blockRows(fixed) < m.height {
 			parts = append(parts, "")
 		}
@@ -535,8 +576,7 @@ func blockRows(parts []string) int {
 	return rows
 }
 
-// Reserve the editor first, then its footer, then auxiliary content. Preserve
-// visual order; constrained terminals discard auxiliary rows before input.
+// Reserve the focused control first, then the blocks below it, then background activity.
 func fitComposerParts(parts []string, editor, budget int) []string {
 	if blockRows(parts) <= budget {
 		return parts
@@ -572,3 +612,20 @@ func fitComposerParts(parts []string, editor, budget int) []string {
 
 // Keep a single blank terminal row between scrollable history and fixed controls.
 func historyComposerGap() int { return 1 }
+
+func (m model) showWelcome() bool {
+    return m.width >= 40 && m.height >= 14 && m.conversation.Height() >= 6 &&
+        len(m.conversation.entries)==0 && m.composer.editor.Value()=="" && m.run.stream==nil &&
+        m.approval==nil && m.question==nil && !m.busy() && m.status=="Ready" && m.previous==""
+}
+
+func (m model) welcomeView() string {
+    t:=m.theme()
+    first, action := "/resume", "Continue a session"
+    if m.modelName=="" {first,action="/login","Connect a provider"}
+    rows:=make([]string,m.conversation.Height())
+    rows[1]="  "+t.text.Bold(true).Render("What should we work on?")
+    rows[3]="  "+t.accent.Render(first)+strings.Repeat(" ",10-len(first))+t.muted.Render(action)
+    rows[4]="  "+t.accent.Render("/model")+"    "+t.muted.Render("Choose a model")
+    return strings.Join(rows,"\n")
+}

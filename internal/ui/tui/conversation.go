@@ -560,7 +560,7 @@ func (m model) renderEntry(entry conversationEntry) string {
 		body = ansi.Hardwrap(safeText(summarizeError(entry.text)), max(1, m.conversationWidth()-2), true)
 	case conversationSystem:
 		label = m.extensionRendererLabel("system", "Status")
-		body = ansi.Hardwrap(safeText(entry.text), max(1, m.conversationWidth()-2), true)
+		body = ansi.Wrap(safeText(entry.text), max(1, m.conversationWidth()-4), " ")
 	case conversationVisual:
 		label = m.extensionRendererLabel(string(entry.visual.Kind), entry.visual.Title)
 		body = ansi.Hardwrap(safeText(entry.visual.Body), max(1, m.conversationWidth()-2), true)

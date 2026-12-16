@@ -410,3 +410,37 @@ func TestAskPolicyAndApprovalKeyboardReview(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingQuestionResume(t *testing.T) {
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true)
+	next, _ := m.terminalUpdate(execution.Update{Result: &execution.Result{ID: "pending", State: "in_doubt", ExitCode: 4, Checkpoint: 3}, Error: context.DeadlineExceeded})
+	if req := next.(model).chatRequest("continue"); req.ID != "pending" || req.ContinueFrom != "" {
+		t.Fatal("must resume pending run", req)
+	}
+}
+
+func TestCompactionWarningStaysInHistory(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := newModel(ctx, terminalExecutor{}, execution.Request{}, true)
+	warnings := make(chan execution.ContextWarning, 1)
+	m.warnings = warnings
+	cmd := m.nextWarning()
+	for _, width := range []int{94, 44} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 14})
+		warnings <- execution.ContextWarning{Message: "automatic context compaction failed", Key: "run_id", ID: "4VDRK7R3KMU"}
+		next, cmd = next.Update(cmd())
+		m = next.(model)
+		view := m.View().Content
+		if strings.Count(view, "Warning: automatic context") != 1 || !strings.Contains(view, "failed · run_id=") ||
+			strings.Count(view, "/help") != 1 || strings.Count(view, "Ask Opera") != 1 ||
+			strings.Count(view, "\n") >= 14 {
+			t.Fatalf("broken chat at width %d:\n%s", width, view)
+		}
+	}
+	cancel()
+	if cmd() != nil {
+		t.Fatal("warning listener survived chat cancellation")
+	}
+}

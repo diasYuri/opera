@@ -90,7 +90,7 @@ func displayProvider(provider string) string {
 }
 
 type ModelCatalogProvider interface {
-	ModelProviders() []ProviderOption
+	ModelProviders(context.Context) ([]ProviderOption, error)
 	ModelCatalog(context.Context, string) ([]ModelOption, error)
 }
 

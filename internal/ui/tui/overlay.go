@@ -123,12 +123,13 @@ func (m model) surfaceParts() []string {
 		}
 	case m.overlay.selecting:
 		title, body = m.overlay.selector.Title, m.overlay.selector.View()
-		hint = "↑↓ navigate · " + submit + " select · " + back + " back"
+		hint = "↑↓ navigate · " + submit + " select · " + back + " back · / filter"
 		if m.width < 48 {
 			hint = "↑↓ · " + submit + " · " + back
 		}
-	case m.approvalForm != nil:
-		title, body = m.overlay.panelTitle, m.approvalForm.View()
+	if m.overlay.selector.SettingFilter() {hint="Enter apply filter · Esc clear"}
+    case m.approvalForm != nil:
+        title, body = m.overlay.panelTitle, m.approvalForm.View()
 		hint = submit + " submit · " + back + " back"
 		switch m.approvalForm.GetFocusedField().(type) {
 		case *huh.Select[string]:
@@ -143,7 +144,7 @@ func (m model) surfaceParts() []string {
 		title, body = m.overlay.panelTitle, m.overlay.panel.View()
 		hint = "↑↓ scroll · " + back + " back"
 		if m.approval != nil {
-			hint = back + " back · /approve or /deny · ↑↓ scroll"
+			hint = back + " back to choices · ↑↓ scroll"
 		}
 	}
 	parts := m.surfaceHeader()

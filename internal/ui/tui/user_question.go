@@ -57,48 +57,87 @@ func (m *model) openUserQuestion(event *execution.Event) {
 	if flow == nil {
 		return
 	}
+	flow.input.SetStyles(m.composer.editor.Styles())
 	m.question = flow
-	m.status = "Opera is waiting for your answer"
+	m.status = questionWaiting
 	m.resize()
 }
 
-func (m model) questionView() string {
+const questionWaiting = "Opera is waiting for your answer"
+
+func (m model) questionView(budget int) string {
 	q := m.question
-	if q == nil || q.index >= len(q.questions) {
-		return ""
-	}
 	t := m.theme()
 	item := q.questions[q.index]
+	selected := q.selected[q.index]
+	width := m.contentWidth()
 	options := append([]execution.UserQuestionOption(nil), item.Options...)
-	options = append(options, execution.UserQuestionOption{Label: "None of the above", Description: "Add your own answer or details with Tab"})
-	width := max(1, m.contentWidth())
-	rows := []string{t.muted.Render(fmt.Sprintf("Question %d/%d (%d unanswered)", q.index+1, len(q.questions), len(q.questions)-q.index)), t.accent.Render(safeText(item.Question))}
-	for i, option := range options {
-		marker, rowStyle := "  ", t.text
-		if i == q.selected[q.index] {
-			marker, rowStyle = "› ", t.accent.Bold(true)
-		}
-		label := fmt.Sprintf("%s%d. %s", marker, i+1, safeText(option.Label))
-		description := safeText(option.Description)
-		if m.width >= 72 && description != "" {
-			labelWidth := max(10, width/3)
-			rows = append(rows, rowStyle.Render(ansi.Truncate(label, labelWidth, "…"))+"  "+t.muted.Render(ansi.Truncate(description, max(1, width-labelWidth-3), "…")))
-		} else {
-			rows = append(rows, rowStyle.Render(ansi.Truncate(label, width, "…")))
-			if m.width < 72 && description != "" {
-				rows = append(rows, "   "+t.muted.Render(ansi.Truncate(description, max(1, width-3), "…")))
-			}
+	options = append(options, execution.UserQuestionOption{Label: "None of the above", Description: "Tab to write your own answer"})
+
+	hint := "↑↓ choose · Enter answer · Tab notes"
+	if len(q.questions) > 1 {
+		hint += " · ←→ questions"
+	}
+	hint += " · Esc interrupt"
+	if ansi.StringWidth(hint) > width {
+		hint = "↑↓ · Enter answer · Tab · Esc"
+		if len(q.questions) > 1 {
+			hint = "↑↓ ←→ · Enter · Tab · Esc"
 		}
 	}
 	if q.focusInput {
-		rows = append(rows, "", q.input.View())
+		hint = "Enter save notes · Esc discard"
 	}
-	hint := "↑↓ choose · Tab add notes / custom text · Enter answer · ←/→ questions · Esc interrupt"
-	if m.width < 60 {
-		hint = "↑↓ choose · Tab notes · Enter answer · ←/→ questions · Esc interrupt"
+	var footer []string
+	if q.focusInput {
+		footer = strings.Split(q.input.View(), "\n")
+		if len(footer) >= budget {
+			return strings.Join(footer[:budget], "\n")
+		}
 	}
-	rows = append(rows, t.muted.Render(ansi.Truncate(hint, width, "…")))
-	return strings.Join(rows, "\n")
+	if budget-len(footer) >= 3 {
+		footer = append(footer, t.muted.Render(ansi.Truncate(hint, width, "…")))
+	}
+	budget -= len(footer)
+
+	var rows []string
+	if budget >= 3 {
+		rows = append(rows, t.accent.Bold(true).Render(fmt.Sprintf("Question %d/%d", q.index+1, len(q.questions))))
+	}
+	if budget >= 2 {
+		rows = append(rows, questionLines(safeText(item.Question), width, min(3, budget-len(rows)-1))...)
+	}
+	// Keep the selection in view when the terminal cannot fit every option.
+	visible := min(len(options), budget-len(rows))
+	detailRows := budget - len(rows) - visible
+	start := max(0, selected-visible+1)
+	for i := start; i < start+visible; i++ {
+		option := options[i]
+		marker, style := "  ", t.text
+		if i == selected {
+			marker, style = "› ", t.accent.Bold(true)
+		}
+		label := fmt.Sprintf("%s%d. %s", marker, i+1, strings.Join(strings.Fields(safeText(option.Label)), " "))
+		rows = append(rows, style.Render(ansi.Truncate(label, width, "…")))
+		if i == selected && !q.focusInput && width > 8 && detailRows > 0 {
+			detail := strings.TrimSpace(safeText(option.Description))
+			if detail != "" {
+				for _, line := range questionLines(detail, width-5, min(2, detailRows)) {
+					rows = append(rows, "     "+t.muted.Render(line))
+				}
+			}
+		}
+	}
+	return strings.Join(append(rows, footer...), "\n")
+}
+
+func questionLines(text string, width, limit int) []string {
+	lines := strings.Split(ansi.Wrap(text, width, " "), "\n")
+	if len(lines) > limit {
+		lines[limit-1] = ansi.Truncate(lines[limit-1]+"…", width, "…")
+		lines = lines[:limit]
+	}
+	return lines
 }
 
 func (m model) updateQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
@@ -112,10 +151,12 @@ func (m model) updateQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool)
 			q.notes[q.index] = strings.TrimSpace(q.input.Value())
 			q.focusInput = false
 			q.input.Blur()
+			m.resize()
 			return m, nil, true
 		case "esc":
 			q.focusInput = false
 			q.input.Blur()
+			m.resize()
 			return m, nil, true
 		default:
 			var cmd tea.Cmd
@@ -174,6 +215,7 @@ func (m model) updateQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool)
 		m.question = nil
 		if m.run.stream != nil {
 			m.status = "Interrupting execution…"
+			m.resize()
 			return m, m.run.cancelRun(), true
 		}
 	case "ctrl+c", "ctrl+d":

@@ -71,12 +71,22 @@ func (m model) todoLines() []string {
 	}
 	t := m.theme()
 	done := 0
+	activeName := ""
 	for _, task := range m.todoTasks {
 		if task.Status == "completed" {
 			done++
+		} else if task.Status == "in_progress" && activeName == "" {
+			activeName = strings.Join(strings.Fields(safeText(task.Name)), " ")
 		}
 	}
-	lines := []string{t.accent.Bold(true).Render(fmt.Sprintf("● Todos (%d/%d)", done, len(m.todoTasks)))}
+	title := fmt.Sprintf("Todos (%d/%d)", done, len(m.todoTasks))
+	if m.question != nil {
+		if activeName != "" {
+			title += "  ·  ◐ " + activeName
+		}
+		return []string{t.muted.Render(ansi.Truncate(title, m.contentWidth(), "…"))}
+	}
+	lines := []string{t.accent.Bold(true).Render("● " + title)}
 	rows := m.todoRows(t)
 	if len(rows) == 0 {
 		return lines

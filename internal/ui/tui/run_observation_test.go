@@ -135,6 +135,43 @@ func TestRunObservationDropsOldMessagesAfterResumingSameID(t *testing.T) {
 	}
 }
 
+func TestTodoPanelRedrawsAcrossFailedRunAndResume(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true).withTestRun("run")
+	snapshot := taskSnapshotMsg{runID: "run", generation: m.todoGeneration, snapshot: TaskSnapshot{
+		Tasks: []TaskItem{{ID: "1", Name: "Validate the spec", Status: "in_progress"}},
+	}}
+	redraw := func(next tea.Model, cmd tea.Cmd) {
+		t.Helper()
+		if cmd == nil || cmd() != tea.ClearScreen() {
+			t.Fatal("expected the terminal to repaint after the todo panel changed height")
+		}
+		m = next.(model)
+	}
+	redraw(m.Update(snapshot))
+	if strings.Count(m.View().Content, "Validate the spec") != 1 {
+		t.Fatalf("expected the task once in the live view: %q", m.View().Content)
+	}
+
+	redraw(m.terminalUpdate(execution.Update{
+		Result: &execution.Result{ID: "run", State: "failed", ExitCode: 1},
+		Error:  errors.New("run failed"),
+	}))
+	if view := m.View().Content; strings.Contains(view, "Validate the spec") || !strings.Contains(view, "run failed") {
+		t.Fatalf("expected the error without the old todo panel: %q", view)
+	}
+
+	m.appendUser("continue", "You")
+	m = m.withTestRun("run")
+	snapshot.generation = m.todoGeneration
+	redraw(m.Update(snapshot))
+	view := m.View().Content
+	task, prompt, composer := strings.Index(view, "Validate the spec"), strings.Index(view, "continue"), strings.Index(view, "Ask Opera")
+	if prompt < 0 || task <= prompt || composer <= task || strings.Count(view, "Validate the spec") != 1 {
+		t.Fatalf("expected the resumed task once above the composer: %q", view)
+	}
+}
+
 func TestRunResultWaitsForInFlightFollowUpAcknowledgement(t *testing.T) {
 	events := make(chan execution.Update, 1)
 	source := &independentRunSource{streams: []testRunStream{
