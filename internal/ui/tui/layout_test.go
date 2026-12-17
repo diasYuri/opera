@@ -509,7 +509,7 @@ func TestChatReadingWidthAndCompactLayout(t *testing.T) {
 	m.appendUser(strings.Repeat("界", 51), "You")
 	m.resize()
 	rows := strings.Split(m.renderConversation(), "\n")
-	if len(rows) != 5 || ansi.StringWidth(rows[2]) != 160 || strings.TrimRight(rows[3], " ") != "  界" {
+	if m.readingWidth() != 152 || len(rows) != 4 || ansi.StringWidth(rows[2]) != 160 {
 		t.Fatalf("wide user message: %q", rows)
 	}
 	m.composer.editor.SetValue("draft")

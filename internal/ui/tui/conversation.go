@@ -642,7 +642,7 @@ func (m model) renderMarkdown(text string) string {
 }
 
 func (m model) conversationWidth() int { return max(1, m.width) }
-func (m model) readingWidth() int      { return min(100, m.contentWidth()) }
+func (m model) readingWidth() int      { return m.contentWidth() }
 
 func toolBody(entry conversationEntry, width int, expanded bool) string {
 	var parts []string

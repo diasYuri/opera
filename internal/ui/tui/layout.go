@@ -77,7 +77,9 @@ func (m *model) refreshContext() {
 	m.applyThemePreference()
 }
 
-func (m model) contentWidth() int { return max(1, m.width-4) }
+const contentInset = 4
+
+func (m model) contentWidth() int { return max(1, m.width-2*contentInset) }
 
 func (m *model) resize() {
 	following := m.conversation.AtBottom()
@@ -456,10 +458,11 @@ func (m model) surfacePadding() int {
 }
 
 func (m model) inset(block string) string {
-	if m.width <= 4 {
+	if m.width <= 2*contentInset {
 		return block
 	}
-	return "  " + strings.ReplaceAll(block, "\n", "\n  ")
+	inset := strings.Repeat(" ", contentInset)
+	return inset + strings.ReplaceAll(block, "\n", "\n"+inset)
 }
 
 func (m model) View() tea.View {
@@ -522,7 +525,7 @@ func (m model) messageBlock(author, text string) string {
 	if strings.HasPrefix(author, "Opera") {
 		label = t.accent.Bold(true)
 	}
-	body := ansi.Hardwrap(safeText(text), max(1, min(100, m.contentWidth()-2)), true)
+	body := ansi.Hardwrap(safeText(text), max(1, m.contentWidth()-2), true)
 	block := "\n  " + label.Render(author) + "\n" + lipgloss.NewStyle().PaddingLeft(2).Render(body) + "\n"
 	if _, disabled := os.LookupEnv("NO_COLOR"); disabled {
 		block = ansi.Strip(block)
