@@ -28,16 +28,17 @@ type Executor interface {
 }
 
 type runObservation struct {
-	started      time.Time
-	generation   uint64
-	opening      bool
-	stream       RunStream
-	ctx          context.Context
-	stop         context.CancelFunc
-	events       <-chan app.Update
-	lastSequence uint64
-	controls     int
-	terminal     *runUpdateMsg
+	childActivity map[string]subagentActivity
+	started       time.Time
+	generation    uint64
+	opening       bool
+	stream        RunStream
+	ctx           context.Context
+	stop          context.CancelFunc
+	events        <-chan app.Update
+	lastSequence  uint64
+	controls      int
+	terminal      *runUpdateMsg
 }
 
 type runOpened struct {
@@ -84,6 +85,7 @@ func (r *runObservation) detach() {
 	}
 	r.started = time.Time{}
 	r.stream = nil
+	r.childActivity = nil
 	r.ctx, r.stop, r.events = nil, nil, nil
 	r.opening = false
 	r.lastSequence = 0
@@ -224,6 +226,7 @@ func (m *model) settleRun(msg runUpdateMsg) tea.Cmd {
 func (m *model) observeRun(opened runOpened) tea.Cmd {
 	m.run.opening = false
 	m.run.stream = opened.stream
+	m.run.childActivity = nil
 	m.run.events = opened.events
 	id := opened.stream.RunID()
 	m.todoTasks, m.todoRunID = nil, id

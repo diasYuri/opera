@@ -37,7 +37,7 @@ func (p Provider) Stream(_ context.Context, req providers.StreamRequest) (provid
 	for _, message := range req.Context.Messages {
 		if message.Role == ai.RoleUser {
 			for _, block := range message.Content {
-				if strings.HasPrefix(block.Text, "opera-demo-child") {
+				if strings.HasPrefix(block.Text, "Assignment: reader\n") {
 					child = true
 				}
 			}
@@ -47,7 +47,7 @@ func (p Provider) Stream(_ context.Context, req providers.StreamRequest) (provid
 		}
 	}
 	for _, message := range req.Context.Messages {
-		if message.ToolResult != nil && message.ToolResult.IsError && message.ToolResult.ToolCallID != "demo-7" {
+		if message.ToolResult != nil && message.ToolResult.IsError && message.ToolResult.ToolCallID != "demo-8" {
 			return &stream{events: []ai.Event{ai.NewErrorEvent("demo_tool_failed", fmt.Errorf("demo tool %s failed", message.ToolResult.ToolName))}}, nil
 		}
 	}
@@ -58,8 +58,9 @@ func (p Provider) Stream(_ context.Context, req providers.StreamRequest) (provid
 	stages := []step{
 		{"task_create", `{"tasks":[{"name":"Implement and verify demo change"}]}`},
 		{"task_refine", `{"parent_id":"task-1","tasks":[{"name":"Read instructions","order":1},{"name":"Implement and verify change","order":2}]}`},
-		{"subagent_spawn", `{"name":"reader","prompt":"opera-demo-child: inspect AGENTS.md","task_id":"task-2"}`},
+		{"subagent_plan", `{"decision":"delegate","reason":"Inspect workspace instructions","nodes":[{"id":"reader","owner":"child","objective":"Inspect AGENTS.md","deliverable":"Report instructions","read_scope":["AGENTS.md"],"task_id":"task-2"}]}`},
 		{"subagent_wait", `{}`},
+		{"subagent_review", `{"node_id":"reader","decision":"accept","evidence":"Verified child inspection of AGENTS.md"}`},
 		{"task_complete", `{"id":"task-2"}`},
 		{"task_start", `{"id":"task-3"}`},
 		{"write_file", `{"path":"approved.txt","content":"opera verified"}`},

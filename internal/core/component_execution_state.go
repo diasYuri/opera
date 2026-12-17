@@ -44,6 +44,7 @@ func executionStateDefinition(keys compositionKeys) component.Definition {
 			service.ContextPathSource = paths
 			service.Skills = skillManager
 			service.Guard = &execution.Guard{ReadApprovalFile: approvalfiles.Read, Workspace: cfg.Paths.Workspace, Mode: cfg.String("policy"), Queue: workspace.NewQueue()}
+			service.Guard.Work = service.Work
 			service.QuestionBroker = execution.NewQuestionBroker()
 			return component.Provide(scope, keys.state, &executionState{service: service, skills: skillManager, paths: paths})
 		})
@@ -74,5 +75,8 @@ func baseExecutionService(keys compositionKeys, scope *component.Scope) (*execut
 	service.Work = execution.NewWork(records, cfg.Int("agents.max_concurrent"), cfg.Int("agents.max_depth"))
 	service.Work.MaxBudget = int64(cfg.Int("limits.worker_tokens")) // 0 means unlimited.
 	service.Work.Service = service
+	if service.Guard != nil {
+		service.Guard.Work = service.Work
+	}
 	return service, settings, nil
 }

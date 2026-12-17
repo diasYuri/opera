@@ -2,14 +2,17 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
 )
 
-func TestSubagentsGroupTasksBelowComposer(t *testing.T) {
+func TestSupervisionRendersBelowComposer(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.width, m.height = 80, 24
@@ -17,15 +20,15 @@ func TestSubagentsGroupTasksBelowComposer(t *testing.T) {
 	m.composer.editor.SetValue("draft")
 	m.todoTasks = []TaskItem{{ID: "1", Name: "Review"}}
 	m.subagents = []SubagentItem{
-		{Name: "catalogo", Status: "running", Task: "Conferir\n\x1b[31mcatálogo\x1b[0m"},
-		{Name: "done", Status: "completed", Task: "finished"},
-		{Name: "sessao\n", Status: "running", Task: "Revisar sessão"},
+		{Name: "catalogo", Status: "review"},
+		{Name: "done", Status: "accepted"},
+		{Name: "sessao\n", Status: "running"},
 	}
 	m.resize()
 	view := ansi.Strip(m.View().Content)
-	want := "● Subagents (2 running)\n  ├─ catalogo · 0s\n  │    Conferir catálogo\n  └─ sessao · 0s\n       Revisar sessão"
+	want := "Subagents · 2 open"
 	todos, draft, agents := strings.Index(view, "● Todos (0/1)\n  └─ ○ Review"), strings.Index(view, "draft"), strings.Index(view, want)
-	if todos < 0 || draft <= todos || agents <= draft || strings.Index(view, "Esc") <= agents || strings.Contains(view, "finished") {
+	if todos < 0 || draft <= todos || agents <= draft || strings.Index(view, "Esc") <= agents || !strings.Contains(view, "Awaiting review") || strings.Contains(view, "Evidence:") || strings.Contains(view, "finished") {
 		t.Fatalf("unexpected activity layout:\n%s", view)
 	}
 	m.width, m.height = 35, 12
@@ -36,12 +39,75 @@ func TestSubagentsGroupTasksBelowComposer(t *testing.T) {
 	}
 }
 
+func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width, m.height = 80, 24
+	m.composer.editor.SetValue("/agents")
+	m.composer.editor.Focus()
+	report := execution.SupervisionSnapshot{
+		RunID: "root-run",
+		Plan:  &execution.SupervisionPlan{Decision: "delegate", Reason: "delegation_selected", Revision: 2, State: "review", NextAction: "inspect_evidence_and_review"},
+		Assignments: []execution.SupervisionAssignment{{
+			NodeID: "review-cli", RunID: "child-run", State: "review", Reason: "awaiting_parent_review", Attempt: 2,
+			Evidence: execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
+		}},
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.showReport("agents", string(raw))
+	if !m.overlay.selecting || m.animate() != nil {
+		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
+	}
+	view := ansi.Strip(m.View().Content)
+	for _, want := range []string{"awaiting_parent_review", "attempt 2", "evidence available", "inspect_evidence_and_review"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "\x1b[") || strings.Contains(view, "prompt") || strings.Contains(view, "owner") {
+		t.Fatalf("agents view contains styling or private fields: %q", view)
+	}
+	if next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape}); next.(model).overlay.selecting {
+		t.Fatal("Esc did not close the temporary agents view")
+	} else {
+		m = next.(model)
+	}
+	if !m.composer.editor.Focused() || m.composer.editor.Value() != "/agents" {
+		t.Fatal("closing agents did not restore composer focus and draft")
+	}
+	m.width, m.height = 32, 10
+	m.resize()
+	view = ansi.Strip(m.View().Content)
+	for _, line := range strings.Split(view, "\n") {
+		if ansi.StringWidth(line) > m.width {
+			t.Fatalf("resized agents view exceeds terminal width: %q", line)
+		}
+	}
+}
+
+func TestStaleSubagentSnapshotIsDiscarded(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.subagentRunID, m.subagentGeneration = "current-run", 4
+	m.subagents = []SubagentItem{{Name: "current", Status: "running"}}
+	next, cmd := m.Update(subagentSnapshotMsg{
+		runID: "old-run", generation: 3,
+		items: []SubagentItem{{Name: "private-old", Status: "review"}},
+	})
+	updated := next.(model)
+	if cmd != nil || len(updated.subagents) != 1 || updated.subagents[0].Name != "current" {
+		t.Fatalf("stale supervision response changed current state: %+v", updated.subagents)
+	}
+}
+
 func TestSubagentListFitsRowAndColumnLimits(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.width = 30
 	m.run.stream = testRunStream{id: "run"}
 	m.subagents = []SubagentItem{
-		{Name: "one", Status: "running", Task: "Check\t" + strings.Repeat("界", 30)},
+		{Name: "one", Status: "running"},
 		{Name: "two", Status: "running"},
 		{Name: "three", Status: "running"},
 	}
@@ -55,12 +121,48 @@ func TestSubagentListFitsRowAndColumnLimits(t *testing.T) {
 				t.Fatalf("overflow: %q", line)
 			}
 		}
-		if rows == 3 && (!strings.Contains(view, "one · 0s  Check") || !strings.Contains(view, "└─ +2 more")) {
+		if rows == 3 && (!strings.Contains(view, "one") || !strings.Contains(view, "Working") || !strings.Contains(view, "+2 more")) {
 			t.Fatalf("compact list: %q", view)
 		}
 	}
 	m.run.stream = nil
 	if m.subagentListView(7) != "" {
 		t.Fatal("idle chat retained subagents")
+	}
+}
+
+func TestSubagentTimerUnits(t *testing.T) {
+	for seconds, want := range map[int]string{0: "0s", 10: "10s", 59: "59s", 60: "1m 00s", 80: "1m 20s", 3599: "59m 59s", 3600: "1h 00m", 3840: "1h 04m"} {
+		d := time.Duration(seconds) * time.Second
+		if got := subagentTimer(palette{}, &d); got != want {
+			t.Errorf("%ds: got %q, want %q", seconds, got, want)
+		}
+	}
+}
+
+func TestSubagentActivityFollowsChildEventsAcrossSnapshots(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
+	m.width, m.height = 80, 24
+	m.subagentRunID = "root"
+	send := func(id string, seq uint64, kind, data string) {
+		m.updateConversationEvent(&execution.Event{RunID: id, ParentRunID: "root", Sequence: seq, Type: kind, Data: []byte(data)})
+	}
+	send("a", 2, "tool_started", `{"tool_call":{"name":"read_file","arguments":{"path":"private/stream.go"}}}`)
+	send("a", 1, "thinking_delta", `{"thinking_delta":"private"}`)
+	send("b", 1, "tool_started", `{"tool_call":{"name":"run_command","arguments":{"command":"private"}}}`)
+	short, long := 10*time.Second, 80*time.Second
+	items := []SubagentItem{{ID: "a", Name: "実行", Status: "running", Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
+	next, _ := m.Update(subagentSnapshotMsg{runID: "root", generation: m.subagentGeneration, items: items})
+	m = next.(model)
+	want := "Subagents · 2 running\n  実行  ·    10s · Reading stream.go\n  tests · 1m 20s · Running command"
+	if got := ansi.Strip(m.subagentListView(9)); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	send("a", 3, "tool_completed", "{}")
+	send("a", 4, "text_delta", `{"text_delta":"private"}`)
+	got := m.subagentListView(9)
+	if !strings.Contains(got, "Writing response") || strings.Contains(got, "private") || strings.Contains(got, "stream.go") {
+		t.Fatal(got)
 	}
 }

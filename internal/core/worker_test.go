@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/diasYuri/opera/internal/core"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
@@ -41,7 +42,8 @@ func (p workerProvider) Stream(ctx context.Context, req providers.StreamRequest)
 	call := func(id, name, args string) {
 		events = append(events, ai.ToolCallEvent{ContentIndex: len(events), ToolCall: ai.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(args)}, Complete: true})
 	}
-	if strings.HasPrefix(text, "child-") {
+	if strings.HasPrefix(text, "Assignment: child-") {
+		text = strings.SplitN(strings.TrimPrefix(text, "Assignment: "), "\n", 2)[0]
 		if !done["read_file"] {
 			call("read", "read_file", `{"path":"input.txt"}`)
 		} else if !done["write_file"] {
@@ -51,9 +53,32 @@ func (p workerProvider) Stream(ctx context.Context, req providers.StreamRequest)
 			events = append(events, ai.TextDelta{Text: "child verified"})
 		}
 	} else {
-		if !done["subagent_spawn"] {
-			call("one", "subagent_spawn", `{"name":"one","prompt":"child-one"}`)
-			call("two", "subagent_spawn", `{"name":"two","prompt":"child-two"}`)
+		if !done["subagent_plan"] {
+			call("plan", "subagent_plan", `{"decision":"delegate","reason":"independent files","nodes":[{"id":"child-one","objective":"child-one","deliverable":"file","owner":"child","task_id":"task-1","read_scope":["input.txt"],"write_scope":["child-one.txt"]},{"id":"child-two","objective":"child-two","deliverable":"file","owner":"child","task_id":"task-1","read_scope":["input.txt"],"write_scope":["child-two.txt"]}]}`)
+		} else if !done["subagent_wait"] {
+			call("wait", "subagent_wait", `{}`)
+		} else if !done["subagent_review"] {
+			var children []struct {
+				Name    string
+				Attempt uint64
+				Status  string
+			}
+			if msg := req.Context.Messages[len(req.Context.Messages)-1]; msg.ToolResult != nil {
+				if msg.ToolResult != nil && msg.ToolResult.ToolName == "subagent_list" {
+					if err := json.Unmarshal(msg.ToolResult.Details, &children); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if len(children) == 0 {
+				call(fmt.Sprintf("list-%d", len(req.Context.Messages)), "subagent_list", `{}`)
+			}
+			for _, child := range children {
+				if child.Status != "completed" {
+					return fakeEvents(ctx, req, ai.TextDelta{Text: "Awaiting approval"})
+				}
+				call("review-"+child.Name, "subagent_review", fmt.Sprintf(`{"node_id":%q,"attempt":%d,"decision":"accept","evidence":"verified result"}`, child.Name, child.Attempt))
+			}
 		} else if !done["task_complete"] {
 			call("complete", "task_complete", `{"id":"task-1"}`)
 		} else {
@@ -196,7 +221,7 @@ func (p blockingChildren) Stream(ctx context.Context, req providers.StreamReques
 	for _, m := range req.Context.Messages {
 		if m.Role == ai.RoleUser {
 			for _, b := range m.Content {
-				if strings.HasPrefix(b.Text, "child-") {
+				if strings.HasPrefix(b.Text, "Assignment: child-") {
 					p.entered <- struct{}{}
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -320,26 +345,44 @@ type nestedProvider struct{ *providertest.FakeProvider }
 func (p nestedProvider) ID() string { return "openai" }
 func (p nestedProvider) Stream(ctx context.Context, req providers.StreamRequest) (providers.EventStream, error) {
 	text := ""
-	spawned := false
+	done := map[string]bool{}
 	for _, m := range req.Context.Messages {
 		if m.Role == ai.RoleUser && text == "" {
 			for _, b := range m.Content {
 				text += b.Text
 			}
 		}
-		if m.ToolResult != nil && m.ToolResult.ToolName == "subagent_spawn" {
-			spawned = true
+		if m.ToolResult != nil {
+			done[m.ToolResult.ToolCallID] = true
 		}
 	}
 	events := []ai.Event{}
-	if text != "node-3" && !spawned {
-		next := "node-2"
-		if text == "node-2" {
-			next = "node-3"
+	var nodes []string
+	if text == "node-1" {
+		nodes = []string{"node-2", "node-2b"}
+	} else if strings.HasPrefix(text, "Assignment: node-2\n") {
+		nodes = []string{"node-3"}
+	}
+	for _, id := range nodes {
+		if !done["plan"] {
+			plan := execmod.DelegationPlan{Decision: "delegate", Reason: "test nesting"}
+			for _, n := range nodes {
+				plan.Nodes = append(plan.Nodes, execmod.DelegationNode{ID: n, Objective: n, Owner: "child", Deliverable: "report"})
+			}
+			raw, _ := json.Marshal(map[string]any{"decision": plan.Decision, "reason": plan.Reason, "nodes": plan.Nodes})
+			events = append(events, toolCall("plan", "subagent_plan", string(raw)))
+			break
 		}
-		raw, _ := json.Marshal(map[string]string{"prompt": next})
-		events = append(events, ai.ToolCallEvent{ToolCall: ai.ToolCall{ID: "spawn", Name: "subagent_spawn", Arguments: raw}, Complete: true})
-	} else {
+		if !done["wait-"+id] {
+			events = append(events, toolCall("wait-"+id, "subagent_wait", `{}`))
+			break
+		}
+		if !done["review-"+id] {
+			events = append(events, toolCall("review-"+id, "subagent_review", fmt.Sprintf(`{"node_id":%q,"decision":"accept","evidence":"verified nested result"}`, id)))
+			break
+		}
+	}
+	if len(events) == 0 {
 		events = append(events, ai.TextDelta{Text: "nested result"})
 	}
 	events = append(events, ai.StopEvent{Reason: ai.StopReasonStop})
@@ -363,12 +406,21 @@ func TestNestedChildrenYieldSingleWorkerSlot(t *testing.T) {
 		t.Fatalf("%+v %v", result, err)
 	}
 	children, err := r.Service.Work.Children(ctx, result.ID)
-	if err != nil || len(children) != 1 {
+	if err != nil || len(children) != 2 {
 		t.Fatal(children, err)
 	}
-	grandchildren, err := r.Service.Work.Children(ctx, children[0].ID)
-	if err != nil || len(grandchildren) != 1 || grandchildren[0].Depth != 2 {
-		t.Fatal("nested hierarchy missing", grandchildren, err)
+	var nested []execmod.Child
+	for _, child := range children {
+		grandchildren, childErr := r.Service.Work.Children(ctx, child.ID)
+		if childErr != nil {
+			t.Fatal(childErr)
+		}
+		if len(grandchildren) > 0 {
+			nested = grandchildren
+		}
+	}
+	if len(nested) != 1 || nested[0].Depth != 2 {
+		t.Fatal("two siblings and one grandchild were not present", nested)
 	}
 }
 func TestSharedBudgetFailsBeforeInference(t *testing.T) {

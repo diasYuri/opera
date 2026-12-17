@@ -67,8 +67,25 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 			vision := providerAdapter.Capabilities(request.Model.ID).Vision
 			limit := min(cfg.Int("limits.context_tokens")*2, cfg.Int("limits.attachment_bytes"), 256*1024)
 			paths := contextPaths.Current()
+			// Include transient notices in the measured request, never in the shared projection.
+			var notices []ai.Message
+			for _, tool := range request.Context.Tools {
+				if work != nil && tool.Name == "subagent_read" {
+					notice := *request
+					notice.Context.Messages = nil
+					if err := work.DecorateBoardRequest(ctx, &notice); err != nil {
+						return nil, err
+					}
+					notices = notice.Context.Messages
+					break
+				}
+			}
 			if err := state.service.PrepareContext(ctx, request, func(ctx context.Context, messages []ai.Message) ([]ai.Message, error) {
-				return hydrateRequestImages(ctx, cfg.Paths.Workspace, messages, paths, vision, limit)
+				hydrated, err := hydrateRequestImages(ctx, cfg.Paths.Workspace, messages, paths, vision, limit)
+				if err != nil {
+					return nil, err
+				}
+				return append(hydrated[:len(hydrated):len(hydrated)], notices...), nil
 			}); err != nil {
 				return nil, err
 			}

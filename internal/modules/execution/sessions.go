@@ -13,6 +13,7 @@ import (
 	"github.com/diasYuri/opera/internal/modules/context"
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/policy"
 )
 
@@ -113,6 +114,7 @@ type Inspection struct {
 	Operations      []agent.OperationRecord `json:"operations"`
 	Tasks           any                     `json:"tasks"`
 	Children        []Child                 `json:"children"`
+	Supervision     SupervisionSnapshot     `json:"supervision"`
 }
 
 func (s *Service) workspaceMetadata(ctx context.Context, id string) (Metadata, error) {
@@ -172,12 +174,23 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 	if err != nil {
 		return out, err
 	}
+	out.Operations, err = s.Store.Operations(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	sensitiveOutputKeys := map[string]bool{}
+	for i := range out.Operations {
+		out.Operations[i] = safeOperationRecord(out.Operations[i])
+		if strings.HasPrefix(out.Operations[i].ToolName, "subagent_") && out.Operations[i].ToolCallID != "" {
+			sensitiveOutputKeys[id+":"+out.Operations[i].ToolCallID] = true
+		}
+	}
 	archived, err := s.Records.List(ctx, "tool-output")
 	if err != nil {
 		return out, err
 	}
 	for _, doc := range archived {
-		if strings.HasPrefix(doc.Key, id+":") {
+		if strings.HasPrefix(doc.Key, id+":") && !sensitiveOutputKeys[doc.Key] {
 			out.ArchivedOutputs = append(out.ArchivedOutputs, doc)
 		}
 	}
@@ -207,13 +220,13 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 	if err != nil {
 		return out, err
 	}
+	out.Snapshot = safeInspectionSnapshot(out.Snapshot)
 	out.Events, err = s.Store.Read(ctx, id, 0)
 	if err != nil {
 		return out, err
 	}
-	out.Operations, err = s.Store.Operations(ctx, id)
-	if err != nil {
-		return out, err
+	for i := range out.Events {
+		out.Events[i], _ = safeEventEnvelope(out.Events[i])
 	}
 	if s.Work != nil {
 		out.Tasks, err = s.Work.Tasks(ctx, id)
@@ -224,8 +237,111 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 		if err != nil {
 			return out, err
 		}
+		for i := range out.Children {
+			out.Children[i] = safeInspectedChild(out.Children[i])
+		}
+		out.Supervision, err = s.Work.Supervision(ctx, id)
+		if err != nil {
+			return out, err
+		}
 	}
 	return out, s.ensureSessionIndexed(ctx, id, sessionCheckpoint{Metadata: m, Snapshot: out.Snapshot})
+}
+
+func safeInspectionSnapshot(snapshot agent.Snapshot) agent.Snapshot {
+	// Checkpoints carry runtime handoff and lease identifiers for recovery. They
+	// remain durable internally but are not part of the inspection projection.
+	snapshot.IdempotencyKey = ""
+	snapshot.Owner = ""
+	snapshot.LeaseExpiresAt = time.Time{}
+	snapshot.Agent.RunNonce = ""
+	snapshot.Agent.RuntimeViewInstanceID = ""
+	snapshot.Agent.IdempotencyKey = ""
+	if snapshot.Agent.PendingApproval != nil {
+		pending := *snapshot.Agent.PendingApproval
+		pending.RuntimeViewID = ""
+		snapshot.Agent.PendingApproval = &pending
+	}
+	snapshot.Agent.Transcript = safeInspectionMessages(snapshot.Agent.Transcript)
+	snapshot.Agent.FollowUpQueue = safeInspectionMessages(snapshot.Agent.FollowUpQueue)
+	if snapshot.Result != nil {
+		result := *snapshot.Result
+		result.Messages = safeInspectionMessages(result.Messages)
+		result.RuntimeViews = append([]agent.RuntimeViewInfo(nil), result.RuntimeViews...)
+		for i := range result.RuntimeViews {
+			view := &result.RuntimeViews[i]
+			view.ID = ""
+			view.Tools = append([]agent.ToolOrigin(nil), view.Tools...)
+			for j := range view.Tools {
+				view.Tools[j].Owner = ""
+			}
+			view.ContextSources = append([]agent.ContextSourceOrigin(nil), view.ContextSources...)
+			for j := range view.ContextSources {
+				view.ContextSources[j].Owner = ""
+			}
+			view.Hooks = append([]agent.HookOrigin(nil), view.Hooks...)
+			for j := range view.Hooks {
+				view.Hooks[j].Owner = ""
+			}
+		}
+		snapshot.Result = &result
+	}
+	return snapshot
+}
+
+func safeInspectionMessages(messages []ai.Message) []ai.Message {
+	messages = append([]ai.Message(nil), messages...)
+	for i := range messages {
+		message := &messages[i]
+		message.ToolCalls = append([]ai.ToolCall(nil), message.ToolCalls...)
+		sensitive := false
+		for j := range message.ToolCalls {
+			if !strings.HasPrefix(message.ToolCalls[j].Name, "subagent_") {
+				continue
+			}
+			name, id := message.ToolCalls[j].Name, message.ToolCalls[j].ID
+			message.ToolCalls[j] = ai.ToolCall{ID: id, Name: name}
+			sensitive = true
+		}
+		if message.ToolResult != nil && strings.HasPrefix(message.ToolResult.ToolName, "subagent_") {
+			message.ToolResult = &ai.ToolResult{ToolName: message.ToolResult.ToolName, IsError: message.ToolResult.IsError}
+			sensitive = true
+		}
+		if sensitive {
+			message.Content = nil
+			message.StructuredOutput = nil
+			message.ProviderMetadata = nil
+			message.Details = nil
+			message.Error = nil
+		}
+	}
+	return messages
+}
+
+func safeInspectedChild(child Child) Child {
+	child.Name = ""
+	child.Request.Name = ""
+	child.Request.Prompt = ""
+	child.LegacyResult = nil
+	child.Request.Extra = nil
+	child.Extra = nil
+	child.Error = ""
+	child.Outcome = Result{
+		ID: child.Outcome.ID, SessionID: child.Outcome.SessionID, State: child.Outcome.State,
+		ExitCode: child.Outcome.ExitCode, Checkpoint: child.Outcome.Checkpoint,
+	}
+	return child
+}
+
+func safeOperationRecord(operation agent.OperationRecord) agent.OperationRecord {
+	if !strings.HasPrefix(operation.ToolName, "subagent_") {
+		return operation
+	}
+	operation.Response = nil
+	if operation.Error != nil {
+		operation.Error = &agent.EventError{Code: operation.Error.Code, Message: "delegation operation failed", Retryable: operation.Error.Retryable}
+	}
+	return operation
 }
 
 func (s *Service) ensureSessionIndexed(ctx context.Context, id string, checkpoint sessionCheckpoint) error {

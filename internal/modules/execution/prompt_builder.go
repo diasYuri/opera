@@ -11,6 +11,7 @@ type PromptInput struct {
 	WorkspaceContext  string
 	SkillCatalog      string
 	SkillInstructions string
+	DelegationMode    delegationAccess
 	Worker            bool
 	Child             bool
 	Task              string
@@ -43,7 +44,11 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	builder.addWhen(hasTasks, "tasks", taskGuidance)
 	builder.addWhen(hasTasks && input.Worker, "worker", workerGuidance)
 	builder.addWhen(input.Child, "child", childGuidance)
-	builder.addWhen(!input.Child && input.allowsTool("subagent_spawn"), "delegation", delegationGuidance)
+	if input.DelegationMode == delegationPlanned && input.allowsTool("subagent_plan") {
+		builder.add("delegation-plan", delegationPlanGuidance)
+	} else {
+		builder.addWhen(input.DelegationMode == delegationLegacy && !input.Child && input.allowsTool("subagent_spawn"), "delegation", delegationGuidance)
+	}
 	builder.addWhen(input.WorkspaceContext != "", "workspace-context", workspaceContextGuidance+input.WorkspaceContext)
 	builder.add("skill-catalog", input.SkillCatalog)
 	builder.add("skill-instructions", input.SkillInstructions)

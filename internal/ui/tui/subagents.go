@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"path"
 	"strings"
 	"time"
 
@@ -14,11 +14,10 @@ import (
 )
 
 type SubagentItem struct {
-	ID        string
-	Name      string
-	Task      string
-	Status    string
-	StartedAt time.Time
+	ID      string
+	Name    string
+	Status  string
+	Elapsed *time.Duration
 }
 
 type SubagentSnapshotReader interface {
@@ -67,7 +66,7 @@ func (m model) scheduleSubagentTick() tea.Cmd {
 
 func (m model) hasPendingSubagents() bool {
 	for _, item := range m.subagents {
-		if item.Status == "queued" || item.Status == "running" {
+		if item.Status == "queued" || item.Status == "running" || item.Status == "interrupted" {
 			return true
 		}
 	}
@@ -85,97 +84,169 @@ func (m model) isSubagentToolCompletion(event *execution.Event) bool {
 	return strings.HasPrefix(payload.ToolResult.ToolName, "subagent_")
 }
 
-func (m model) subagentListView(rows int) string {
-	if rows < 1 || m.run.stream == nil {
-		return ""
-	}
-	running := make([]SubagentItem, 0, len(m.subagents))
-	for _, item := range m.subagents {
-		if item.Status == "running" {
-			running = append(running, item)
-		}
-	}
-	if len(running) == 0 {
-		return ""
-	}
-	sort.SliceStable(running, func(i, j int) bool {
-		return running[i].StartedAt.Before(running[j].StartedAt)
-	})
-	t := m.theme()
-	width := m.contentWidth()
-	title := fmt.Sprintf("● Subagents (%d running)", len(running))
-	lines := []string{t.accent.Bold(true).Render(ansi.Truncate(title, width, "…"))}
-	rows--
-	if rows == 0 {
-		return lines[0]
-	}
-	visible := min(len(running), rows)
-	if visible < len(running) && rows > 1 {
-		visible-- // Reserve a row for the remaining count.
-	}
-	expanded := rows >= 2*len(running)
-	for i, item := range running[:visible] {
-		name := strings.Join(strings.Fields(safeText(item.Name)), " ")
-		if name == "" {
-			name = "Subagent"
-		}
-		task := strings.Join(strings.Fields(safeText(item.Task)), " ")
-		branch, indent := "├─ ", "│    "
-		if i == visible-1 && (visible == len(running) || rows == 1) {
-			branch, indent = "└─ ", "     "
-		}
-		timing := " · " + elapsed(item.StartedAt)
-		name = ansi.Truncate(name, max(1, width-3-ansi.StringWidth(timing)), "…")
-		row := t.muted.Render(branch) + t.text.Bold(true).Render(name) + t.muted.Render(timing)
-		if !expanded && task != "" {
-			row += t.muted.Render("  " + task)
-		}
-		lines = append(lines, ansi.Truncate(row, width, "…"))
-		if expanded && task != "" {
-			lines = append(lines, t.muted.Render(ansi.Truncate(indent+task, width, "…")))
-		}
-	}
-	if visible < len(running) && rows > 1 {
-		more := fmt.Sprintf("└─ +%d more", len(running)-visible)
-		lines = append(lines, t.muted.Render(ansi.Truncate(more, width, "…")))
-	}
-	return strings.Join(lines, "\n")
+type subagentActivity struct {
+	sequence uint64
+	text     string
 }
 
-func elapsed(start time.Time) string {
-	if start.IsZero() {
-		return "0s"
+// Child events can arrive before the first supervision snapshot. Keep only
+// display labels, never message deltas, shell arguments or command output.
+func (r *runObservation) observeChild(event *execution.Event, payload eventPayload) {
+	if event.RunID == "" {
+		return
 	}
-	d := time.Since(start).Truncate(time.Second)
-	if d < 0 {
-		d = 0
+	a := r.childActivity[event.RunID]
+	if event.Sequence != 0 && event.Sequence <= a.sequence {
+		return
 	}
-	switch {
-	case d >= time.Hour:
-		return fmt.Sprintf("%dh %dm %ds", int(d/time.Hour), int(d/time.Minute)%60, int(d/time.Second)%60)
-	case d >= time.Minute:
-		return fmt.Sprintf("%dm %02ds", int(d/time.Minute), int(d/time.Second)%60)
+	switch event.Type {
+	case "thinking_delta":
+		a.text = "Thinking"
+	case "message_delta", "text_delta":
+		a.text = "Writing response"
+	case "tool_started":
+		a.text = childToolLabel(payload)
+	case "tool_completed", "message_started", "message_completed", "agent_started":
+		a.text = "Working"
+	case "agent_completed", "agent_settled", "completed":
+		a.text = "Finished"
 	default:
-		return fmt.Sprintf("%ds", int(d/time.Second))
+		return
 	}
+	a.sequence = max(a.sequence, event.Sequence)
+	if r.childActivity == nil {
+		r.childActivity = make(map[string]subagentActivity)
+	}
+	r.childActivity[event.RunID] = a
+}
+
+func childToolLabel(payload eventPayload) string {
+	switch payload.ToolCall.Name {
+	case "read_file", "write_file", "edit":
+		var args struct{ Path string }
+		if json.Unmarshal(payload.ToolCall.Arguments, &args) == nil {
+			file := path.Base(strings.ReplaceAll(activityPreview(args.Path), "\\", "/"))
+			if file != "." && file != "/" {
+				switch payload.ToolCall.Name {
+				case "read_file":
+					return "Reading " + file
+				case "write_file":
+					return "Writing " + file
+				default:
+					return "Editing " + file
+				}
+			}
+		}
+	case "search", "search_text", "search_ast", "find_files":
+		return "Searching workspace"
+	case "run_command":
+		return "Running command"
+	case "list_directory":
+		return "Listing directory"
+	}
+	if name := activityPreview(payload.ToolCall.Name); name != "" {
+		return "Using " + name
+	}
+	return "Running tool"
+}
+
+func subagentTimer(t palette, elapsed *time.Duration) string {
+	if elapsed == nil {
+		return t.muted.Render("—")
+	}
+	seconds := int64(*elapsed / time.Second)
+	number := func(n int64) string { return t.model.Render(fmt.Sprint(n)) }
+	pair := func(n int64) string { return t.model.Render(fmt.Sprintf("%02d", n)) }
+	switch {
+	case seconds >= 3600:
+		return number(seconds/3600) + t.muted.Render("h ") + pair(seconds/60%60) + t.muted.Render("m")
+	case seconds >= 60:
+		return number(seconds/60) + t.muted.Render("m ") + pair(seconds%60) + t.muted.Render("s")
+	default:
+		return number(seconds) + t.muted.Render("s")
+	}
+}
+
+func (m model) subagentListView(rows int) string {
+	return m.agentRows(rows, true)
 }
 
 func (m model) compactAgents(rows int) string {
-	var lines []string
-	for _, item := range m.subagents {
-		if item.Status != "running" {
-			continue
-		}
-		name := activityPreview(item.Name)
-		if name == "" {
-			name = "Subagent"
-		}
-		timing := "  " + elapsed(item.StartedAt)
-		lines = append(lines, ansi.Truncate(name+" · "+activityPreview(item.Task), max(1, m.contentWidth()-len(timing)), "…")+timing)
+	return m.agentRows(rows, false)
+}
+
+func (m model) agentRows(rows int, header bool) string {
+	if rows < 1 || m.run.stream == nil {
+		return ""
 	}
-	if len(lines) > rows {
-		lines[rows-1] = fmt.Sprintf("+%d running · /agents", len(lines)-rows+1)
-		lines = lines[:rows]
+	width, t := m.contentWidth(), m.theme()
+	type rowData struct {
+		SubagentItem
+		timer string
+	}
+	var open []rowData
+	running, nameWidth, timerWidth := 0, 0, 6
+	for _, item := range m.subagents {
+		switch item.Status {
+		case "accepted", "rejected", "canceled":
+			continue
+		case "running":
+			running++
+		}
+		item.Name = activityPreview(item.Name)
+		if item.Name == "" {
+			item.Name = "Subagent"
+		}
+		nameWidth = max(nameWidth, ansi.StringWidth(item.Name))
+		timer := subagentTimer(t, item.Elapsed)
+		timerWidth = max(timerWidth, ansi.StringWidth(timer))
+		open = append(open, rowData{item, timer})
+	}
+	if len(open) == 0 {
+		return ""
+	}
+	var lines []string
+	sep := t.muted.Render(" · ")
+	if header {
+		count := fmt.Sprintf("%d running", running)
+		if running != len(open) {
+			count = fmt.Sprintf("%d open", len(open))
+		}
+		title := t.accent.Bold(true).Render("Subagents") + sep + t.muted.Render(count)
+		lines = append(lines, ansi.Truncate(title, width, "…"))
+		rows--
+	}
+	visible := min(rows, len(open))
+	if visible < len(open) && rows > 1 {
+		visible--
+	}
+	// Keep room for a useful activity label when a node ID is long.
+	nameWidth = min(nameWidth, max(4, width-timerWidth-8-12), max(4, width/3))
+	for _, item := range open[:visible] {
+		name := ansi.Truncate(item.Name, nameWidth, "…")
+		label := activityPreview(item.Status)
+		switch item.Status {
+		case "running":
+			label = "Working"
+			if current := m.run.childActivity[item.ID].text; current != "" {
+				label = current
+			}
+		case "review":
+			label = "Awaiting review"
+		case "blocked_approval":
+			label = "Awaiting approval"
+		}
+		if label == "" {
+			label = "unknown"
+		}
+		row := "  " + t.text.Bold(true).Render(name) + strings.Repeat(" ", nameWidth-ansi.StringWidth(name))
+		if width >= nameWidth+timerWidth+8+6 {
+			row += sep + strings.Repeat(" ", timerWidth-ansi.StringWidth(item.timer)) + item.timer
+		}
+		lines = append(lines, ansi.Truncate(row+sep+label, width, "…"))
+	}
+	if visible < len(open) && visible < rows {
+		lines = append(lines, t.muted.Render(ansi.Truncate(fmt.Sprintf("  +%d more", len(open)-visible), width, "…")))
 	}
 	return strings.Join(lines, "\n")
 }

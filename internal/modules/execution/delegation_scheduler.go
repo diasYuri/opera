@@ -1,0 +1,464 @@
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
+)
+
+func (w *Work) delegationModeForRun(runID string) delegationAccess {
+	if w.Service != nil && w.Service.Guard != nil {
+		if mode, ok := w.Service.Guard.DelegationModeForRun(runID); ok {
+			return mode
+		}
+	}
+	return delegationPlanned
+}
+
+// ScheduleDelegationPlan reserves the complete conflict-free ready batch in
+// the durable plan before admitting any child. Dependency release occurs only
+// after ReviewDelegationNode records explicit acceptance.
+func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (DelegationPlan, error) {
+	if w.delegationModeForRun(parent) != delegationPlanned {
+		return DelegationPlan{}, errors.New("delegation execution is not enabled")
+	}
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	if plan.Decision != "delegate" {
+		return plan, nil
+	}
+	plan, err = w.refreshDelegationChildren(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	// A queued plan node with a stable child ID is a durable admission intent.
+	// Reconcile it after restart by repeating the same idempotent admission.
+	for _, node := range plan.Nodes {
+		if node.Owner != "child" || node.State != "queued" || node.ChildID == "" {
+			continue
+		}
+		child, childErr := w.child(ctx, node.ChildID)
+		if childErr != nil && !errors.Is(childErr, sql.ErrNoRows) {
+			return DelegationPlan{}, childErr
+		}
+		if errors.Is(childErr, sql.ErrNoRows) || child.Status == ChildQueued {
+			child, childErr = w.spawnPlanned(ctx, parent, plan, node)
+			if childErr != nil {
+				return DelegationPlan{}, fmt.Errorf("reconcile delegation node %q: %w", node.ID, childErr)
+			}
+			plan, err = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+				for i := range current.Nodes {
+					if current.Nodes[i].ID == node.ID {
+						current.Nodes[i].ChildID = child.ID
+						current.Nodes[i].Attempt = child.attempt
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return DelegationPlan{}, err
+			}
+		}
+	}
+	plan, err = w.refreshDelegationChildren(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	busy := 0
+	for _, node := range plan.Nodes {
+		if node.Owner == "child" && (node.State == "queued" || node.State == "running") {
+			busy++
+		}
+	}
+	capacity := w.MaxConcurrent - busy
+	ids := readyDelegationNodes(plan, capacity)
+	if len(ids) == 0 {
+		return plan, nil
+	}
+	reserved, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+		for _, id := range ids {
+			for i := range current.Nodes {
+				if current.Nodes[i].ID == id {
+					if current.Nodes[i].State != "" && current.Nodes[i].State != "pending" {
+						return ErrDelegationPlanConflict
+					}
+					current.Nodes[i].State = "queued"
+					current.Nodes[i].ChildID = childIDForAdmission(parent, delegationAdmissionKey(id))
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	for _, id := range ids {
+		node, ok := delegationNodeByID(reserved, id)
+		if !ok {
+			continue
+		}
+		child, spawnErr := w.spawnPlanned(ctx, parent, reserved, node)
+		if spawnErr != nil {
+			_, _ = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+				for i := range current.Nodes {
+					if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" {
+						current.Nodes[i].State = "blocked"
+						current.Nodes[i].Rejected = "child admission failed"
+					}
+				}
+				return nil
+			})
+			return DelegationPlan{}, fmt.Errorf("dispatch delegation node %q: %w", id, spawnErr)
+		}
+		reserved, err = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+			for i := range current.Nodes {
+				if current.Nodes[i].ID == id {
+					current.Nodes[i].ChildID = child.ID
+					current.Nodes[i].Attempt = child.attempt
+					current.Nodes[i].State = "queued"
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return DelegationPlan{}, err
+		}
+	}
+	return w.refreshDelegationChildren(ctx, parent)
+}
+
+func (w *Work) spawnPlanned(ctx context.Context, parent string, plan DelegationPlan, node DelegationNode) (Child, error) {
+	if w.Service == nil {
+		return Child{}, errors.New("execution service is unavailable")
+	}
+	w.Service.activeMu.Lock()
+	active, ok := w.Service.active[parent]
+	w.Service.activeMu.Unlock()
+	if !ok || active.ctx == nil {
+		return Child{}, errors.New("delegation parent execution is not active")
+	}
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "Assignment: %s\nObjective: %s\nDeliverable: %s\n", node.ID, node.Objective, node.Deliverable)
+	if len(node.ReadScope) > 0 {
+		fmt.Fprintf(&prompt, "Declared read scope: %s\n", strings.Join(node.ReadScope, ", "))
+	}
+	if len(node.WriteScope) > 0 {
+		fmt.Fprintf(&prompt, "Declared write scope: %s\n", strings.Join(node.WriteScope, ", "))
+	}
+	if len(node.ReadScope)+len(node.WriteScope) == 0 {
+		prompt.WriteString("The effect scope is unknown; do not assume parallel safety.\n")
+	}
+	prompt.WriteString("Return concise findings, paths, checks run, and any blocker. Do not claim acceptance; the parent reviews your result.")
+	key := delegationAdmissionKey(node.ID)
+	return w.SpawnIdempotent(active.ctx, parent, node.Objective, prompt.String(), node.TaskID, key)
+}
+
+func delegationAdmissionKey(nodeID string) string {
+	return "delegation:" + nodeID
+}
+
+func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (DelegationPlan, error) {
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	original := append([]DelegationNode(nil), plan.Nodes...)
+	changed := false
+	for i := range plan.Nodes {
+		node := &plan.Nodes[i]
+		if node.Owner == "parent" && (node.State == "" || node.State == "pending") {
+			ready := true
+			for _, id := range node.DependsOn {
+				dep, ok := delegationNodeByID(plan, id)
+				if !ok || dep.State != "accepted" {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				node.State = "running"
+				changed = true
+			}
+			continue
+		}
+		if node.ChildID == "" || node.State != "queued" && node.State != "running" && node.State != "blocked_approval" {
+			continue
+		}
+		child, err := w.child(ctx, node.ChildID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return DelegationPlan{}, err
+		}
+		next := node.State
+		switch child.Status {
+		case ChildQueued:
+			next = "queued"
+		case ChildRunning, ChildInterrupted:
+			next = "running"
+		case ChildCompleted:
+			next = "review"
+			node.Rejected = ""
+		case ChildWaitingApproval:
+			next = "blocked_approval"
+			node.Rejected = "child requires approval"
+		case ChildFailed, ChildCanceled:
+			if child.Outcome.ExitCode == 4 {
+				return DelegationPlan{}, agent.ErrOperationInDoubt
+			}
+			next = "blocked"
+			node.Rejected = "child did not complete successfully"
+		}
+		if node.Attempt != child.attempt {
+			node.Attempt = child.attempt
+			changed = true
+		}
+		if node.State != next {
+			node.State = next
+			changed = true
+		}
+	}
+	if !changed {
+		return plan, nil
+	}
+	return w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+		for i := range current.Nodes {
+			for j, refreshed := range plan.Nodes {
+				if current.Nodes[i].ID == refreshed.ID && current.Nodes[i].ChildID == refreshed.ChildID {
+					// A concurrent review or newer attempt takes precedence over this snapshot.
+					if current.Nodes[i].State != original[j].State || current.Nodes[i].Attempt != original[j].Attempt {
+						continue
+					}
+					current.Nodes[i].State = refreshed.State
+					current.Nodes[i].Attempt = refreshed.Attempt
+					current.Nodes[i].Rejected = refreshed.Rejected
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decision, evidence string, attempt uint64) (DelegationPlan, error) {
+	if decision != "accept" && decision != "reject" {
+		return DelegationPlan{}, errors.New("delegation review must accept or reject")
+	}
+	if decision == "accept" && strings.TrimSpace(evidence) == "" {
+		return DelegationPlan{}, errors.New("acceptance requires evidence tied to the current attempt")
+	}
+	if len(evidence) > 8192 || !validDelegationText(evidence) {
+		return DelegationPlan{}, errors.New("delegation review evidence is invalid or exceeds 8192 bytes")
+	}
+	if decision == "reject" && strings.TrimSpace(evidence) == "" {
+		return DelegationPlan{}, errors.New("rejection requires a reason")
+	}
+	plan, err := w.refreshDelegationChildren(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	node, ok := delegationNodeByID(plan, nodeID)
+	if !ok {
+		return DelegationPlan{}, errors.New("delegation node does not belong to this parent")
+	}
+	if node.Owner == "child" && node.Attempt != attempt {
+		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect child %s and supply current attempt %d", attempt, node.ChildID, node.Attempt)
+	}
+	for _, dependency := range node.DependsOn {
+		prerequisite, found := delegationNodeByID(plan, dependency)
+		if !found || prerequisite.State != "accepted" {
+			return DelegationPlan{}, errors.New("assignment dependencies have not been accepted")
+		}
+	}
+	if decision == "accept" && node.Owner == "child" && node.State != "review" {
+		return DelegationPlan{}, errors.New("child result is not ready for review")
+	}
+	if node.Owner == "parent" && node.State != "running" {
+		return DelegationPlan{}, errors.New("parent-owned node is not awaiting acceptance")
+	}
+	if decision == "reject" && node.Owner == "child" && node.State != "review" && node.State != "blocked" {
+		return DelegationPlan{}, errors.New("child assignment must settle before it can be rejected")
+	}
+	if node.State == "accepted" || node.State == "rejected" {
+		return DelegationPlan{}, errors.New("delegation node already has a final review")
+	}
+	updated, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+		for i := range current.Nodes {
+			if current.Nodes[i].ID != nodeID {
+				continue
+			}
+			if current.Nodes[i].Attempt != node.Attempt || current.Nodes[i].ChildID != node.ChildID || current.Nodes[i].State != node.State {
+				return ErrDelegationPlanConflict
+			}
+			if decision == "accept" {
+				current.Nodes[i].State = "accepted"
+				current.Nodes[i].Evidence = strings.TrimSpace(evidence)
+			} else {
+				current.Nodes[i].State = "rejected"
+				current.Nodes[i].Rejected = strings.TrimSpace(evidence)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	if decision == "accept" && w.delegationModeForRun(parent) == delegationPlanned {
+		return w.ScheduleDelegationPlan(ctx, parent)
+	}
+	return updated, nil
+}
+
+func delegationNodeByID(plan DelegationPlan, id string) (DelegationNode, bool) {
+	for _, node := range plan.Nodes {
+		if node.ID == id {
+			return node, true
+		}
+	}
+	return DelegationNode{}, false
+}
+
+func (w *Work) addAdHocDelegation(ctx context.Context, parent, requestID, name, prompt, taskID string) (DelegationPlan, error) {
+	id := stableAdHocNodeID(requestID)
+	assignment := DelegationNode{ID: id, TaskID: taskID, Objective: name + ": " + prompt, Deliverable: "Return a result with evidence and validation limits.", Owner: "child"}
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return DelegationPlan{}, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		plan = DelegationPlan{Decision: "delegate", Reason: "single assignment submitted through subagent_spawn", Nodes: []DelegationNode{assignment}}
+	} else {
+		if plan.Decision == "local" {
+			return DelegationPlan{}, errors.New("the recorded local decision must be revised with subagent_plan before adding a child")
+		}
+		if existing, exists := delegationNodeByID(plan, id); exists {
+			if !sameDelegationAssignment(existing, assignment) {
+				return DelegationPlan{}, errors.New("subagent_spawn idempotency key was reused for a different assignment")
+			}
+			return w.ScheduleDelegationPlan(ctx, parent)
+		}
+		plan.Decision = "delegate"
+		plan.Nodes = append(plan.Nodes, assignment)
+	}
+	return w.SubmitDelegationPlan(ctx, parent, plan)
+}
+
+func stableAdHocNodeID(requestID string) string {
+	value := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			return r
+		}
+		return '-'
+	}, requestID)
+	value = strings.Trim(value, "-")
+	if len(value) > 48 {
+		value = value[:48]
+	}
+	if value == "" {
+		return "spawn"
+	}
+	return "spawn-" + value
+}
+
+func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, runID string) (agent.CompletionDecision, error) {
+	plan, err := w.GetDelegationPlan(ctx, runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err := w.SubmitDelegationPlan(ctx, runID, DelegationPlan{Decision: "local", Reason: "completed locally without delegation"})
+		if err != nil {
+			return agent.CompletionAllow, err
+		}
+		return agent.CompletionAllow, nil
+	}
+	if err != nil {
+		return agent.CompletionAllow, err
+	}
+	if plan.Decision == "local" {
+		return agent.CompletionAllow, nil
+	}
+	plan, err = w.ScheduleDelegationPlan(ctx, runID)
+	if err != nil {
+		return agent.CompletionAllow, err
+	}
+	var waiting []string
+	for _, node := range plan.Nodes {
+		if node.ChildID != "" && (node.State == "queued" || node.State == "running") {
+			waiting = append(waiting, node.ChildID)
+		}
+	}
+	if len(waiting) > 0 {
+		w.yield(runID)
+		for _, childID := range waiting {
+			waitErr := w.Wait(ctx, childID)
+			if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+				return agent.CompletionAllow, waitErr
+			}
+			if ctx.Err() != nil {
+				return agent.CompletionAllow, ctx.Err()
+			}
+		}
+		if err := w.acquire(ctx, runID); err != nil {
+			return agent.CompletionAllow, err
+		}
+		plan, err = w.refreshDelegationChildren(ctx, runID)
+		if err != nil {
+			return agent.CompletionAllow, err
+		}
+	}
+	var needsReview, pending bool
+	var rejected []string
+	allAccepted := true
+	for _, node := range plan.Nodes {
+		switch node.State {
+		case "accepted":
+		case "review":
+			needsReview = true
+			allAccepted = false
+		case "queued", "running":
+			pending = true
+			allAccepted = false
+		case "pending":
+			pending = true
+			allAccepted = false
+		case "blocked_approval":
+			return agent.CompletionAllow, ErrChildrenPending
+		case "rejected":
+			rejected = append(rejected, node.ID)
+			allAccepted = false
+		case "blocked":
+			return agent.CompletionAllow, fmt.Errorf("delegation assignment %q is %s; inspect its evidence before replanning", node.ID, node.State)
+		default:
+			if node.Owner == "parent" {
+				allAccepted = false
+				needsReview = true
+			}
+		}
+	}
+	if allAccepted {
+		return agent.CompletionAllow, nil
+	}
+	text := "Review child results and explicitly accept or reject each ready node with subagent_review before completing."
+	if pending {
+		text = "The delegation plan still has work or dependencies pending. Continue useful integration work, wait for ready child results, and review them with subagent_review."
+	}
+	if needsReview && !pending {
+		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
+	}
+	if len(rejected) > 0 {
+		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons. Submit the complete revised subagent_plan, replacing each rejected node with a fresh ID and the same task_id. Correct the scope or take over with owner parent. Update dependencies and keep other committed nodes unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		snapshot := a.Snapshot()
+		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
+			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
+				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require replacement via subagent_plan", strings.Join(rejected, ", "))
+			}
+		}
+	}
+	a.Steer(ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: text}}})
+	return agent.CompletionContinue, nil
+}

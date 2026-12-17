@@ -49,7 +49,7 @@ func TestGallerySmallParallelWork(t *testing.T) {
 	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true).withTestRun("run")
 	m.width, m.height = 36, 8
 	m.todoTasks = []TaskItem{{Name: "Focus", Status: "in_progress"}}
-	m.subagents = []SubagentItem{{Name: "Iris", Task: "Keys", Status: "running"}, {Name: "Luca", Task: "Tests", Status: "running"}}
+	m.subagents = []SubagentItem{{Name: "Iris", Status: "running"}, {Name: "Luca", Status: "running"}}
 	m.composer.editor.SetValue("draft")
 	m.resize()
 	view := m.View().Content
@@ -62,12 +62,12 @@ func TestGallerySmallParallelWork(t *testing.T) {
 
 func TestGalleryInspectionAndSessionTree(t *testing.T) {
 	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true)
-	m.showReport("agents", `[{"name":"Iris","status":"running","request":{"prompt":"Check keys"}}]`)
-	if !m.overlay.selecting || !strings.Contains(m.View().Content, "Check keys") {
+	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","reason":"delegation_selected","revision":1,"state":"in_progress","next_action":"monitor_child"},"assignments":[{"node_id":"inspect","run_id":"child","state":"running","reason":"child_running","attempt":1,"evidence":{"available":false},"next_action":"monitor_child"}]}`)
+	if !m.overlay.selecting || !strings.Contains(m.View().Content, "child_running") {
 		t.Fatal(m.View().Content)
 	}
 	next, _ := m.selectCurrent()
-	if !strings.Contains(next.(model).overlay.panel.GetContent(), "Iris") {
+	if !strings.Contains(next.(model).overlay.panel.GetContent(), "delegation_selected") {
 		t.Fatal("lost detail")
 	}
 	items := sessionTree([]SessionSummary{{ID: "child", Origin: "parent"}, {ID: "parent"}, {ID: "a", Parent: "b"}, {ID: "b", Parent: "a"}})

@@ -450,8 +450,8 @@ func (p contextThresholdProvider) Stream(ctx context.Context, req providers.Stre
 func TestCompletedWindowIncludesAdvertisedToolSchemas(t *testing.T) {
 	ctx := context.Background()
 	cfg := configuration(t)
-	cfg.Values["limits.context_tokens"] = config.Value{Value: 16000, Source: "test"}
-	provider := contextThresholdProvider{namedProvider{agenttest.NewScriptProvider(t)}, 9600}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 24000, Source: "test"}
+	provider := contextThresholdProvider{namedProvider{agenttest.NewScriptProvider(t)}, 14400}
 	pack := core.ToolPack{ID: "large-schema", Register: func(_ context.Context, r *tools.Registry, _ core.ToolPackContext) error {
 		return r.Add(tools.ToolDescriptor{Name: "measure_large_schema", Description: strings.Repeat("schema content ", 400)},
 			tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {

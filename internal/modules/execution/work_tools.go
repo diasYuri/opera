@@ -2,15 +2,31 @@ package execution
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/diasYuri/y/pkg/extensions/subagents"
 	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
 	"github.com/diasYuri/y/pkg/tools"
 )
 
 func (w *Work) Register(registry *tools.Registry) error {
+	if err := w.registerTaskTools(registry); err != nil {
+		return err
+	}
+	if err := w.registerChildTools(registry); err != nil {
+		return err
+	}
+	if err := w.registerDelegationTools(registry); err != nil {
+		return err
+	}
+	if err := w.RegisterBoard(registry); err != nil {
+		return fmt.Errorf("register subagent board: %w", err)
+	}
+	return nil
+}
+
+func (w *Work) registerTaskTools(registry *tools.Registry) error {
 	sample := taskmanager.New()
 	source := tools.NewRegistry()
 	defer func() { _ = source.Close(context.Background()) }()
@@ -26,6 +42,17 @@ func (w *Work) Register(registry *tools.Registry) error {
 		if err := registry.Add(desc, tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
 			w.taskMu.Lock()
 			defer w.taskMu.Unlock()
+			if name == "task_complete" && w.delegationModeForRun(req.RunID) == delegationPlanned {
+				var input struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(req.Arguments, &input); err != nil {
+					return tools.ToolResponse{}, err
+				}
+				if err := w.checkTaskReview(ctx, req.RunID, input.ID); err != nil {
+					return tools.ToolResponse{}, err
+				}
+			}
 			snap, err := w.Tasks(ctx, req.RunID)
 			if err != nil {
 				return tools.ToolResponse{}, err
@@ -49,6 +76,10 @@ func (w *Work) Register(registry *tools.Registry) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (w *Work) registerChildTools(registry *tools.Registry) error {
 	for _, name := range []string{"subagent_spawn", "subagent_list", "subagent_wait", "subagent_cancel"} {
 		name := name
 		schema := json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string"},"name":{"type":"string"},"id":{"type":"string"},"task_id":{"type":"string"}},"additionalProperties":false}`)
@@ -64,15 +95,49 @@ func (w *Work) Register(registry *tools.Registry) error {
 			var err error
 			switch name {
 			case "subagent_spawn":
+				mode := w.delegationModeForRun(req.RunID)
+				if mode == delegationRestricted || mode == delegationBoardOnly {
+					return tools.ToolResponse{}, errors.New("child execution is disabled in this delegation mode")
+				}
+				idempotencyKey := req.IdempotencyKey
+				if idempotencyKey == "" {
+					idempotencyKey = req.RequestID
+				}
+				if idempotencyKey == "" {
+					idempotencyKey = req.ID
+				}
+				if mode == delegationPlanned {
+					if in.Name == "" || in.Prompt == "" {
+						return tools.ToolResponse{}, errors.New("name and prompt are required for an ad hoc assignment")
+					}
+					value, err = w.addAdHocDelegation(ctx, req.RunID, idempotencyKey, in.Name, in.Prompt, in.TaskID)
+					break
+				}
 				w.Service.activeMu.Lock()
 				root := w.Service.active[req.RunID].ctx
 				w.Service.activeMu.Unlock()
 				if root == nil {
 					return tools.ToolResponse{}, errors.New("parent execution is not active")
 				}
-				value, err = w.Spawn(root, req.RunID, in.Name, in.Prompt, in.TaskID)
+				value, err = w.SpawnIdempotent(root, req.RunID, in.Name, in.Prompt, in.TaskID, idempotencyKey)
 			case "subagent_list":
-				value, err = w.Children(ctx, req.RunID)
+				children, listErr := w.Children(ctx, req.RunID)
+				if listErr != nil {
+					return tools.ToolResponse{}, listErr
+				}
+				if w.delegationModeForRun(req.RunID) == delegationPlanned {
+					for i := range children {
+						c := &children[i]
+						if c.Extra == nil {
+							c.Extra = make(map[string]json.RawMessage)
+						}
+						c.Extra["attempt"], err = json.Marshal(c.attempt)
+						if err != nil {
+							return tools.ToolResponse{}, err
+						}
+					}
+				}
+				value = children
 			case "subagent_wait":
 				if in.ID == "" {
 					err = w.WaitChildren(ctx, req.RunID)
@@ -87,24 +152,9 @@ func (w *Work) Register(registry *tools.Registry) error {
 					value, _ = w.child(ctx, in.ID)
 				}
 			case "subagent_cancel":
-				child, e := w.child(ctx, in.ID)
-				if e != nil || child.ParentID != req.RunID {
-					return tools.ToolResponse{}, errors.New("child does not belong to parent")
-				}
-				child.ExplicitCancel = true
-				child.Status = subagents.StatusCanceled
-				child.Outcome.Approval = nil
-				child.Outcome.ExitCode = 130
-				child.Outcome.State = "canceled"
-				if err := w.Store.Put(ctx, "children", child.ID, child); err != nil {
+				if err := w.CancelChild(ctx, req.RunID, in.ID); err != nil {
 					return tools.ToolResponse{}, err
 				}
-				w.mu.Lock()
-				job := w.jobs[in.ID]
-				if job != nil {
-					job.cancel()
-				}
-				w.mu.Unlock()
 				value = "cancellation requested"
 			}
 			if err != nil {
@@ -114,6 +164,22 @@ func (w *Work) Register(registry *tools.Registry) error {
 			return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(raw)}}, Details: raw}, err
 		})); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (w *Work) checkTaskReview(ctx context.Context, parent, task string) error {
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, node := range plan.Nodes {
+		if task != "" && node.TaskID == task && node.State != "accepted" {
+			return fmt.Errorf("task %q awaits review of assignment %q", task, node.ID)
 		}
 	}
 	return nil

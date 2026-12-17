@@ -1,0 +1,67 @@
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/diasYuri/y/pkg/tools"
+)
+
+func (w *Work) registerDelegationTools(registry *tools.Registry) error {
+	planSchema := json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`)
+	if err := registry.Add(tools.ToolDescriptor{
+		Name: "subagent_plan", Description: "Record a local decision or a complete, validated graph of independently deliverable assignments. Only conflict-free nodes are scheduled.", InputSchema: planSchema,
+	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+		mode := w.delegationModeForRun(request.RunID)
+		if mode != delegationPlanned {
+			return tools.ToolResponse{}, errors.New("delegation planning is unavailable for this execution generation")
+		}
+		var input struct {
+			Decision string           `json:"decision"`
+			Reason   string           `json:"reason"`
+			Nodes    []DelegationNode `json:"nodes"`
+		}
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("decode delegation plan: %w", err)
+		}
+		plan, err := w.SubmitDelegationPlan(ctx, request.RunID, DelegationPlan{Decision: input.Decision, Reason: input.Reason, Nodes: input.Nodes})
+		return delegationToolResponse(plan, err)
+	})); err != nil {
+		return err
+	}
+	reviewSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"Child attempt being reviewed. Defaults to the first attempt."},"decision":{"type":"string","enum":["accept","reject"]},"evidence":{"type":"string"}},"required":["node_id","decision","evidence"],"additionalProperties":false}`)
+	return registry.Add(tools.ToolDescriptor{
+		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,
+	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+		if w.delegationModeForRun(request.RunID) != delegationPlanned {
+			return tools.ToolResponse{}, errors.New("delegation review is unavailable for this execution generation")
+		}
+		var input struct {
+			Attempt  uint64 `json:"attempt"`
+			NodeID   string `json:"node_id"`
+			Decision string `json:"decision"`
+			Evidence string `json:"evidence"`
+		}
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("decode delegation review: %w", err)
+		}
+		if input.Attempt == 0 {
+			input.Attempt = 1
+		}
+		plan, err := w.ReviewDelegationNode(ctx, request.RunID, input.NodeID, input.Decision, input.Evidence, input.Attempt)
+		return delegationToolResponse(plan, err)
+	}))
+}
+
+func delegationToolResponse(value any, err error) (tools.ToolResponse, error) {
+	if err != nil {
+		return tools.ToolResponse{}, err
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return tools.ToolResponse{}, err
+	}
+	return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(raw)}}, Details: raw}, nil
+}

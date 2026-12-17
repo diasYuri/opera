@@ -259,15 +259,19 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 	if s.runtime == nil || s.runtime.Service == nil || s.runtime.Service.Work == nil {
 		return nil, nil
 	}
-	children, err := s.runtime.Service.Work.Children(ctx, runID)
+	snapshot, err := s.runtime.Service.Work.Supervision(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	items := make([]ui.SubagentItem, 0, len(children))
-	for _, child := range children {
+	items := make([]ui.SubagentItem, 0, len(snapshot.Assignments))
+	for _, assignment := range snapshot.Assignments {
+		name := assignment.NodeID
+		if name == "" {
+			name = "Agent"
+		}
 		items = append(items, ui.SubagentItem{
-			ID: child.ID, Name: child.Name, Task: child.Request.Prompt,
-			Status: string(child.Status), StartedAt: child.StartedAt,
+			ID: assignment.RunID, Name: name, Status: assignment.State,
+			Elapsed: assignment.Elapsed,
 		})
 	}
 	return items, nil

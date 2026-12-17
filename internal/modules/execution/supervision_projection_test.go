@@ -1,0 +1,295 @@
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
+)
+
+func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *testing.T) {
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 2)
+	child := Child{
+		ID: "child-run", ParentID: "root-run", Name: "private-child-name", Status: ChildCompleted,
+		Request: ChildRequest{ParentID: "root-run", Name: "private-request-name", Prompt: "private child prompt"},
+		Outcome: Result{ID: "child-run", State: "completed", Checkpoint: 9, Text: "private result text"},
+		attempt: 2, owner: "private-process-owner",
+	}
+	if err := store.Put(context.Background(), "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		Workspace: "/workspace", RootID: "root-run", ParentID: "root-run", Revision: 3,
+		Decision: "delegate", Reason: "private free-form plan rationale",
+		Nodes: []DelegationNode{{
+			ID: "inspect-cli", Objective: "private node objective", Deliverable: "private deliverable",
+			Owner: "private-plan-owner", State: "review", ChildID: child.ID, Attempt: 2,
+			Evidence: "private acceptance evidence", Rejected: "private rejected text",
+		}},
+	}
+	if err := store.Put(context.Background(), delegationPlanKind, "root-run", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := work.Supervision(context.Background(), "root-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{
+		"private-child-name", "private-request-name", "private child prompt", "private result text",
+		"private-process-owner", "private free-form plan rationale", "private node objective",
+		"private deliverable", "private-plan-owner", "private acceptance evidence", "private rejected text",
+	} {
+		if strings.Contains(string(raw), private) {
+			t.Fatalf("supervision projection exposed %q: %s", private, raw)
+		}
+	}
+	if view.Plan == nil || view.Plan.Decision != "delegate" || view.Plan.Revision != 3 || view.Plan.State != "review" {
+		t.Fatalf("unexpected plan projection: %+v", view.Plan)
+	}
+	if len(view.Assignments) != 1 {
+		t.Fatalf("assignment count = %d", len(view.Assignments))
+	}
+	assignment := view.Assignments[0]
+	if assignment.State != "review" || assignment.Reason != "awaiting_parent_review" || assignment.Attempt != 2 || !assignment.Evidence.Available || assignment.NextAction != "inspect_evidence_and_review" {
+		t.Fatalf("unexpected assignment projection: %+v", assignment)
+	}
+}
+
+func TestLegacySupervisionProjectionMapsUncertainOutcomeAndHidesPrompt(t *testing.T) {
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{
+		ID: "legacy-child", ParentID: "root-run", Name: "legacy private name", Status: ChildFailed,
+		Request: ChildRequest{ParentID: "root-run", Name: "request name", Prompt: "legacy prompt secret"},
+		Outcome: Result{ID: "legacy-child", State: "in_doubt", Checkpoint: 4, Text: "private failure text"},
+	}
+	if err := store.Put(context.Background(), "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(context.Background(), "root-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 1 {
+		t.Fatalf("assignment count = %d", len(view.Assignments))
+	}
+	assignment := view.Assignments[0]
+	if !assignment.Legacy || assignment.Attempt != 1 || assignment.Reason != "uncertain_effect" || assignment.NextAction != "reconcile_uncertain_effect" || !assignment.Evidence.Available {
+		t.Fatalf("legacy in-doubt mapping = %+v", assignment)
+	}
+	raw, _ := json.Marshal(view)
+	for _, private := range []string{"legacy private name", "request name", "legacy prompt secret", "private failure text"} {
+		if strings.Contains(string(raw), private) {
+			t.Fatalf("legacy projection exposed %q: %s", private, raw)
+		}
+	}
+}
+
+func TestSafeEventPayloadRemovesPrivateSubagentArgumentsAndResponses(t *testing.T) {
+	private := "private-message-secret"
+	cases := []string{
+		`{"tool_call":{"id":"call-1","name":"subagent_post","arguments":{"to":"child-b","message":"` + private + `"}}}`,
+		`{"tool_result":{"tool_call_id":"call-1","tool_name":"subagent_read","is_error":false,"content":[{"text":"` + private + `"}]}}`,
+		`{"message":{"role":"assistant","content":[{"text":"` + private + `"}],"tool_calls":[{"function":{"name":"subagent_plan","arguments":"` + private + `"}}]}}`,
+	}
+	for _, input := range cases {
+		got, names := safeEventPayload(json.RawMessage(input))
+		if len(names) == 0 || strings.Contains(string(got), private) || strings.Contains(string(got), "child-b") {
+			t.Fatalf("unsafe event payload: names=%v payload=%s", names, got)
+		}
+		if !json.Valid(got) {
+			t.Fatalf("sanitized payload is invalid JSON: %s", got)
+		}
+		if strings.Contains(input, `"tool_result"`) {
+			var projected struct {
+				ToolResult struct {
+					ToolName string `json:"tool_name"`
+				} `json:"tool_result"`
+			}
+			if err := json.Unmarshal(got, &projected); err != nil || projected.ToolResult.ToolName != "subagent_read" {
+				t.Fatalf("sanitized event lost its tool identity: %s (%v)", got, err)
+			}
+		}
+	}
+	ordinary := json.RawMessage(`{"tool_call":{"name":"read_file","arguments":{"path":"src/main.go"}}}`)
+	got, names := safeEventPayload(ordinary)
+	if len(names) != 0 || string(got) != string(ordinary) {
+		t.Fatalf("ordinary event changed: names=%v payload=%s", names, got)
+	}
+}
+
+func TestSafeEventPayloadRemovesRuntimeOwnershipMetadata(t *testing.T) {
+	input := json.RawMessage(`{"event":{"owner":"private-process-owner","lease_owner":"private-lease-owner","lease_expires_at":"private-expiry","idempotency_key":"private-run-nonce","value":"preserved"}}`)
+	got, names := safeEventPayload(input)
+	if len(names) != 0 {
+		t.Fatalf("ordinary runtime event was classified as a delegation tool: %v", names)
+	}
+	for _, private := range []string{"private-process-owner", "private-lease-owner", "private-expiry", "private-run-nonce"} {
+		if strings.Contains(string(got), private) {
+			t.Fatalf("safe event exposed ownership metadata %q: %s", private, got)
+		}
+	}
+	if !strings.Contains(string(got), `"value":"preserved"`) {
+		t.Fatalf("safe event lost ordinary payload data: %s", got)
+	}
+}
+
+func TestSafeEventEnvelopeKeepsSequenceButDropsDelegationPayloadAndOwnershipHints(t *testing.T) {
+	private := "private-event-secret"
+	event := agent.EventEnvelope{
+		SchemaVersion: 1, EventID: "event-7", Type: agent.EventToolCompleted,
+		RunID: "root-run", ToolCallID: "call-7", Sequence: 7,
+		CorrelationID: "private-correlation", IdempotencyKey: "private-idempotency",
+		Payload: json.RawMessage(`{"tool_result":{"tool_name":"subagent_post","content":[{"text":"` + private + `"}]}}`),
+		Error:   &agent.EventError{Message: private, Cause: "private cause"},
+	}
+	safe, names := safeEventEnvelope(event)
+	raw, err := json.Marshal(safe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || safe.Sequence != 7 || safe.EventID != "event-7" || safe.IdempotencyKey != "" || safe.CorrelationID != "" {
+		t.Fatalf("unexpected safe envelope metadata: %+v names=%v", safe, names)
+	}
+	if strings.Contains(string(raw), private) || strings.Contains(string(raw), "private-idempotency") || strings.Contains(string(raw), "private-correlation") {
+		t.Fatalf("safe event exposed private fields: %s", raw)
+	}
+}
+
+func TestOrdinaryExecutionEventKeepsLegacyJSONShape(t *testing.T) {
+	envelope := agent.EventEnvelope{
+		SchemaVersion: 1, EventID: "event-1", Type: agent.EventKind("message_delta"),
+		RunID: "run-1", Sequence: 4, Payload: json.RawMessage(`{"text_delta":"hello"}`),
+	}
+	event := executionEvent(envelope, "", "session-1")
+	raw, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"schema_version", "sequence", "type", "run_id", "session_id", "timestamp", "text", "data"} {
+		if _, ok := fields[field]; !ok {
+			t.Errorf("legacy event field %q missing from %s", field, raw)
+		}
+	}
+	if _, ok := fields["supervision"]; ok {
+		t.Fatalf("ordinary event shape gained supervision data: %s", raw)
+	}
+}
+
+func TestInspectionSnapshotRedactsDelegationPromptAndPrivateMessages(t *testing.T) {
+	private := "private-child-content-secret"
+	snapshot := agent.Snapshot{
+		IdempotencyKey: "private-snapshot-idempotency",
+		Owner:          "private-snapshot-owner",
+		LeaseExpiresAt: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+		Agent: agent.AgentSnapshot{
+			RunNonce:              "private-run-nonce",
+			RuntimeViewInstanceID: "private-runtime-instance",
+			IdempotencyKey:        "private-agent-idempotency",
+			PendingApproval:       &agent.PendingApproval{RuntimeViewID: "private-approval-view"},
+			Transcript: []ai.Message{
+				{
+					Role:      ai.RoleAssistant,
+					Content:   []ai.ContentBlock{{Type: ai.ContentText, Text: private}},
+					ToolCalls: []ai.ToolCall{{Name: "subagent_spawn", Arguments: json.RawMessage(`{"prompt":"` + private + `"}`)}},
+				},
+				{
+					Role:       ai.RoleToolResult,
+					ToolResult: &ai.ToolResult{ToolName: "subagent_read", Content: []ai.ContentBlock{{Type: ai.ContentText, Text: private}}, Details: json.RawMessage(`{"message":"` + private + `"}`)},
+				},
+				{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "ordinary user request"}}},
+			},
+		},
+		Result: &agent.RunResult{RuntimeViews: []agent.RuntimeViewInfo{{
+			ID:             "private-runtime-view",
+			Tools:          []agent.ToolOrigin{{Name: "tool", Owner: "private-tool-owner"}},
+			ContextSources: []agent.ContextSourceOrigin{{Name: "context", Owner: "private-context-owner"}},
+			Hooks:          []agent.HookOrigin{{Index: 0, Owner: "private-hook-owner"}},
+		}}},
+	}
+	inspected := safeInspectionSnapshot(snapshot)
+	raw, err := json.Marshal(inspected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), private) || !strings.Contains(string(raw), "ordinary user request") {
+		t.Fatalf("inspection snapshot redaction was incorrect: %s", raw)
+	}
+	for _, possession := range []string{
+		"private-snapshot-idempotency", "private-snapshot-owner", "private-run-nonce",
+		"private-agent-idempotency", "private-runtime-instance", "private-approval-view",
+		"private-runtime-view", "private-tool-owner", "private-context-owner", "private-hook-owner",
+	} {
+		if strings.Contains(string(raw), possession) {
+			t.Fatalf("inspection snapshot exposed possession metadata %q: %s", possession, raw)
+		}
+	}
+}
+
+func TestInspectedChildKeepsStateButDropsPromptAndOutcomeText(t *testing.T) {
+	child := safeInspectedChild(Child{
+		ID: "child-run", ParentID: "root-run", Name: "private name", Status: ChildFailed,
+		Request: ChildRequest{ParentID: "root-run", Name: "private request", Prompt: "private prompt"},
+		Error:   "private error", LegacyResult: json.RawMessage(`{"text":"private result"}`),
+		Outcome: Result{ID: "child-run", State: "failed", Text: "private outcome"},
+	})
+	raw, err := json.Marshal(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Status != ChildFailed || child.Outcome.State != "failed" {
+		t.Fatalf("inspection lost state: %+v", child)
+	}
+	for _, private := range []string{"private name", "private request", "private prompt", "private error", "private result", "private outcome"} {
+		if strings.Contains(string(raw), private) {
+			t.Fatalf("inspection child exposed %q: %s", private, raw)
+		}
+	}
+}
+
+func TestSupervisionRetryProjectionDoesNotExposeOwner(t *testing.T) {
+	child := Child{
+		ID: "retry-child", Status: ChildInterrupted, retryAt: time.Now().Add(time.Minute),
+		Outcome: Result{State: "interrupted"}, owner: "private-owner-token", retryCount: 1,
+	}
+	assignment := projectLegacyChild(child, time.Now())
+	if assignment.Reason != "retry_scheduled" || assignment.NextAction != "wait_for_retry" || assignment.Attempt != 1 {
+		t.Fatalf("retry projection = %+v", assignment)
+	}
+	raw, _ := json.Marshal(assignment)
+	if strings.Contains(string(raw), "private-owner-token") || strings.Contains(string(raw), "retry_count") || strings.Contains(string(raw), "owner") {
+		t.Fatalf("projection exposed ownership data: %s", raw)
+	}
+}
+
+func TestSupervisionElapsedTracksOnlyCurrentAttempt(t *testing.T) {
+	now := time.Now()
+	child := Child{ID: "child", Status: ChildRunning, StartedAt: now.Add(-80 * time.Second)}
+	running := projectDelegationAssignment(DelegationNode{ID: "read"}, child, true, true, now)
+	if running.Elapsed == nil || *running.Elapsed != 80*time.Second {
+		t.Fatalf("running: %+v", running)
+	}
+	child.Status = ChildCompleted
+	child.FinishedAt = now.Add(-10 * time.Second)
+	done := projectLegacyChild(child, now.Add(time.Hour))
+	if done.Elapsed == nil || *done.Elapsed != 70*time.Second {
+		t.Fatalf("finished: %+v", done)
+	}
+	if projectLegacyChild(Child{Status: ChildQueued}, now).Elapsed != nil {
+		t.Fatal("queued child has a timer")
+	}
+}

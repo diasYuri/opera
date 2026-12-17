@@ -125,7 +125,7 @@ persistence, queue and evidence requirements:
 | C13 | context.Resolver, Source; coding helpers, tools/gitignore | none | yes: scoped file/instruction context | /context, attachments | A | context / F2 | AGENTS scope/provenance/ignore/budget/modalities fixtures | attachments require model modality support | verified F2/F3: scoped context/modalities, budget and compaction |
 | C14 | lsp.Client, Manager; tools.RegisterLSP | feature_lsp | yes: semantic code navigation | coding tools, doctor | A | harness/LSP / F2 | Unicode/UTF16 fixture server, missing-server fallback, shutdown | external language server required | F2 integrated; external server required |
 | C15 | task-manager.Manager, Task, RegisterScoped, AgentOption | none | yes: planning hierarchy | worker, /tasks | A | app/tasks + Y task manager / F1/F3 | Y4 snapshot round-trip IDs/hierarchy and invalid references | Public snapshot/restore verified in F1 | verified F3 task snapshot/restore |
-| C16 | subagents.Manager, Spawn/Get/List/Wait, Store/MemoryStore | none | yes: synchronous local children | worker, /agents | A | app/subagents / F3 | 4-child/depth-one bounds, cancellation, shared writes, persisted hierarchy | process-owned scheduler and SQLite product records | verified F3 application scheduler; public child records |
+| C16 | subagents.Manager, Spawn/Get/List/Wait, Store/MemoryStore | none | yes: synchronous local children | worker, /agents | A | app/subagents / F3 | 4-child/depth-one bounds, cancellation, shared writes, persisted hierarchy | process-owned scheduler and SQLite product records | Opera scheduler and version-compatible local child records |
 | C17a | mcp.New, TransportStdio, RegisterTools/InstallScoped | none | yes: local MCP transport/tools | mcp, tools | A | harness/MCP / F4 | fixture stdio tool, malformed server, timeout and process cleanup | server availability and capability claims vary | F4 verified: stdio, consent, cleanup and partial startup failure |
 | C17b | mcp.TransportStreamableHTTP, ServerConfig | none | yes: external tool service access, not remote Opera worker | mcp | A | harness/MCP / F4 | HTTP/auth headers/redirect boundaries/cancel fixture | network server required | F4 verified: HTTP/auth, deadline and failed activation |
 | C17c | MCP resources.list/templates.list/read, prompts.list/get registrations | none | yes: context and prompt discovery | mcp resources/prompts | A | context/MCP / F4 | list/read/get fixtures with safe context handling | server may omit resources/prompts | F4 verified: resources.read/prompts.get and discovery schemas |
@@ -226,7 +226,7 @@ extensions remain assigned to their later phases in this matrix.
 See `docs/f3-validation.md`. Opera uses the public task manager for task tools and
 versioned snapshots, the public compactor for manual transcript rewrites, and the
 same public AgentRunner through Service.Execute for every mode and child. Child
-records use the public subagent types; admission, approval routing and scheduling
+records use an Opera codec compatible with the original Y JSON. Admission, approval routing and scheduling
 belong to Opera so no alternate execution entry bypasses its application checks.
 The SDK's standalone subagent Manager remains an alternative composition, not a
 second backend activated by Opera. Product session catalog/branches bind public

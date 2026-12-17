@@ -10,16 +10,17 @@ import (
 )
 
 type Event struct {
-	ParentRunID   string          `json:"parent_run_id,omitempty"`
-	SchemaVersion int             `json:"schema_version"`
-	Sequence      uint64          `json:"sequence"`
-	Type          string          `json:"type"`
-	RunID         string          `json:"run_id"`
-	SessionID     string          `json:"session_id,omitempty"`
-	Timestamp     time.Time       `json:"timestamp"`
-	Text          string          `json:"text,omitempty"`
-	Tool          string          `json:"tool,omitempty"`
-	Data          json.RawMessage `json:"data,omitempty"`
+	ParentRunID   string               `json:"parent_run_id,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	Sequence      uint64               `json:"sequence"`
+	Type          string               `json:"type"`
+	RunID         string               `json:"run_id"`
+	SessionID     string               `json:"session_id,omitempty"`
+	Timestamp     time.Time            `json:"timestamp"`
+	Text          string               `json:"text,omitempty"`
+	Tool          string               `json:"tool,omitempty"`
+	Data          json.RawMessage      `json:"data,omitempty"`
+	Supervision   *SupervisionSnapshot `json:"supervision,omitempty"`
 }
 
 // CompletedAssistantMessage classifies a completed model message using the
@@ -71,6 +72,8 @@ type Request struct {
 	SessionID    string
 	Approve      string
 	Deny         string
+	childAttempt uint64
+	childOwner   string
 }
 type Result struct {
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`

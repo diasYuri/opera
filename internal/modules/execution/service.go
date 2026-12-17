@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -25,6 +26,8 @@ type Service struct {
 	controlMu                        sync.Mutex
 	ToolGenerationSource             func() string
 	LegacyToolGenerationSource       func() string
+	WithoutContextGenerationSource   func() string
+	PreDelegationGenerationSource    func() string
 	reconfiguring                    bool
 	Records                          Records
 	Work                             *Work
@@ -92,7 +95,56 @@ func (s *Service) Execute(ctx context.Context, request Request, emit func(Event)
 	if emit != nil {
 		deliver = func(_ context.Context, event Event) error { return emit(event) }
 	}
-	return s.executeForeground(ctx, request, deliver)
+	return s.executeWithClaim(ctx, request, deliver)
+}
+
+func (s *Service) executeWithClaim(ctx context.Context, request Request, deliver func(context.Context, Event) error) (Result, error) {
+	var claim Child
+	if s.Work != nil && request.ID != "" {
+		if request.childAttempt == 0 {
+			if child, err := s.Work.child(ctx, request.ID); err == nil && child.ParentID != "" {
+				release, locked, lockErr := s.Work.tryChildProcessLock(ctx, child.ID)
+				if lockErr != nil {
+					return Result{ID: request.ID, ExitCode: 1}, lockErr
+				}
+				if !locked && s.Work.hasChildProcessLocker() {
+					return Result{ID: request.ID, ExitCode: 1}, ErrChildOwned
+				}
+				if release != nil {
+					defer release()
+				}
+				claimed, claimErr := s.Work.claimChild(ctx, child.ID)
+				if claimErr != nil {
+					return Result{ID: request.ID, ExitCode: 1}, claimErr
+				}
+				request.childAttempt = claimed.attempt
+				request.childOwner = claimed.owner
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return Result{ID: request.ID, ExitCode: 1}, err
+			}
+		}
+		if request.childAttempt != 0 {
+			child, err := s.Work.child(ctx, request.ID)
+			if err != nil {
+				return Result{ID: request.ID, ExitCode: 1}, err
+			}
+			if child.Status != ChildRunning || child.attempt != request.childAttempt || child.owner != request.childOwner || request.childOwner == "" {
+				return Result{ID: request.ID, ExitCode: 1}, ErrChildOwned
+			}
+			claim = child
+			s.Work.setActiveClaim(claim)
+		}
+	}
+	result, runErr := s.executeForeground(ctx, request, deliver)
+	if claim.ID != "" {
+		finishErr := s.Work.finishClaim(claim, result, runErr)
+		s.Work.clearActiveClaim(claim.ID, claim.attempt, claim.owner)
+		if finishErr != nil {
+			result.ExitCode = 1
+			return result, finishErr
+		}
+	}
+	return result, runErr
 }
 
 func (s *Service) executeForeground(ctx context.Context, request Request, emit func(context.Context, Event) error) (Result, error) {
@@ -151,6 +203,11 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		result.ExitCode = 2
 		return result, err
 	}
+	delegationMode, err := s.activeDelegationMode(ctx, id, metadata, mode, profile)
+	if err != nil {
+		result.ExitCode = 1
+		return result, err
+	}
 	if s.Guard == nil && (requiresCapabilityGuard(mode.Tools) || requiresCapabilityGuard(profile.Tools)) {
 		result.ExitCode = 1
 		return result, errors.New("runtime mode or agent profile requires the execution capability guard")
@@ -164,8 +221,10 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 	if s.Guard != nil {
 		s.Guard.SetMode(id, mode)
 		defer s.Guard.ClearMode(id)
+		s.Guard.SetDelegationMode(id, delegationMode)
+		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration())
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration))
 			defer s.Guard.SetLegacyContext(id, false)
 		}
 		s.Guard.SetProfile(id, profile)
@@ -183,20 +242,6 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		}
 		defer unsubscribe()
 	}
-	if s.Work != nil && metadata.ParentID != "" {
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			child, e := s.Work.child(cleanup, id)
-			if e == nil {
-				if err := s.Work.finish(child, result, runErr); err != nil {
-					result.ExitCode = 1
-					runErr = err
-				}
-			}
-		}()
-	}
-
 	paths := s.currentContextPaths()
 	if len(paths) == 0 {
 		paths = metadata.ContextPaths
@@ -234,7 +279,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 	}
 	streamError, unsubscribe := s.foregroundEvents(ctx, cancel, id, metadata.SessionID, emit)
 	defer unsubscribe()
-	run, code, err := s.buildRunRequest(ctx, id, request, metadata, state, initial, mode, profile, paths, resolution)
+	run, code, err := s.buildRunRequest(ctx, id, request, metadata, state, initial, mode, profile, paths, delegationMode, resolution)
 	if err != nil {
 		result.ExitCode = code
 		return result, err
@@ -246,7 +291,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 	return s.finalizeRun(ctx, result, metadata, state.Version, response, runErr, observation, streamError)
 }
 
-func (s *Service) buildRunRequest(ctx context.Context, id string, request Request, metadata Metadata, state agent.Snapshot, initial bool, mode RuntimeMode, profile AgentProfile, paths []string, resolution *policy.ApprovalResolution) (agent.RunRequest, int, error) {
+func (s *Service) buildRunRequest(ctx context.Context, id string, request Request, metadata Metadata, state agent.Snapshot, initial bool, mode RuntimeMode, profile AgentProfile, paths []string, delegationMode delegationAccess, resolution *policy.ApprovalResolution) (agent.RunRequest, int, error) {
 	if metadata.Worker && s.Work != nil {
 		if err := s.Work.EnsurePlan(ctx, id, metadata.InitialPrompt); err != nil {
 			return agent.RunRequest{}, 1, err
@@ -269,7 +314,8 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 	builtPrompt := BuildPrompt(PromptInput{
 		WorkspaceRoot: s.Workspace, RuntimeMode: mode, AgentProfile: profile,
 		WorkspaceContext: bundle.Text, SkillCatalog: skillCatalog, SkillInstructions: skillInstructions,
-		Worker: metadata.Worker && s.Work != nil, Child: metadata.ParentID != "", Task: request.Prompt,
+		DelegationMode: delegationMode,
+		Worker:         metadata.Worker && s.Work != nil, Child: metadata.ParentID != "", Task: request.Prompt,
 	})
 	if s.SessionMemory != nil {
 		owner, err := s.contextOwner(ctx, metadata)

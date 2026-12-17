@@ -31,40 +31,45 @@ type palette struct {
 }
 
 // ANSI 256 indexes in semantic order. Named palettes follow the terminal.
-type inks struct{ accent, info, model, warning, failure, success string }
+type inks struct {
+	accent, info, model, warning, failure, success string
+	markdown                                       markdownInks
+}
+
+type markdownInks struct{ strong, code, link string }
 
 func (m model) inks() inks {
 	switch m.themeMode {
 	case "midnight":
 		if m.dark {
-			return inks{"183", "147", "189", "222", "211", "151"}
+			return inks{"183", "147", "189", "222", "211", "151", markdownInks{"218", "147", "117"}}
 		}
-		return inks{"91", "60", "54", "94", "125", "22"}
+		return inks{"91", "60", "54", "94", "125", "22", markdownInks{"89", "60", "25"}}
 	case "ocean":
 		if m.dark {
-			return inks{"80", "117", "159", "222", "210", "120"}
+			return inks{"80", "117", "159", "222", "210", "120", markdownInks{"117", "157", "111"}}
 		}
-		return inks{"23", "25", "24", "94", "124", "22"}
+		return inks{"23", "25", "24", "94", "124", "22", markdownInks{"25", "22", "24"}}
 	case "forest":
 		if m.dark {
-			return inks{"150", "115", "186", "215", "210", "121"}
+			return inks{"150", "115", "186", "215", "210", "121", markdownInks{"115", "186", "116"}}
 		}
-		return inks{"58", "23", "94", "94", "124", "22"}
+		return inks{"58", "23", "94", "94", "124", "22", markdownInks{"23", "94", "24"}}
 	case "sunset":
 		if m.dark {
-			return inks{"216", "211", "223", "221", "204", "151"}
+			return inks{"216", "211", "223", "221", "204", "151", markdownInks{"211", "114", "111"}}
 		}
-		return inks{"88", "125", "52", "94", "124", "22"}
+		return inks{"88", "125", "52", "94", "124", "22", markdownInks{"125", "22", "25"}}
 	case "mono":
 		if m.dark {
-			return inks{"253", "249", "252", "255", "251", "250"}
+			return inks{"253", "249", "252", "255", "251", "250", markdownInks{"253", "251", "249"}}
 		}
-		return inks{"235", "240", "238", "234", "236", "239"}
+		return inks{"235", "240", "238", "234", "236", "239", markdownInks{"236", "238", "240"}}
 	default:
 		if m.dark {
-			return inks{"153", "116", "187", "222", "210", "114"}
+			return inks{"153", "116", "187", "222", "210", "114", markdownInks{"116", "222", "111"}}
 		}
-		return inks{"24", "23", "58", "94", "124", "22"}
+		return inks{"24", "23", "58", "94", "124", "22", markdownInks{"23", "94", "25"}}
 	}
 }
 
@@ -103,9 +108,15 @@ func (m model) markdownStyle() glamansi.StyleConfig {
 	s.Heading.Color, s.H1.Color, s.H6.Color = &c.accent, &c.accent, &c.accent
 	s.H1.BackgroundColor = nil
 	s.HorizontalRule.Color = &muted
-	s.Link.Color, s.LinkText.Color = &c.info, &c.info
-	s.Image.Color, s.ImageText.Color = &c.info, &muted
-	s.Code.Color, s.Code.BackgroundColor = &c.model, nil
+	s.Strong.Color = &c.markdown.strong
+	// Glamour renders BlockPrefix with the parent style. Prefix uses the marker's own ink.
+	s.Item.Prefix, s.Item.BlockPrefix = s.Item.BlockPrefix, ""
+	s.Enumeration.Prefix, s.Enumeration.BlockPrefix = s.Enumeration.BlockPrefix, ""
+	s.Item.Color, s.Enumeration.Color = &c.markdown.link, &c.markdown.link
+	s.Link.Color, s.LinkText.Color = &c.markdown.link, &c.markdown.link
+	s.LinkText.Underline = s.Link.Underline
+	s.Image.Color, s.ImageText.Color = &c.markdown.link, &muted
+	s.Code.Color, s.Code.BackgroundColor = &c.markdown.code, nil
 	s.CodeBlock.Color = &text
 	// Glamour registers inline Chroma definitions under one process-wide name.
 	// Named styles allow the next render to switch palettes safely.

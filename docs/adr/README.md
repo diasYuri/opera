@@ -20,3 +20,4 @@ mean its future execution capability is already implemented.
 13. [Backstage da sessão e compactação por camadas](013-session-context-compaction.md)
 14. [Verificação e atualização explícita de versões](014-version-management.md)
 15. [Sessões de navegador isoladas por agente](015-browser-session-ownership.md)
+16. [Delegação local e supervisão por padrão](016-delegation.md)

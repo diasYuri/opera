@@ -40,7 +40,7 @@ func TestLibretoThemeContrast(t *testing.T) {
 					t.Errorf("%s ANSI %s on %s: %.2f", mode, fg, bg, ratio)
 				}
 			}
-			for _, ink := range []string{c.accent, c.info, c.model, c.warning, c.failure, c.success, muted} {
+			for _, ink := range []string{c.accent, c.info, c.model, c.warning, c.failure, c.success, c.markdown.strong, c.markdown.code, c.markdown.link, muted} {
 				check(ink, base)
 			}
 			check(body, bubble)
@@ -92,5 +92,35 @@ func TestPreviewThemeWithoutChangingSession(t *testing.T) {
 	m = next.(model)
 	if m.themeMode != "system" || !m.composer.editor.Focused() || m.composer.editor.Value() != "draft" {
 		t.Fatal("preview changed session")
+	}
+}
+
+func TestMarkdownPalette(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	if err := os.Unsetenv("NO_COLOR"); err != nil {
+		t.Fatal(err)
+	}
+	const sample = "## Título\n\n- **Resumo** texto `main.go` [plano](https://example.org)\n\n1. texto"
+	for _, mode := range []string{"system", "midnight", "ocean", "forest", "sunset", "mono"} {
+		for _, dark := range []bool{true, false} {
+			m := model{width: 100, themeMode: mode, dark: dark}
+			c := m.inks()
+			got := m.renderMarkdown(sample)
+			for _, want := range []string{
+				c.accent + ";1mTítulo", c.markdown.strong + ";1mResumo", c.markdown.code + "m\u00a0main.go",
+				c.markdown.link + ";4;1mplano", c.markdown.link + "m• ", c.markdown.link + "m. ",
+			} {
+				if !strings.Contains(got, "\x1b[38;5;"+want) {
+					t.Errorf("%s dark=%t missing %q in %q", mode, dark, want, got)
+				}
+			}
+			if !strings.Contains(got, "\x1b[m texto ") {
+				t.Errorf("body inherited styling: %q", got)
+			}
+		}
+	}
+	t.Setenv("NO_COLOR", "")
+	if got := (model{width: 100, themeMode: "sunset"}).renderMarkdown(sample); strings.Contains(got, "\x1b[") || !strings.Contains(got, "Resumo") {
+		t.Fatalf("unformatted Markdown: %q", got)
 	}
 }

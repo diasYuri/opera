@@ -25,7 +25,7 @@ without local replacement. Opera remains a foreground CLI.
   persisted task objective; public Y task tools refine/start/complete the plan.
   The completion hook prevents open tasks from being silently discarded.
 - `subagent_spawn/list/wait/cancel` are Opera application orchestration tools over
-  the same service and public runner, using public Y child record types. Children
+  the same service and public runner, using the Opera child codec with legacy JSON support. Children
   have stable IDs, task association, parentage, depth, status and result records.
   The Opera scheduler deliberately owns admission/approvals rather than invoking
   an alternate agent loop. No Y agent loop is copied.
@@ -114,3 +114,24 @@ are not an operating-system sandbox. Token reservations are conservative resourc
 bounds, not final token/cost accounting. Provider summaries can lose nuance; exact
 pre-compaction messages and provenance remain archived. Daemon, remote workers,
 automatic worktrees and Opera publication remain outside this delivery.
+
+## Local delegation and recovery
+
+Run the offline scenarios with the pinned toolchain.
+
+```sh
+GOWORK=off CGO_ENABLED=0 go test -tags feature_lsp,feature_wasm_ext ./internal/core -run 'TestSubagentIntegration|TestLegacyDelegationFixture' -v -count=1
+```
+
+The scripted integration interrupts A after B posts a private finding. A resumes
+with the same history. The parent rejects evidence from the first attempt and
+reviews the recovered result. B runs once and C starts once after both reviews.
+The separate process-lock test kills a helper holding an actual OS lock.
+Pending operations and completed checkpoints are tested with prepared records.
+
+In one local synthetic run with 35 ms of provider delay per assignment, serial
+execution took 129 ms and four calls (34,377 estimated tokens). Planned execution
+took 145 ms and eight calls (70,973 estimated tokens). A and B overlapped for
+36 ms. Their assignment span fell from 77 to 36 ms, but coordination increased
+total time. These estimates include synthetic outputs. They do not measure
+billable usage or predict latency with a live provider. Short tasks can stay local with the default scheduler.

@@ -2,31 +2,24 @@ package execution
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/diasYuri/y/pkg/agent"
-	"github.com/diasYuri/y/pkg/ai"
-	"github.com/diasYuri/y/pkg/extensions/subagents"
-	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
-	"github.com/diasYuri/y/pkg/providers"
+	"os"
 	"sort"
 	"strings"
 	"sync"
-	"time"
+
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
+	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
+	"github.com/diasYuri/y/pkg/providers"
 )
 
 var ErrChildrenPending = errors.New("child executions require explicit approval or recovery")
 
-type Child struct {
-	ExplicitCancel bool   `json:"explicit_cancel,omitempty"`
-	TaskID         string `json:"task_id,omitempty"`
-	subagents.Record
-	Outcome Result `json:"outcome"`
-}
 type childJob struct {
 	reacquire func(context.Context) error
 	done      chan struct{}
@@ -35,17 +28,23 @@ type childJob struct {
 	err       error
 }
 type Work struct {
-	MaxBudget               int64
-	budget                  map[string]int64
-	Store                   Records
-	Service                 *Service
+	MaxBudget int64
+	budget    map[string]int64
+	Store     Records
+	Service   *Service
+
 	MaxConcurrent, MaxDepth int
 	mu                      sync.Mutex
 	taskMu                  sync.Mutex
+	effectMu                sync.Mutex
+	activeEffects           []*effectWaiter
+	waitingEffects          []*effectWaiter
 	jobs                    map[string]*childJob
-	slots                   chan struct{}
-	closed                  bool
-	wg                      sync.WaitGroup
+	activeClaims            map[string]Child
+
+	slots  chan struct{}
+	closed bool
+	wg     sync.WaitGroup
 }
 
 func NewWork(store Records, max, depth int) *Work {
@@ -85,24 +84,6 @@ func (w *Work) Children(ctx context.Context, parent string) ([]Child, error) {
 			out = append(out, child)
 		}
 	}
-	for i := range out {
-		if out[i].Status == subagents.StatusQueued || out[i].Status == subagents.StatusRunning {
-			w.mu.Lock()
-			job := w.jobs[out[i].ID]
-			active := false
-			if job != nil {
-				select {
-				case <-job.done:
-				default:
-					active = true
-				}
-			}
-			w.mu.Unlock()
-			if !active {
-				out[i].Status = subagents.Status("interrupted")
-			}
-		}
-	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
 			return out[i].ID < out[j].ID
@@ -121,6 +102,13 @@ func (w *Work) child(ctx context.Context, id string) (Child, error) {
 	return child, err
 }
 func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (Child, error) {
+	return w.SpawnIdempotent(ctx, parent, name, prompt, taskID, "")
+}
+
+// SpawnIdempotent records an assignment before dispatch. Repeating the same
+// parent/key and payload returns the original child; reusing the key for a
+// different payload is an error.
+func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID, idempotencyKey string) (Child, error) {
 	if prompt == "" {
 		return Child{}, errors.New("child prompt is required")
 	}
@@ -132,13 +120,6 @@ func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (
 	}
 	if depth > w.MaxDepth {
 		return Child{}, errors.New("subagent depth limit exceeded")
-	}
-	children, err := w.Children(ctx, parent)
-	if err != nil {
-		return Child{}, err
-	}
-	if len(children) >= 64 {
-		return Child{}, errors.New("parent child limit exceeded (64)")
 	}
 	metadata, err := w.Service.Metadata(ctx, parent)
 	if err != nil {
@@ -162,30 +143,57 @@ func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (
 			return Child{}, errors.New("task does not belong to parent")
 		}
 	}
-	child := Child{TaskID: taskID, Record: subagents.Record{ID: rand.Text(), ParentID: parent, Name: name, Depth: depth, Mode: subagents.ModeDurable, Status: subagents.StatusQueued, CreatedAt: time.Now().UTC(), Request: subagents.SpawnRequest{ParentID: parent, Prompt: prompt}}}
-	m := metadata
-	m.TaskID = taskID
-	m.ParentID = parent
-	m.Pending = nil
-	m.InitialPrompt = prompt
-	m.Worker = false
-	m.Origin = ""
-	m.OriginVersion = 0
-	if err := w.Service.saveMetadata(ctx, child.ID, m); err != nil {
+	existingAdmission := false
+	if idempotencyKey != "" {
+		_, err := w.child(ctx, childIDForAdmission(parent, idempotencyKey))
+		switch {
+		case err == nil:
+			existingAdmission = true
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return Child{}, err
+		}
+	}
+	if !existingAdmission {
+		children, err := w.Children(ctx, parent)
+		if err != nil {
+			return Child{}, err
+		}
+		if len(children) >= 64 {
+			return Child{}, errors.New("parent child limit exceeded (64)")
+		}
+	}
+	child, _, err := w.admitChild(ctx, parent, name, prompt, taskID, depth, idempotencyKey)
+	if err != nil {
 		return Child{}, err
 	}
-	if err := w.Store.Put(ctx, "children", child.ID, child); err != nil {
-		return Child{}, err
+	_, metadataErr := w.Service.Metadata(ctx, child.ID)
+	if errors.Is(metadataErr, os.ErrNotExist) {
+		m := metadata
+		m.TaskID = taskID
+		m.ParentID = parent
+		m.Pending = nil
+		m.InitialPrompt = prompt
+		m.Worker = false
+		m.Origin = ""
+		m.OriginVersion = 0
+		if err := w.Service.saveMetadata(ctx, child.ID, m); err != nil {
+			return child, err
+		}
+	} else if metadataErr != nil {
+		return child, metadataErr
 	}
-	if err := w.launch(ctx, child, false); err != nil {
-		return child, err
+	if child.Status == ChildQueued {
+		if err := w.launch(ctx, child, false); err != nil && !errors.Is(err, ErrChildOwned) {
+			return child, err
+		}
 	}
-	return child, nil
+	return w.child(ctx, child.ID)
 }
 func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
 		return errors.New("worker scope is closed")
 	}
 	queued := 0
@@ -197,26 +205,92 @@ func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 		}
 	}
 	if queued >= w.MaxConcurrent*16 {
+		w.mu.Unlock()
 		return errors.New("subagent queue is full")
 	}
 	if _, ok := w.jobs[child.ID]; ok {
+		w.mu.Unlock()
 		return nil
+	}
+	w.mu.Unlock()
+	current, err := w.child(parent, child.ID)
+	if err != nil {
+		return err
+	}
+	if current.Status == ChildRunning {
+		return fmt.Errorf("%w: running child requires stopped-process reconciliation", ErrChildOwned)
+	}
+	reconciling := current.Status == ChildInterrupted
+	lockRelease, locked, err := w.tryChildProcessLock(parent, child.ID)
+	if err != nil {
+		return fmt.Errorf("acquire child process lock: %w", err)
+	}
+	if !locked {
+		if w.hasChildProcessLocker() {
+			return ErrChildOwned
+		}
+		lockRelease = func() {}
+	}
+	claimed, err := w.claimChild(parent, child.ID)
+	if err != nil {
+		lockRelease()
+		return err
+	}
+	child = claimed
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = w.finishClaim(child, Result{ID: child.ID, State: "canceled", ExitCode: 130}, context.Canceled)
+		lockRelease()
+		return errors.New("worker scope is closed")
+	}
+	if _, ok := w.jobs[child.ID]; ok {
+		w.mu.Unlock()
+		lockRelease()
+		return ErrChildOwned
+	}
+	w.mu.Unlock()
+	if reconciling {
+		completed, reconcileErr := w.reconcileStoppedChild(parent, child)
+		if completed || reconcileErr != nil {
+			lockRelease()
+			return reconcileErr
+		}
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = w.finishClaim(child, Result{ID: child.ID, State: "canceled", ExitCode: 130}, context.Canceled)
+		lockRelease()
+		return errors.New("worker scope is closed")
+	}
+	if _, ok := w.jobs[child.ID]; ok {
+		w.mu.Unlock()
+		lockRelease()
+		return ErrChildOwned
 	}
 	ctx, cancel := context.WithCancel(parent)
 	job := &childJob{done: make(chan struct{}), cancel: cancel}
 	w.jobs[child.ID] = job
+	if w.activeClaims == nil {
+		w.activeClaims = make(map[string]Child)
+	}
+	w.activeClaims[child.ID] = child
 	w.wg.Add(1)
+	w.mu.Unlock()
 	go func() {
 		defer w.wg.Done()
 		defer close(job.done)
 		defer cancel()
+		defer lockRelease()
 		select {
 		case w.slots <- struct{}{}:
 		case <-ctx.Done():
 			job.err = ctx.Err()
-			if err := w.finish(child, Result{ID: child.ID, State: "canceled", ExitCode: 130}, job.err); err != nil {
+			if err := w.finishClaim(child, Result{ID: child.ID, State: "canceled", ExitCode: 130}, job.err); err != nil {
 				job.err = err
 			}
+			w.clearActiveClaim(child.ID, child.attempt, child.owner)
 			return
 		}
 		var slotMu sync.Mutex
@@ -247,63 +321,66 @@ func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 		}
 		w.mu.Unlock()
 		defer release()
-		child.Status = subagents.StatusRunning
-		child.StartedAt = time.Now().UTC()
-		if err := w.Store.Put(ctx, "children", child.ID, child); err != nil {
-			job.err = err
-			return
-		}
-		req := Request{ID: child.ID, ParentID: child.ParentID}
+		req := Request{ID: child.ID, ParentID: child.ParentID, childAttempt: child.attempt, childOwner: child.owner}
 		if !resume {
 			req.newRun = true
 			req.Prompt = child.Request.Prompt
 			req.SessionID = ""
 		}
-		result, err := w.Service.Execute(ctx, req, nil)
+		_, err := w.Service.Execute(ctx, req, nil)
 		job.err = err
-		if saveErr := w.finish(child, result, err); saveErr != nil {
-			job.err = saveErr
-		}
 	}()
 	return nil
-}
-func (w *Work) finish(child Child, result Result, err error) error {
-	if current, e := w.child(context.Background(), child.ID); e == nil {
-		child.ExplicitCancel = current.ExplicitCancel
-	}
-	child.Outcome = result
-	child.FinishedAt = time.Now().UTC()
-	switch result.ExitCode {
-	case 0:
-		child.Status = subagents.StatusCompleted
-	case 3:
-		child.Status = subagents.StatusWaitingApproval
-	case 130:
-		child.Status = subagents.StatusCanceled
-	default:
-		child.Status = subagents.StatusFailed
-	}
-	if err != nil {
-		child.Error = err.Error()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return w.Store.Put(ctx, "children", child.ID, child)
 }
 
 // Waiting yields a child worker slot, preventing nested wait deadlocks.
 func (w *Work) Wait(ctx context.Context, id string) error {
-	w.mu.Lock()
-	job := w.jobs[id]
-	w.mu.Unlock()
-	if job == nil {
-		return nil
-	}
-	select {
-	case <-job.done:
-		return job.err
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		w.mu.Lock()
+		job := w.jobs[id]
+		w.mu.Unlock()
+		if job != nil {
+			select {
+			case <-job.done:
+				w.mu.Lock()
+				if w.jobs[id] == job {
+					delete(w.jobs, id)
+				}
+				w.mu.Unlock()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		child, err := w.child(ctx, id)
+		if err != nil {
+			return err
+		}
+		switch child.Status {
+		case ChildCompleted, ChildFailed, ChildCanceled, ChildWaitingApproval:
+			if job != nil {
+				return job.err
+			}
+			return nil
+		case ChildInterrupted, ChildQueued, ChildRunning:
+			if err := w.Recover(ctx, child.ParentID); err != nil {
+				return err
+			}
+			w.mu.Lock()
+			next := w.jobs[id]
+			w.mu.Unlock()
+			if next == nil {
+				current, err := w.child(ctx, id)
+				if err != nil {
+					return err
+				}
+				if current.Status == ChildCompleted || current.Status == ChildFailed || current.Status == ChildCanceled || current.Status == ChildWaitingApproval {
+					return nil
+				}
+				return ErrChildOwned
+			}
+		default:
+			return fmt.Errorf("unknown child status %q", child.Status)
+		}
 	}
 }
 func (w *Work) WaitChildren(ctx context.Context, parent string) error {
@@ -326,14 +403,24 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		if err != nil {
 			return err
 		}
+		if current.Status == ChildRunning && errors.Is(waitErr, ErrChildOwned) {
+			return ErrChildrenPending
+		}
+		pending, err := w.pendingChildOperation(ctx, child.ID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return w.pendingChildRecoveryResult(ctx, current)
+		}
 		if current.Outcome.ExitCode == 4 {
 			return agent.ErrOperationInDoubt
 		}
-		if current.Status == subagents.StatusCanceled && current.ExplicitCancel {
+		if current.Status == ChildCanceled && current.ExplicitCancel {
 			continue
 		}
-		if current.Status != subagents.StatusCompleted {
-			if waitErr != nil && current.Status == subagents.StatusRunning {
+		if current.Status != ChildCompleted {
+			if waitErr != nil && current.Status == ChildRunning {
 				return waitErr
 			}
 			return ErrChildrenPending
@@ -350,20 +437,86 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 		if child.Depth > w.MaxDepth {
 			return errors.New("persisted child exceeds current depth limit")
 		}
-		if child.ExplicitCancel || child.Status == subagents.StatusCompleted || child.Status == subagents.StatusWaitingApproval {
+		if child.Status != ChildRunning {
+			pending, err := w.pendingChildOperation(ctx, child.ID)
+			if err != nil {
+				return fmt.Errorf("inspect child operation before recovery: %w", err)
+			}
+			if pending {
+				return w.pendingChildRecoveryResult(ctx, child)
+			}
+		}
+		if child.Outcome.ExitCode == 4 {
+			return agent.ErrOperationInDoubt
+		}
+		if child.ExplicitCancel || child.Status == ChildCompleted || child.Status == ChildWaitingApproval || child.Status == ChildFailed || child.Status == ChildCanceled {
 			continue
 		}
 		w.mu.Lock()
 		old := w.jobs[child.ID]
+		active := false
 		if old != nil {
 			select {
 			case <-old.done:
 				delete(w.jobs, child.ID)
 			default:
+				active = true
 			}
 		}
 		w.mu.Unlock()
-		if err := w.launch(ctx, child, true); err != nil {
+		if active {
+			continue
+		}
+		if child.Status == ChildRunning {
+			lockRelease, locked, lockErr := w.tryChildProcessLock(ctx, child.ID)
+			if lockErr != nil {
+				return fmt.Errorf("acquire child process lock during recovery: %w", lockErr)
+			}
+			if !locked {
+				if !w.hasChildProcessLocker() {
+					return errors.New("safe child recovery requires a process-lock-capable persistence adapter")
+				}
+				continue
+			}
+			completed, reconcileErr := w.reconcileStoppedChild(ctx, child)
+			if completed || reconcileErr != nil {
+				lockRelease()
+				if errors.Is(reconcileErr, agent.ErrOperationInDoubt) {
+					return reconcileErr
+				}
+				if reconcileErr != nil {
+					return reconcileErr
+				}
+				continue
+			}
+			child, err = w.markStoppedInterrupted(ctx, child)
+			lockRelease()
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					continue
+				}
+				return err
+			}
+			if child.Status == ChildFailed {
+				continue
+			}
+		}
+		if child.Status == ChildInterrupted {
+			child, err = w.ensureRetryScheduled(ctx, child)
+			if err != nil {
+				return err
+			}
+			if child.Status == ChildFailed {
+				continue
+			}
+			if err := w.waitForRetry(ctx, child); err != nil {
+				return err
+			}
+		}
+		if err := w.launch(ctx, child, child.Status != ChildQueued); err != nil {
+			if errors.Is(err, ErrChildOwned) {
+				continue
+			}
 			return err
 		}
 	}
@@ -410,7 +563,12 @@ func (w *Work) AgentOption() agent.Option {
 		},
 			BeforeComplete: func(ctx context.Context, _ agent.RunResult) (agent.CompletionDecision, error) {
 				id := a.Snapshot().RunID
-				if err := w.WaitChildren(ctx, id); err != nil {
+				if mode := w.delegationModeForRun(id); mode == delegationPlanned {
+					decision, err := w.beforeDelegationComplete(ctx, a, id)
+					if err != nil || decision == agent.CompletionContinue {
+						return decision, err
+					}
+				} else if err := w.WaitChildren(ctx, id); err != nil {
 					return agent.CompletionAllow, err
 				}
 				snap, err := w.Tasks(ctx, id)
@@ -537,13 +695,28 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 		Checkpoint uint64
 		Text       string
 	}
+	// Superseded output stays inspectable but must not re-enter the final synthesis.
+	plan, err := w.GetDelegationPlan(ctx, id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return agent.CompletionAllow, err
+	}
+	rejected := make(map[string]bool, len(plan.RejectedHistory))
+	for _, node := range plan.RejectedHistory {
+		rejected[node.ChildID] = true
+	}
 	items := []evidence{}
 	for _, child := range children {
+		if rejected[child.ID] {
+			continue
+		}
 		text := child.Outcome.Text
 		if len(text) > 16384 {
 			text = text[:16384] + " [truncated; inspect child session]"
 		}
 		items = append(items, evidence{Status: string(child.Status), Error: child.Error, ID: child.ID, Checkpoint: child.Outcome.Checkpoint, Text: text})
+	}
+	if len(items) == 0 {
+		return agent.CompletionAllow, nil
 	}
 	raw, err := json.Marshal(items)
 	if err != nil {

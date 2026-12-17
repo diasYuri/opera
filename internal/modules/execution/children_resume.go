@@ -2,7 +2,9 @@ package execution
 
 import (
 	"context"
-	"github.com/diasYuri/y/pkg/extensions/subagents"
+	"errors"
+
+	"github.com/diasYuri/y/pkg/agent"
 )
 
 func (s *Service) resumeChildren(ctx context.Context, id string, request Request) (Result, bool, error) {
@@ -14,7 +16,7 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 		return Result{}, false, nil
 	}
 	for _, child := range children {
-		if child.Status == subagents.StatusCompleted {
+		if child.Status == ChildCompleted {
 			continue
 		}
 		if child.Outcome.Approval != nil {
@@ -31,11 +33,6 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 			}
 			if outcome.ExitCode != 0 {
 				return Result{ID: id, State: "waiting_children", ExitCode: outcome.ExitCode, Approval: outcome.Approval}, true, nil
-			}
-			child.Outcome = outcome
-			child.Status = subagents.StatusCompleted
-			if err := s.Work.finish(child, outcome, nil); err != nil {
-				return Result{ID: id, ExitCode: 1}, true, err
 			}
 			// A child approval never authorizes an operation in the parent.
 			request.Approve = ""
@@ -70,7 +67,12 @@ func (s *Service) recoverChildRuns(ctx context.Context, id string, request *Requ
 		request.Deny = ""
 	}
 	if err := s.Work.Recover(ctx, id); err != nil {
-		result.ExitCode = 1
+		if errors.Is(err, agent.ErrOperationInDoubt) {
+			result.State = "in_doubt"
+			result.ExitCode = 4
+		} else {
+			result.ExitCode = 1
+		}
 		return result, true, err
 	}
 	return Result{}, false, nil

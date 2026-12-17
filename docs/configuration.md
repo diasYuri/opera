@@ -194,6 +194,10 @@ F2 adds `thinking` (`off` by default; `OPERA_THINKING`/`--thinking`) and enforce
 session-local; use user settings or flags for persistent defaults. `--attach` may
 repeat; `context`/`/context` show the loaded instruction and attachment sources.
 
+New runs include delegation by default, subject to the runtime mode, agent
+profile and limits below. The agent can keep work local when splitting it adds
+little value. See [delegation and recovery](operations.md#delegation-and-recovery).
+
 F3 enforces `agents.max_concurrent` (default 4), `agents.max_depth` (default 1)
 and `limits.worker_tokens` (default 0, unlimited). Set a positive value to cap
 the durable shared reservation ledger across a parent and descendants: each

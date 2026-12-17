@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/policy"
@@ -38,7 +39,11 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 		}
 		value = rows
 	case "events":
-		rows := []agent.EventEnvelope{}
+		type inspectedEvent struct {
+			agent.EventEnvelope
+			Supervision *SupervisionSnapshot `json:"supervision,omitempty"`
+		}
+		rows := []any{}
 		for _, event := range view.Events {
 			if event.Sequence <= filter.After {
 				continue
@@ -65,7 +70,16 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 					continue
 				}
 			}
-			rows = append(rows, event)
+			safeEvent, names := safeEventEnvelope(event)
+			if safeEvent.Type == "tool_completed" && isSupervisionMutation(names) && s.Work != nil {
+				snapshot, err := s.Work.Supervision(ctx, safeEvent.RunID)
+				if err != nil {
+					return nil, err
+				}
+				rows = append(rows, inspectedEvent{EventEnvelope: safeEvent, Supervision: &snapshot})
+			} else {
+				rows = append(rows, safeEvent)
+			}
 			if len(rows) == filter.Limit {
 				break
 			}
@@ -77,12 +91,21 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 			if uint64(i) < filter.After || filter.Tool != "" && op.ToolName != filter.Tool || filter.ID != "" && op.IdempotencyKey != filter.ID && op.ToolCallID != filter.ID {
 				continue
 			}
-			rows = append(rows, op)
+			rows = append(rows, safeOperationRecord(op))
 			if len(rows) == filter.Limit {
 				break
 			}
 		}
 		value = rows
+	case "supervision", "plan":
+		if s.Work == nil {
+			value = SupervisionSnapshot{RunID: run, Assignments: []SupervisionAssignment{}}
+			break
+		}
+		value, err = s.Work.Supervision(ctx, run)
+		if err != nil {
+			return nil, err
+		}
 	case "output":
 		if filter.ID == "" {
 			return nil, errors.New("output inspection requires --operation-id <tool-call-id>")
@@ -92,6 +115,12 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 			return nil, err
 		}
 		value = doc.Data
+		for _, operation := range view.Operations {
+			if operation.ToolCallID == filter.ID && strings.HasPrefix(operation.ToolName, "subagent_") {
+				value = map[string]string{"tool_name": operation.ToolName, "state": "redacted"}
+				break
+			}
+		}
 	default:
 		return nil, errors.New("unknown inspection record kind")
 	}

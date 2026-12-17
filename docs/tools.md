@@ -20,7 +20,7 @@ without invoking them. `/tools` inspects the live registry. `tools call <name>
 | Git | git_status, git_diff, git_log, git_show, git_blame | Requires Git; workspace-shared effects still need policy |
 | Search | search_text, search_ast, outline, find_files | rg fallback; ast-grep optional and never auto-installed |
 | Semantic navigation | definition, references, hover, symbols, callers/callees | Scoped lazy LSP; external server/capabilities required |
-| Tasks/children | task_create/refine/start/complete/list, subagent_spawn/list/wait/cancel | Persisted IDs, process-owned children and shared reservation/write limits |
+| Tasks/children | task_create/refine/start/complete/list, subagent_spawn/list/wait/cancel/plan/review/post/read | Persisted IDs, process-owned children and shared reservation/write limits |
 | Agent skills | skill_catalog/load/resource | Read-only access to the pinned catalog, including the bundled Opera guide |
 | MCP | namespaced tools/resources/templates/prompts | Explicit activation/credential references, scoped clients, conservative policy |
 | Memory | memory.search/read/list/save/forget | Workspace-isolated durable store; explicit write/forget intent |
@@ -39,3 +39,31 @@ with a persisted root task. Children share the workspace, so concurrent edits
 need separate file scopes and a parent responsible for integration. Resume
 reuses task and child IDs. Plan mode and the reviewer inspect and report
 without task mutations or delegation.
+
+## Delegation tools
+
+The default work pack includes planning, review and messaging alongside the
+four child lifecycle tools. `subagent_plan` records a decision to work locally
+or a dependency graph. The scheduler starts independent
+assignments after validating the graph and workspace scopes. A parent reviews
+each delivery with `subagent_review` using `node_id`, `decision`, `evidence` and
+`attempt` (defaults to 1). An acceptance unlocks dependent work. Rejection
+requires a reason. Submit a revised graph with one fresh ID per rejected node,
+the same `task_id` and updated dependencies. Keep other committed nodes intact.
+The parent can take over by setting `owner` to `parent`. Prior results remain
+available for inspection in the session. Use `subagent_list` to inspect the current attempt before reviewing a recovered run.
+
+For independent read-only worktree reviews set `read_scope` to `["."]` and
+omit `write_scope`. A directory prefix such as `internal` or `internal/**`
+covers the directory and its descendants. File patterns such as
+`docs/validation-*.md` match individual `read_file` requests. For a narrower
+Git review use `git_diff` or `git_log` with literal `paths` relative to `cwd`.
+Unfiltered reads and `git_status` require root access even from a subdirectory.
+
+`subagent_post` publishes a finding, decision, blocker or question.
+Omit `to` for a tree-wide post or specify a member run ID for private delivery.
+`subagent_read` returns up to 32 visible messages. Pass the returned cursor on
+the next read to acknowledge that page. Notices appear on the next active request.
+Posting never starts a turn, approves operations or changes task status.
+The host checks permissions for each member. Direct database writers remain
+trusted. Messages are limited to 4 KiB each and the tree to 1 MiB.

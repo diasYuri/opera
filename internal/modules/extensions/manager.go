@@ -27,6 +27,7 @@ import (
 type SecretLookup func(context.Context, string) (string, error)
 type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
+	PreDelegationView func(context.Context, string, string) bool
 	LegacyContextView func(context.Context, string, string) bool
 	Host              *extensionhost.Host
 	Registry          *tools.Registry
@@ -289,6 +290,26 @@ func (m *Manager) ToolGeneration() string {
 	return m.toolGenerationLocked(m.Registry.List())
 }
 
+// PreDelegationGeneration retains every other descriptor and the extension digest.
+func (m *Manager) PreDelegationGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preDelegationLocked(m.Registry.List())
+}
+
+func (m *Manager) preDelegationLocked(descriptors []tools.ToolDescriptor) string {
+	if m.PreDelegationView == nil {
+		return ""
+	}
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return execution.IsDelegationExtensionTool(tool.Name)
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
 // LegacyToolGeneration recognizes checkpoints created before the session context
 // tool existed. All other descriptors and extension configuration remain pinned.
 func (m *Manager) LegacyToolGeneration() string {
@@ -297,12 +318,28 @@ func (m *Manager) LegacyToolGeneration() string {
 	return m.legacyToolGenerationLocked(m.Registry.List())
 }
 
+// WithoutContextGeneration covers installations that omit only the session context pack.
+func (m *Manager) WithoutContextGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.withoutContextLocked(m.Registry.List())
+}
+func (m *Manager) withoutContextLocked(descriptors []tools.ToolDescriptor) string {
+	if m.LegacyContextView == nil {
+		return ""
+	}
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool { return tool.Name == execution.SessionContextNote })
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
 func (m *Manager) legacyToolGenerationLocked(descriptors []tools.ToolDescriptor) string {
 	if m.LegacyContextView == nil {
 		return ""
 	}
 	legacy := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == execution.SessionContextNote
+		return tool.Name == execution.SessionContextNote || execution.IsDelegationExtensionTool(tool.Name)
 	})
 	if len(legacy) == len(descriptors) {
 		return ""
@@ -427,8 +464,12 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	identity, _ := agent.RuntimeIdentityFromContext(ctx)
 	descriptors := view.Tools().List()
 	generation := m.toolGenerationLocked(descriptors)
-	if legacy := m.legacyToolGenerationLocked(descriptors); legacy != "" && identity.RunID != "" && m.LegacyContextView(ctx, identity.RunID, legacy) {
+	if previous := m.preDelegationLocked(descriptors); previous != "" && identity.RunID != "" && m.PreDelegationView(ctx, identity.RunID, previous) {
+		generation = previous
+	} else if legacy := m.legacyToolGenerationLocked(descriptors); legacy != "" && identity.RunID != "" && m.LegacyContextView(ctx, identity.RunID, legacy) {
 		generation = legacy
+	} else if previous := m.withoutContextLocked(descriptors); previous != "" && identity.RunID != "" && m.LegacyContextView(ctx, identity.RunID, previous) {
+		generation = previous
 	}
 	info.ID = "opera:" + identity.RunID + ":" + generation
 	wrapped, err := agent.NewRuntimeView(info, view.Tools(), view.ContextResolver(), view.Hooks(), view.Close)

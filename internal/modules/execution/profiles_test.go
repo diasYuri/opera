@@ -92,9 +92,9 @@ func TestBuildPromptFollowsExecutionRoleAndToolAccess(t *testing.T) {
 		child   bool
 		want    string
 	}{
-		{"coding", defaultMode, defaultProfile, false, false, "exploration,delivery,tasks,delegation"},
-		{"worker", defaultMode, defaultProfile, true, false, "exploration,delivery,tasks,worker,delegation"},
-		{"child", defaultMode, defaultProfile, false, true, "exploration,delivery,tasks,child"},
+		{"coding", defaultMode, defaultProfile, false, false, "exploration,delivery,tasks,delegation-plan"},
+		{"worker", defaultMode, defaultProfile, true, false, "exploration,delivery,tasks,worker,delegation-plan"},
+		{"child", defaultMode, defaultProfile, false, true, "exploration,delivery,tasks,child,delegation-plan"},
 		{"planning", planMode, defaultProfile, false, false, "exploration,planning"},
 		{"review", defaultMode, reviewer, false, false, "exploration,review"},
 	} {

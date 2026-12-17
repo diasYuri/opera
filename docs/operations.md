@@ -83,3 +83,17 @@ require a new scope. See [extension limits](extensions.md).
 
 The snapshot harness-version field is a stable checkpoint compatibility ID, not
 the current SDK release. `doctor` and package build metadata report the pinned SDK.
+
+## Delegation and recovery
+
+New chat, run and worker executions use the same delegation scheduler.
+Inspect assignments with `opera sessions supervision <run-id>` or `/agents`.
+Resuming an older checkpoint preserves the tools available when it was written.
+Keep the original build and configuration available if a generation mismatch
+prevents recovery.
+
+Recover a stopped process with `opera resume <root-run-id>`. A live owner keeps
+the lock. Do not delete lock files. Recoverable interruptions can retry twice
+with persisted delays near 1 and 4 seconds. Explicit cancellation stops retries.
+Exit 3 requires a decision for the requesting operation. Exit 4 requires
+reconciliation of an uncertain effect before resuming. See [ADR 016](adr/016-delegation.md).

@@ -1,0 +1,453 @@
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/diasYuri/y/pkg/agent"
+)
+
+// SupervisionSnapshot is a presentation-safe view of a run's delegation plan.
+// It deliberately excludes objectives, prompts, messages, review text, tokens,
+// and process ownership data.
+type SupervisionSnapshot struct {
+	RunID       string                  `json:"run_id"`
+	Plan        *SupervisionPlan        `json:"plan,omitempty"`
+	Assignments []SupervisionAssignment `json:"assignments"`
+}
+
+type SupervisionPlan struct {
+	Decision   string `json:"decision"`
+	Reason     string `json:"reason"`
+	Revision   uint64 `json:"revision"`
+	State      string `json:"state"`
+	NextAction string `json:"next_action"`
+}
+
+type SupervisionAssignment struct {
+	Elapsed    *time.Duration     `json:"-"` // Local display only. Keep the supervision wire format stable.
+	NodeID     string             `json:"node_id,omitempty"`
+	RunID      string             `json:"run_id,omitempty"`
+	State      string             `json:"state"`
+	Reason     string             `json:"reason"`
+	Attempt    uint64             `json:"attempt"`
+	Evidence   EvidenceProjection `json:"evidence"`
+	NextAction string             `json:"next_action"`
+	RetryAt    *time.Time         `json:"retry_at,omitempty"`
+	Legacy     bool               `json:"legacy,omitempty"`
+}
+
+type EvidenceProjection struct {
+	Available  bool   `json:"available"`
+	Kind       string `json:"kind,omitempty"`
+	Checkpoint uint64 `json:"checkpoint,omitempty"`
+}
+
+// Supervision returns only state and operational guidance. It is read-only and
+// does not reconcile, resume, migrate, or activate a provider.
+func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnapshot, error) {
+	view := SupervisionSnapshot{RunID: parent, Assignments: []SupervisionAssignment{}}
+	if w == nil || w.Store == nil {
+		return view, nil
+	}
+	plan, planErr := w.GetDelegationPlan(ctx, parent)
+	if planErr != nil && !errors.Is(planErr, sql.ErrNoRows) {
+		return view, planErr
+	}
+	children, err := w.Children(ctx, parent)
+	if err != nil {
+		return view, err
+	}
+	byID := make(map[string]Child, len(children))
+	for _, child := range children {
+		byID[child.ID] = child
+	}
+	now := time.Now().UTC()
+	usedChildren := make(map[string]bool, len(children))
+	if planErr == nil {
+		view.Plan = &SupervisionPlan{
+			Decision: safePlanDecision(plan.Decision),
+			Reason:   safePlanReason(plan.Decision),
+			Revision: plan.Revision,
+		}
+		for _, node := range plan.Nodes {
+			child, hasChild := byID[node.ChildID]
+			if hasChild {
+				usedChildren[child.ID] = true
+			}
+			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), now)
+			view.Assignments = append(view.Assignments, assignment)
+		}
+		view.Plan.State, view.Plan.NextAction = projectPlanState(plan.Decision, view.Assignments)
+	}
+	for _, child := range children {
+		if usedChildren[child.ID] {
+			continue
+		}
+		view.Assignments = append(view.Assignments, projectLegacyChild(child, now))
+	}
+	return view, nil
+}
+
+func safePlanDecision(decision string) string {
+	switch decision {
+	case "local", "delegate":
+		return decision
+	default:
+		return "unknown"
+	}
+}
+
+func safePlanReason(decision string) string {
+	if decision == "local" {
+		return "local_execution_selected"
+	}
+	if decision == "delegate" {
+		return "delegation_selected"
+	}
+	return "plan_state_unknown"
+}
+
+func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
+	byID := make(map[string]string, len(nodes))
+	for _, candidate := range nodes {
+		byID[candidate.ID] = candidate.State
+	}
+	for _, dependency := range node.DependsOn {
+		if byID[dependency] != "accepted" {
+			return false
+		}
+	}
+	return true
+}
+
+func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted bool, now time.Time) SupervisionAssignment {
+	state := node.State
+	if hasChild && (state == "" || state == "pending") {
+		state = childPlanState(child.Status)
+	}
+	attempt := node.Attempt
+	if hasChild && child.attempt > attempt {
+		attempt = child.attempt
+	}
+	if hasChild && attempt == 0 {
+		attempt = 1
+	}
+	assignment := SupervisionAssignment{
+		NodeID:  node.ID,
+		State:   state,
+		Attempt: attempt,
+	}
+	if hasChild {
+		assignment.RunID = child.ID
+		assignment.Elapsed = childElapsed(child, now)
+		if !child.retryAt.IsZero() {
+			retryAt := child.retryAt
+			assignment.RetryAt = &retryAt
+		}
+		assignment.Evidence = childEvidence(child)
+	}
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
+	if node.Owner == "parent" && state == "running" {
+		assignment.Reason = "parent_work_active"
+		assignment.NextAction = "continue_parent_work"
+	}
+	if node.State == "accepted" && strings.TrimSpace(node.Evidence) != "" {
+		assignment.Evidence = EvidenceProjection{Available: true, Kind: "parent_review"}
+	}
+	if node.State == "rejected" && strings.TrimSpace(node.Rejected) != "" && !assignment.Evidence.Available {
+		assignment.Evidence = EvidenceProjection{Available: true, Kind: "review_recorded"}
+	}
+	return assignment
+}
+
+func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
+	attempt := child.attempt
+	if attempt == 0 {
+		attempt = 1 // Legacy records predate persisted attempt numbers.
+	}
+	state := childPlanState(child.Status)
+	assignment := SupervisionAssignment{
+		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
+	}
+	if !child.retryAt.IsZero() {
+		retryAt := child.retryAt
+		assignment.RetryAt = &retryAt
+	}
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, true, true, now)
+	return assignment
+}
+
+func childElapsed(child Child, now time.Time) *time.Duration {
+	if child.StartedAt.IsZero() {
+		return nil
+	}
+	end := child.FinishedAt
+	if child.Status == ChildRunning {
+		end = now
+	}
+	if end.Before(child.StartedAt) {
+		return nil
+	}
+	elapsed := end.Sub(child.StartedAt)
+	return &elapsed
+}
+
+func childPlanState(status ChildStatus) string {
+	switch status {
+	case ChildQueued:
+		return "queued"
+	case ChildRunning:
+		return "running"
+	case ChildWaitingApproval:
+		return "blocked_approval"
+	case ChildCompleted:
+		return "review"
+	case ChildFailed:
+		return "blocked"
+	case ChildCanceled:
+		return "canceled"
+	case ChildInterrupted:
+		return "interrupted"
+	default:
+		return "unknown"
+	}
+}
+
+func childEvidence(child Child) EvidenceProjection {
+	if child.Outcome.State == "" && child.Outcome.Checkpoint == 0 && len(child.LegacyResult) == 0 {
+		return EvidenceProjection{}
+	}
+	kind := "execution_outcome"
+	if child.Outcome.State == "completed" || child.Status == ChildCompleted {
+		kind = "child_result"
+	}
+	return EvidenceProjection{Available: true, Kind: kind, Checkpoint: child.Outcome.Checkpoint}
+}
+
+func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted bool, now time.Time) (string, string) {
+	if hasChild {
+		switch child.Outcome.State {
+		case "in_doubt":
+			return "uncertain_effect", "reconcile_uncertain_effect"
+		case "recovery_blocked":
+			return "recovery_attempts_exhausted", "review_or_replan"
+		case "awaiting_approval", "waiting_approval":
+			return "approval_required", "resolve_child_approval"
+		}
+		if child.ExplicitCancel {
+			return "explicitly_canceled", "review_or_replan"
+		}
+		if !child.retryAt.IsZero() && child.retryAt.After(now) {
+			return "retry_scheduled", "wait_for_retry"
+		}
+	}
+	switch state {
+	case "pending":
+		if !dependenciesAccepted {
+			return "dependencies_not_accepted", "wait_for_dependencies"
+		}
+		return "ready_for_admission", "schedule_ready_work"
+	case "queued":
+		return "waiting_for_capacity", "wait_for_child_start"
+	case "running":
+		return "child_running", "monitor_child"
+	case "interrupted":
+		return "execution_interrupted", "resume_parent_explicitly"
+	case "review":
+		return "awaiting_parent_review", "inspect_evidence_and_review"
+	case "accepted":
+		return "accepted_by_parent", "continue_dependent_work"
+	case "rejected":
+		return "returned_by_parent", "revise_plan"
+	case "blocked_approval":
+		return "approval_required", "resolve_child_approval"
+	case "blocked":
+		return "child_failed", "review_or_replan"
+	case "canceled":
+		return "child_canceled", "review_or_replan"
+	case "local":
+		return "local_execution_selected", "continue_locally"
+	default:
+		return "state_unknown", "inspect_supervision_state"
+	}
+}
+
+func projectPlanState(decision string, assignments []SupervisionAssignment) (string, string) {
+	if decision == "local" {
+		return "local", "continue_locally"
+	}
+	if decision != "delegate" {
+		return "unknown", "inspect_supervision_state"
+	}
+	if len(assignments) == 0 {
+		return "planned", "inspect_supervision_state"
+	}
+	for _, assignment := range assignments {
+		if assignment.State == "blocked" || assignment.State == "blocked_approval" || assignment.State == "rejected" || assignment.State == "interrupted" || assignment.State == "canceled" {
+			return "blocked", assignment.NextAction
+		}
+	}
+	for _, assignment := range assignments {
+		if assignment.State == "review" {
+			return "review", "inspect_evidence_and_review"
+		}
+	}
+	for _, assignment := range assignments {
+		if assignment.State != "accepted" {
+			return "in_progress", assignment.NextAction
+		}
+	}
+	return "accepted", "continue_dependent_work"
+}
+
+func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
+	var value any
+	if json.Unmarshal(payload, &value) != nil {
+		return payload, nil
+	}
+	tools := map[string]bool{}
+	ownershipRedacted := false
+	var scrub func(any, bool) any
+	scrub = func(current any, inMessage bool) any {
+		switch typed := current.(type) {
+		case map[string]any:
+			before := len(tools)
+			for key, child := range typed {
+				if privateOwnershipField(key) {
+					delete(typed, key)
+					ownershipRedacted = true
+					continue
+				}
+				switch key {
+				case "tool_call":
+					if call, ok := child.(map[string]any); ok {
+						if name, ok := call["name"].(string); ok && strings.HasPrefix(name, "subagent_") {
+							tools[name] = true
+							typed[key] = map[string]any{"name": name}
+							continue
+						}
+					}
+				case "tool_result":
+					if result, ok := child.(map[string]any); ok {
+						if name, ok := result["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
+							tools[name] = true
+							typed[key] = map[string]any{"tool_name": name, "is_error": result["is_error"] == true}
+							continue
+						}
+					}
+				case "tool_progress":
+					if progress, ok := child.(map[string]any); ok {
+						if name, ok := progress["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
+							tools[name] = true
+							typed[key] = map[string]any{"tool_name": name}
+							continue
+						}
+					}
+				case "tool_calls":
+					typed[key] = sanitizeMessageToolCalls(child, tools)
+					continue
+				}
+				typed[key] = scrub(child, inMessage || key == "message")
+			}
+			if inMessage && len(tools) > before {
+				if _, hasContent := typed["content"]; hasContent {
+					typed["content"] = []any{}
+				}
+			}
+			return typed
+		case []any:
+			for i := range typed {
+				typed[i] = scrub(typed[i], inMessage)
+			}
+			return typed
+		default:
+			return current
+		}
+	}
+	value = scrub(value, false)
+	if len(tools) == 0 && !ownershipRedacted {
+		return payload, nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return payload, nil
+	}
+	used := make([]string, 0, len(tools))
+	for name := range tools {
+		used = append(used, name)
+	}
+	return encoded, used
+}
+
+func privateOwnershipField(key string) bool {
+	key = strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
+	switch key {
+	case "owner", "ownerid", "ownertoken", "leaseowner", "leaseexpiresat",
+		"toolownerid", "toolownergeneration", "runtimeviewid", "runtimeviewinstanceid",
+		"runnonce", "idempotencykey", "correlationid":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeMessageToolCalls(value any, tools map[string]bool) any {
+	calls, ok := value.([]any)
+	if !ok {
+		return value
+	}
+	copyCalls := make([]any, 0, len(calls))
+	for _, raw := range calls {
+		call, ok := raw.(map[string]any)
+		if !ok {
+			copyCalls = append(copyCalls, raw)
+			continue
+		}
+		function, _ := call["function"].(map[string]any)
+		name, _ := function["name"].(string)
+		if name == "" {
+			name, _ = call["name"].(string)
+		}
+		if !strings.HasPrefix(name, "subagent_") {
+			copyCalls = append(copyCalls, raw)
+			continue
+		}
+		tools[name] = true
+		if _, nested := call["function"]; nested {
+			copyCalls = append(copyCalls, map[string]any{"function": map[string]any{"name": name}})
+		} else {
+			copyCalls = append(copyCalls, map[string]any{"name": name})
+		}
+	}
+	return copyCalls
+}
+
+func safeEventEnvelope(event agent.EventEnvelope) (agent.EventEnvelope, []string) {
+	payload, names := safeEventPayload(event.Payload)
+	event.Payload = payload
+	if len(names) > 0 {
+		event.IdempotencyKey = ""
+		event.CorrelationID = ""
+		if event.Error != nil {
+			event.Error = &agent.EventError{
+				Code: event.Error.Code, Message: "delegation event failed", Retryable: event.Error.Retryable,
+			}
+		}
+	}
+	return event, names
+}
+
+func isSupervisionMutation(names []string) bool {
+	for _, name := range names {
+		switch name {
+		case "subagent_plan", "subagent_review", "subagent_spawn", "subagent_wait", "subagent_cancel":
+			return true
+		}
+	}
+	return false
+}

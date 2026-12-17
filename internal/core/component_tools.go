@@ -64,6 +64,10 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 		if err != nil {
 			return err
 		}
+		extensions.PreDelegationView = func(ctx context.Context, run, generation string) bool {
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ToolGeneration == generation
+		}
 		if service.SessionMemory != nil && slices.ContainsFunc(packs, func(pack ToolPack) bool { return pack.ID == "session-context" }) {
 			extensions.LegacyContextView = func(ctx context.Context, run, generation string) bool {
 				metadata, err := service.Metadata(ctx, run)

@@ -1,0 +1,546 @@
+package execution
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/tools"
+)
+
+func TestLegacyChildFixturesRoundTripWithoutChangingWireShape(t *testing.T) {
+	raw, err := os.ReadFile("testdata/subagents/legacy_children.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children []Child
+	if err := json.Unmarshal(raw, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 7 {
+		t.Fatalf("fixture count = %d, want 7", len(children))
+	}
+	wantStatuses := []ChildStatus{ChildQueued, ChildRunning, ChildWaitingApproval, ChildCompleted, ChildFailed, ChildCanceled, ChildInterrupted}
+	for i, child := range children {
+		if child.Status != wantStatuses[i] {
+			t.Errorf("%s status = %q, want %q", child.ID, child.Status, wantStatuses[i])
+		}
+		encoded, err := json.Marshal(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(encoded, &wire); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"id", "parent_id", "depth", "name", "mode", "status", "request", "result", "created_at", "version", "outcome"} {
+			if _, ok := wire[key]; !ok {
+				t.Errorf("%s lost top-level legacy field %q", child.ID, key)
+			}
+		}
+		if _, nested := wire["Record"]; nested {
+			t.Errorf("%s changed the flat record shape", child.ID)
+		}
+		for _, key := range []string{"admission_fingerprint", "node_id", "attempt", "owner"} {
+			if _, exposed := wire[key]; exposed {
+				t.Errorf("%s exposed internal ownership field %q in the public child JSON", child.ID, key)
+			}
+		}
+		var again Child
+		if err := json.Unmarshal(encoded, &again); err != nil {
+			t.Fatal(err)
+		}
+		var oldResult, newResult any
+		if err := json.Unmarshal(child.LegacyResult, &oldResult); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(again.LegacyResult, &newResult); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(newResult, oldResult) || again.Version != child.Version || again.ExplicitCancel != child.ExplicitCancel {
+			t.Errorf("%s changed legacy result/version/cancel fields on round trip", child.ID)
+		}
+	}
+	var queued map[string]json.RawMessage
+	if err := json.Unmarshal(mustMarshal(t, children[0]), &queued); err != nil {
+		t.Fatal(err)
+	}
+	var request map[string]json.RawMessage
+	if err := json.Unmarshal(queued["request"], &request); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := request["timeout"]; !ok {
+		t.Fatal("unknown legacy request field was discarded")
+	}
+	if _, ok := queued["legacy_record_note"]; !ok {
+		t.Fatal("unknown legacy record field was discarded")
+	}
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	for _, child := range children {
+		if err := store.Put(ctx, "children", child.ID, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projected, err := NewWork(store, 1, 2).Children(ctx, "run-root")
+	if err != nil || len(projected) != len(children) {
+		t.Fatalf("project legacy children: %d %v", len(projected), err)
+	}
+	for _, child := range projected {
+		if child.ID == "child-running" && child.Status != ChildRunning {
+			t.Fatal("absence of a local job incorrectly proved interruption")
+		}
+		if child.ID == "child-interrupted" && child.Status != ChildInterrupted {
+			t.Fatal("interrupted projection was lost")
+		}
+	}
+}
+
+func TestChildAdmissionIsIdempotentAndRejectsPayloadReuse(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "records.db")
+	firstStore := openChildStore(t, ctx, path)
+	closeChildStoreOnCleanup(t, firstStore)
+	secondStore := openChildStore(t, ctx, path)
+	closeChildStoreOnCleanup(t, secondStore)
+	first, second := NewWork(firstStore, 2, 2), NewWork(secondStore, 2, 2)
+	start := make(chan struct{})
+	type result struct {
+		child   Child
+		created bool
+		err     error
+	}
+	results := make(chan result, 2)
+	for _, work := range []*Work{first, second} {
+		go func(work *Work) {
+			<-start
+			child, created, err := work.admitChild(ctx, "parent", "review", "inspect package", "task-1", 1, "op-123")
+			results <- result{child, created, err}
+		}(work)
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil {
+		t.Fatalf("concurrent admission: %v / %v", a.err, b.err)
+	}
+	if a.child.ID != b.child.ID || a.created == b.created {
+		t.Fatalf("admission did not converge to one assignment: %+v / %+v", a, b)
+	}
+	repeated, created, err := first.admitChild(ctx, "parent", "review", "inspect package", "task-1", 1, "op-123")
+	if err != nil || created || repeated.ID != a.child.ID {
+		t.Fatalf("same request was not idempotent: %+v created=%v err=%v", repeated, created, err)
+	}
+	if _, _, err := second.admitChild(ctx, "parent", "review", "different payload", "task-1", 1, "op-123"); err == nil {
+		t.Fatal("reusing an idempotency key with different content succeeded")
+	}
+}
+
+func TestAdmissionRetryRepairsMetadataWithoutDuplicatingIntent(t *testing.T) {
+	ctx := context.Background()
+	recordsStore := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, recordsStore)
+	metadataStore := &childMetadataStore{metadata: map[string]json.RawMessage{}}
+	parentMetadata, err := json.Marshal(Metadata{Workspace: "workspace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadataStore.metadata["run:parent"] = parentMetadata
+	childID := childIDForAdmission("parent", "operation-1")
+	metadataStore.failKey = "run:" + childID
+	metadataStore.failNext = true
+	service := &Service{Store: metadataStore}
+	work := NewWork(recordsStore, 1, 1)
+	work.Service = service
+	service.Work = work
+	first, err := work.SpawnIdempotent(ctx, "parent", "review", "inspect files", "", "operation-1")
+	if err == nil || first.ID != childID {
+		t.Fatalf("injected metadata failure did not return the durable intent: %+v %v", first, err)
+	}
+	stored, err := work.child(ctx, childID)
+	if err != nil || stored.Status != ChildQueued {
+		t.Fatalf("intent was not durable before metadata: %+v %v", stored, err)
+	}
+	work.mu.Lock()
+	work.closed = true // prevent dispatch; this test covers admission recovery only
+	work.mu.Unlock()
+	second, err := work.SpawnIdempotent(ctx, "parent", "review", "inspect files", "", "operation-1")
+	if err == nil || !strings.Contains(err.Error(), "worker scope is closed") || second.ID != childID {
+		t.Fatalf("retry did not resume the same intent: %+v %v", second, err)
+	}
+	metadataStore.mu.Lock()
+	_, saved := metadataStore.metadata["run:"+childID]
+	metadataStore.mu.Unlock()
+	children, listErr := work.Children(ctx, "parent")
+	if !saved || listErr != nil || len(children) != 1 || children[0].ID != childID {
+		t.Fatalf("retry duplicated intent or left metadata missing: saved=%v children=%+v err=%v", saved, children, listErr)
+	}
+}
+
+func TestChildClaimProcessHelper(t *testing.T) {
+	if os.Getenv("OPERA_CHILD_CLAIM_HELPER") != "1" {
+		return
+	}
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, os.Getenv("OPERA_CHILD_CLAIM_DB"), "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeChildStoreOnCleanup(t, store)
+	ready := os.Getenv("OPERA_CHILD_CLAIM_READY")
+	if err := os.WriteFile(ready, []byte("ready"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(os.Getenv("OPERA_CHILD_CLAIM_START")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("parent did not release claim barrier")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, err = NewWork(store, 1, 1).claimChild(ctx, os.Getenv("OPERA_CHILD_CLAIM_ID"))
+	result := "claimed"
+	if errors.Is(err, ErrChildOwned) {
+		result = "owned"
+	} else if err != nil {
+		result = "error: " + err.Error()
+	}
+	if err := os.WriteFile(os.Getenv("OPERA_CHILD_CLAIM_RESULT"), []byte(result), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(result, "error:") {
+		t.Fatal(result)
+	}
+}
+
+func TestChildClaimHasSingleOwnerAcrossProcesses(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	child := queuedChild("claim-child")
+	if err := store.CAS(ctx, "children", child.ID, 0, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	start := filepath.Join(dir, "start")
+	commands := make([]*exec.Cmd, 2)
+	results := make([]string, 2)
+	outputs := make([]bytes.Buffer, 2)
+	for i := range commands {
+		ready := filepath.Join(dir, fmt.Sprintf("ready-%d", i))
+		result := filepath.Join(dir, fmt.Sprintf("result-%d", i))
+		results[i] = result
+		cmd := exec.Command(os.Args[0], "-test.run=^TestChildClaimProcessHelper$")
+		cmd.Env = append(os.Environ(),
+			"OPERA_CHILD_CLAIM_HELPER=1",
+			"OPERA_CHILD_CLAIM_DB="+dbPath,
+			"OPERA_CHILD_CLAIM_ID="+child.ID,
+			"OPERA_CHILD_CLAIM_START="+start,
+			"OPERA_CHILD_CLAIM_READY="+ready,
+			"OPERA_CHILD_CLAIM_RESULT="+result,
+		)
+		cmd.Stdout = &outputs[i]
+		cmd.Stderr = &outputs[i]
+		commands[i] = cmd
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for i := range commands {
+		ready := filepath.Join(dir, fmt.Sprintf("ready-%d", i))
+		for {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				for _, cmd := range commands {
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+				}
+				t.Fatal("claim helper did not become ready")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if err := os.WriteFile(start, []byte("go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range commands {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("claim helper failed: %v: %s", err, outputs[0].String()+outputs[1].String())
+		}
+	}
+	claimed, owned := 0, 0
+	for _, path := range results {
+		result, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch string(result) {
+		case "claimed":
+			claimed++
+		case "owned":
+			owned++
+		default:
+			t.Fatalf("unexpected claim result %q", result)
+		}
+	}
+	if claimed != 1 || owned != 1 {
+		t.Fatalf("claims=%d owned=%d; want exactly one executor", claimed, owned)
+	}
+}
+
+func TestCancellationAndFinalizationAreFenced(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	work := NewWork(store, 1, 1)
+	child := queuedChild("cancel-child")
+	if err := store.CAS(ctx, "children", child.ID, 0, child); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := work.claimChild(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work.setActiveClaim(claim)
+	if err := work.ValidateClaim(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.CancelChild(ctx, child.ParentID, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: child.ID, State: "completed", ExitCode: 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != ChildCanceled || !current.ExplicitCancel || current.Outcome.ExitCode != 130 || current.Outcome.State != "canceled" {
+		t.Fatalf("late success overwrote explicit cancellation: %+v", current)
+	}
+	if err := work.ValidateClaim(ctx, child.ID); !errors.Is(err, ErrChildOwned) {
+		t.Fatalf("stale canceled attempt passed effect validation: %v", err)
+	}
+}
+
+func TestChildFinalizesOnceAndErrorBeatsZeroExitCode(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	work := NewWork(store, 1, 1)
+	child := queuedChild("final-child")
+	if err := store.CAS(ctx, "children", child.ID, 0, child); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := work.claimChild(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: child.ID, State: "completed", ExitCode: 0, Text: "first"}, errors.New("execution failed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: child.ID, State: "completed", ExitCode: 0, Text: "late success"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != ChildFailed || current.Error != "execution failed" || current.Outcome.Text != "first" {
+		t.Fatalf("final result was not fenced: %+v", current)
+	}
+	doc, err := store.Get(ctx, "children", child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Version != child.Version || doc.Version <= 1 {
+		t.Fatalf("CAS version leaked into legacy payload version: payload=%d document=%d", current.Version, doc.Version)
+	}
+}
+
+func TestProcessCancellationFinalizesAsInterruptedAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	work := NewWork(store, 1, 1)
+	child := queuedChild("interrupted-child")
+	if err := store.CAS(ctx, "children", child.ID, 0, child); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := work.claimChild(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := work.finishClaim(claim, result, context.Canceled); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: child.ID, State: "completed", ExitCode: 0}, nil); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != ChildInterrupted || current.ExplicitCancel || current.Outcome.ExitCode != 130 {
+		t.Fatalf("process shutdown was misclassified: %+v", current)
+	}
+}
+
+func TestChildToolDescriptorsKeepLegacyJSONContract(t *testing.T) {
+	registry := tools.NewRegistry()
+	defer func() {
+		if err := registry.Close(context.Background()); err != nil {
+			t.Errorf("close child tool registry: %v", err)
+		}
+	}()
+	if err := NewWork(nil, 1, 1).registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"subagent_spawn": true, "subagent_list": true, "subagent_wait": true, "subagent_cancel": true}
+	for name := range want {
+		descriptor, _, ok := registry.Get(name)
+		if !ok {
+			t.Fatalf("tool %q is not registered", name)
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Additional bool                       `json:"additionalProperties"`
+		}
+		if err := json.Unmarshal(descriptor.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if schema.Additional || len(schema.Properties) != 4 {
+			t.Fatalf("%s schema changed: %s", name, descriptor.InputSchema)
+		}
+		for _, property := range []string{"prompt", "name", "id", "task_id"} {
+			if _, ok := schema.Properties[property]; !ok {
+				t.Errorf("%s lost legacy property %q", name, property)
+			}
+		}
+	}
+}
+
+func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	work := NewWork(store, 1, 1)
+	for _, child := range []Child{
+		{ID: "child-one", ParentID: "parent", Status: ChildCompleted, Outcome: Result{ID: "child-one", ExitCode: 0}, CreatedAt: time.Now().UTC()},
+		{ID: "child-two", ParentID: "parent", Status: ChildCompleted, Outcome: Result{ID: "child-two", ExitCode: 0}, CreatedAt: time.Now().UTC()},
+	} {
+		if err := store.CAS(ctx, "children", child.ID, 0, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	close(done)
+	work.jobs["child-one"] = &childJob{done: done}
+	if err := work.Wait(ctx, "child-one"); err != nil {
+		t.Fatalf("wait by id: %v", err)
+	}
+	if err := work.WaitChildren(ctx, "parent"); err != nil {
+		t.Fatalf("wait for all children: %v", err)
+	}
+	uncertain := queuedChild("child-uncertain")
+	uncertain.Status = ChildFailed
+	uncertain.Outcome = Result{ID: uncertain.ID, State: "in_doubt", ExitCode: 4}
+	if err := store.CAS(ctx, "children", uncertain.ID, 0, uncertain); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.WaitChildren(ctx, "parent"); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Fatalf("in-doubt child returned %v", err)
+	}
+}
+
+func openChildStore(t *testing.T, ctx context.Context, path string) *sqlite.Store {
+	t.Helper()
+	store, err := sqlite.Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func closeChildStoreOnCleanup(t *testing.T, store *sqlite.Store) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close child fixture store: %v", err)
+		}
+	})
+}
+
+type childMetadataStore struct {
+	ExecutionStore
+	mu       sync.Mutex
+	metadata map[string]json.RawMessage
+	failKey  string
+	failNext bool
+}
+
+func (s *childMetadataStore) GetMetadata(_ context.Context, key string) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.metadata[key]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return append(json.RawMessage(nil), raw...), nil
+}
+
+func (s *childMetadataStore) PutMetadata(_ context.Context, key string, raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failNext && key == s.failKey {
+		s.failNext = false
+		return errors.New("injected metadata failure")
+	}
+	s.metadata[key] = append(json.RawMessage(nil), raw...)
+	return nil
+}
+
+func queuedChild(id string) Child {
+	return Child{
+		ID:        id,
+		ParentID:  "parent",
+		Depth:     1,
+		Name:      id,
+		Mode:      "durable",
+		Status:    ChildQueued,
+		Request:   ChildRequest{ParentID: "parent", Name: id, Prompt: "work"},
+		CreatedAt: time.Now().UTC(),
+	}
+}
+
+func mustMarshal(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}

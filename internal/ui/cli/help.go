@@ -11,7 +11,7 @@ Execution:
   retry <run-id>                       Explicit retry with uncertain-effect protection
   compact <run-id>                     Compact a completed checkpoint
   sessions list [offset] [limit]       List latest runs per session
-  sessions events|operations|decisions|output <run-id>
+  sessions events|operations|decisions|output|supervision <run-id>
                                       Filter and export durable diagnostics
   sessions inspect|export <run-id>      Inspect/export redacted durable records
   sessions branch <run-id> [version]   Branch a completed current/archived checkpoint

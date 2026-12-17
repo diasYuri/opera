@@ -51,7 +51,7 @@ func (s *Service) Start(root context.Context, request Request) *Execution {
 	go func() {
 		defer close(updates)
 		defer cancel()
-		result, err := s.executeForeground(ctx, request, func(runCtx context.Context, event Event) error {
+		result, err := s.executeWithClaim(ctx, request, func(runCtx context.Context, event Event) error {
 			select {
 			case updates <- Update{Event: &event}:
 				return nil
@@ -98,10 +98,17 @@ func (s *Service) foregroundEvents(ctx context.Context, cancel context.CancelFun
 			}
 			parent = id
 		}
+		safeEnvelope, safeTools := safeEventEnvelope(envelope)
+		event := executionEvent(safeEnvelope, parent, sessionID)
+		if s.Work != nil && envelope.Type == "tool_completed" && isSupervisionMutation(safeTools) {
+			if snapshot, err := s.Work.Supervision(ctx, envelope.RunID); err == nil {
+				event.Supervision = &snapshot
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if streamErr == nil {
-			streamErr = emit(executionEvent(envelope, parent, sessionID))
+			streamErr = emit(event)
 			if streamErr != nil {
 				cancel()
 			}
@@ -115,6 +122,7 @@ func (s *Service) foregroundEvents(ctx context.Context, cancel context.CancelFun
 }
 
 func executionEvent(envelope agent.EventEnvelope, parent, sessionID string) Event {
+	envelope, _ = safeEventEnvelope(envelope)
 	var payload struct {
 		Text string `json:"text_delta"`
 		Tool struct {

@@ -12,13 +12,14 @@ import (
 
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/policy"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func mutation(name string) bool {
 	switch name {
 	case SessionContextNote, "skill_catalog", "skill_load", "skill_resource":
 		return false
-	case "memory.search", "memory.read", "memory.list", "task_create", "task_list", "task_start", "task_complete", "task_refine", "subagent_spawn", "subagent_list", "subagent_wait", "subagent_cancel", "read_file", "list_directory", "list_files", "search", "search_text", "search_ast", "web_search", "outline", "find_files", "git_status", "git_diff", "git_log", "git_history", "git_blame", "git_search_history", "definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition":
+	case "memory.search", "memory.read", "memory.list", "task_create", "task_list", "task_start", "task_complete", "task_refine", "subagent_spawn", "subagent_list", "subagent_wait", "subagent_cancel", "subagent_plan", "subagent_review", "subagent_post", "subagent_read", "read_file", "list_directory", "list_files", "search", "search_text", "search_ast", "web_search", "outline", "find_files", "git_status", "git_diff", "git_log", "git_history", "git_blame", "git_search_history", "definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition":
 		return false
 	default:
 		return true
@@ -99,10 +100,18 @@ func approvalFor(ctx context.Context, workspace, mode string, pending *agent.Pen
 func Policy(mode string, audits ...policy.AuditSink) policy.Engine {
 	base := policy.NewEngine(policy.Config{DisableSensitiveApproval: mode == "trusted"})
 	engine := policy.Func(func(ctx context.Context, request policy.Request) (policy.Decision, error) {
-		if mutation(request.ToolName) || strings.HasPrefix(request.ToolName, "mcp_") || strings.HasPrefix(request.ToolName, "mcp.") || strings.HasPrefix(request.ToolName, "wasm_") || strings.HasPrefix(request.ToolName, "opera_") || request.ToolName == "memory.save" || request.ToolName == "memory.forget" {
+		// Y authorizes Git a second time under the generic name "git".
+		// Only the explicit read capability is non-mutating at this boundary.
+		gitRead := request.ToolName == "git" && request.Capability == string(tools.CapabilityGitRead)
+		mutating := mutation(request.ToolName) && !gitRead
+		if isBoardTool(request.ToolName) {
+			// Board payloads are host-authorized internal collaboration data. The
+			// descriptor is sensitive only to disable shared response caching.
+			request.Sensitive = false
+		} else if mutating || strings.HasPrefix(request.ToolName, "mcp_") || strings.HasPrefix(request.ToolName, "mcp.") || strings.HasPrefix(request.ToolName, "wasm_") || strings.HasPrefix(request.ToolName, "opera_") || request.ToolName == "memory.save" || request.ToolName == "memory.forget" {
 			request.Sensitive = true
 		}
-		if mode == "read-only" && (mutation(request.ToolName) || request.Sensitive) {
+		if mode == "read-only" && (mutating || request.Sensitive) {
 			return policy.Decision{Kind: policy.DecisionDeny, Reason: "workspace is read-only"}, nil
 		}
 		return base.Decide(ctx, request)
@@ -113,6 +122,9 @@ func Policy(mode string, audits ...policy.AuditSink) policy.Engine {
 			return decision, err
 		}
 		arguments := policy.Redact(request.Arguments)
+		if isBoardTool(request.ToolName) {
+			arguments = nil
+		}
 		var redacted any
 		if json.Unmarshal(arguments, &redacted) == nil {
 			scrub(redacted)

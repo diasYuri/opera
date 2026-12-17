@@ -1,0 +1,430 @@
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
+	"github.com/diasYuri/y/pkg/policy"
+)
+
+type supervisorExecutionStore struct {
+	ExecutionStore
+	operations []agent.OperationRecord
+	snapshot   agent.Snapshot
+	loadErr    error
+	metadata   Metadata
+}
+
+func (s *supervisorExecutionStore) Operations(context.Context, string) ([]agent.OperationRecord, error) {
+	return append([]agent.OperationRecord(nil), s.operations...), nil
+}
+
+func (s *supervisorExecutionStore) Load(context.Context, string) (agent.Snapshot, error) {
+	return s.snapshot, s.loadErr
+}
+
+func (s *supervisorExecutionStore) GetMetadata(context.Context, string) (json.RawMessage, error) {
+	return json.Marshal(s.metadata)
+}
+
+func (s *supervisorExecutionStore) PutMetadata(_ context.Context, _ string, raw json.RawMessage) error {
+	return json.Unmarshal(raw, &s.metadata)
+}
+
+func stoppedRunningChild(t *testing.T, store *sqlite.Store, id string) Child {
+	t.Helper()
+	child := queuedChild(id)
+	child.Status = ChildRunning
+	child.attempt = 1
+	child.owner = "former-process-owner"
+	child.StartedAt = time.Now().UTC().Add(-time.Minute)
+	if err := store.CAS(context.Background(), "children", id, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
+func TestSupervisorLockHelper(t *testing.T) {
+	if os.Getenv("OPERA_SUPERVISOR_LOCK_HELPER") != "1" {
+		return
+	}
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, os.Getenv("OPERA_SUPERVISOR_LOCK_DB"), "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	release, acquired, err := store.TryChildProcessLock(ctx, os.Getenv("OPERA_SUPERVISOR_LOCK_CHILD"))
+	if err != nil || !acquired {
+		t.Fatalf("acquire process lock: acquired=%v err=%v", acquired, err)
+	}
+	defer release()
+	if err := os.WriteFile(os.Getenv("OPERA_SUPERVISOR_LOCK_READY"), []byte("ready"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep a live timer so the runtime cannot terminate this helper as deadlocked.
+	time.Sleep(time.Minute)
+	t.Fatal("parent did not terminate lock helper")
+}
+
+func startSupervisorLockOwner(t *testing.T, dbPath, childID string) func() {
+	t.Helper()
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorLockHelper$")
+	cmd.Env = append(os.Environ(),
+		"OPERA_SUPERVISOR_LOCK_HELPER=1",
+		"OPERA_SUPERVISOR_LOCK_DB="+dbPath,
+		"OPERA_SUPERVISOR_LOCK_CHILD="+childID,
+		"OPERA_SUPERVISOR_LOCK_READY="+ready,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
+	}
+	t.Cleanup(stop)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			return stop
+		}
+		if time.Now().After(deadline) {
+			stop()
+			t.Fatal("process-lock helper did not acquire the child lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRecoveryProofUsesActualProcessDeathBeforeCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	child := stoppedRunningChild(t, store, "killed-before-checkpoint")
+
+	stopOwner := startSupervisorLockOwner(t, dbPath, child.ID)
+
+	service := &Service{Store: &supervisorExecutionStore{loadErr: agent.ErrStateNotFound}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	if err := work.Recover(ctx, child.ParentID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildRunning || current.owner != child.owner {
+		t.Fatalf("live process was treated as stopped: child=%+v err=%v", current, err)
+	}
+	stopOwner()
+
+	recoverCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := work.Recover(recoverCtx, child.ParentID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("recovery should wait for persisted backoff: %v", err)
+	}
+	current, err = work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildInterrupted || current.owner != "" || current.retryCount != 1 || current.retryAt.IsZero() {
+		t.Fatalf("dead process was not converted to a bounded retry: child=%+v err=%v", current, err)
+	}
+}
+
+func TestStoppedChildWithPendingEffectIsBlockedInDoubt(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	child := stoppedRunningChild(t, store, "uncertain-effect")
+	service := &Service{Store: &supervisorExecutionStore{
+		operations: []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}},
+		loadErr:    agent.ErrStateNotFound,
+	}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, child.ID)
+	stopOwner() // The durable pending-operation record represents an effect in flight at process death.
+	if err := work.Recover(ctx, child.ParentID); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Fatalf("pending external effect was not blocked: %v", err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildFailed || current.Outcome.ExitCode != 4 || current.Outcome.State != "in_doubt" {
+		t.Fatalf("uncertain effect was not durably blocked: child=%+v err=%v", current, err)
+	}
+}
+
+func TestExplicitCancellationDoesNotHidePendingEffect(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("canceled-with-uncertain-effect")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: &supervisorExecutionStore{
+		operations: []agent.OperationRecord{{IdempotencyKey: "effect-2", State: agent.OperationPending}},
+	}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	if err := work.WaitChildren(ctx, child.ParentID); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Fatalf("explicit cancellation hid an uncertain effect: %v", err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildFailed || !current.ExplicitCancel || current.Outcome.ExitCode != 4 {
+		t.Fatalf("uncertain effect was not durably retained after explicit cancellation: child=%+v err=%v", current, err)
+	}
+}
+
+func TestCompletedCheckpointRepairsChildProjectionWithoutRerun(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	child := stoppedRunningChild(t, store, "completed-before-outcome")
+	service := &Service{Store: &supervisorExecutionStore{snapshot: agent.Snapshot{
+		RunID: child.ID, Version: 7, Status: agent.RunCompleted, Result: &agent.RunResult{},
+	}}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, child.ID)
+	stopOwner() // The completed Y checkpoint represents a crash before Opera saved the child outcome.
+	if err := work.Recover(ctx, child.ParentID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildCompleted || current.attempt != child.attempt || current.Outcome.Checkpoint != 7 {
+		t.Fatalf("completed checkpoint was not projected exactly once: child=%+v err=%v", current, err)
+	}
+	if len(work.jobs) != 0 {
+		t.Fatalf("reconciliation launched a duplicate runner: jobs=%d", len(work.jobs))
+	}
+}
+
+func TestInterruptedChildWithCompletedCheckpointDoesNotStartAnotherRun(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("interrupted-after-checkpoint")
+	child.Status = ChildInterrupted
+	child.attempt = 1
+	child.retryCount = 1
+	child.retryAt = time.Now().UTC().Add(-time.Second)
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: &supervisorExecutionStore{snapshot: agent.Snapshot{
+		RunID: child.ID, Version: 11, Status: agent.RunCompleted, Result: &agent.RunResult{},
+	}}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	if err := work.Wait(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildCompleted || current.Outcome.Checkpoint != 11 {
+		t.Fatalf("completed checkpoint on interrupted projection was not reconciled: child=%+v err=%v", current, err)
+	}
+	if len(work.jobs) != 0 {
+		t.Fatalf("reconciliation launched a duplicate runner: jobs=%d", len(work.jobs))
+	}
+}
+
+func TestStoppedChildRetainsItsApprovalInsteadOfRetrying(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	child := stoppedRunningChild(t, store, "approval-before-outcome")
+	pending := &agent.PendingApproval{
+		Request:  policy.ApprovalRequest{ApprovalID: "approval-runtime-id", ToolName: "shell"},
+		ToolCall: ai.ToolCall{ID: "tool-call-1", Name: "shell", Arguments: json.RawMessage(`{}`)},
+	}
+	service := &Service{
+		Store: &supervisorExecutionStore{
+			snapshot: agent.Snapshot{RunID: child.ID, Version: 9, Status: agent.RunWaitingApproval, Agent: agent.AgentSnapshot{PendingApproval: pending}},
+			metadata: Metadata{TaskID: "task-1", SessionID: "session-1"},
+		},
+		Workspace: "workspace", Mode: "default",
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, child.ID)
+	stopOwner() // The checkpoint contains approval state, but Opera had not saved the child projection.
+	if err := work.Recover(ctx, child.ParentID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildWaitingApproval || current.Outcome.ExitCode != 3 || current.Outcome.Approval == nil || current.Outcome.Approval.TaskID != "task-1" {
+		t.Fatalf("approval was not retained for the original child: child=%+v err=%v", current, err)
+	}
+	metadata, err := service.Metadata(ctx, child.ID)
+	if err != nil || metadata.Pending == nil || metadata.Pending.ID != current.Outcome.Approval.ID {
+		t.Fatalf("recovered approval decision was not pinned to child metadata: pending=%+v err=%v", metadata.Pending, err)
+	}
+}
+
+func TestChildRetryLimitBackoffAndInternalCodec(t *testing.T) {
+	if got := childRetryDelay("child", 1); got < time.Second || got > 1200*time.Millisecond {
+		t.Fatalf("first retry delay = %s, outside 1s plus bounded jitter", got)
+	}
+	if got := childRetryDelay("child", 2); got < 4*time.Second || got > 4800*time.Millisecond {
+		t.Fatalf("second retry delay = %s, outside 4s plus bounded jitter", got)
+	}
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("retry-exhausted")
+	child.Status = ChildInterrupted
+	child.retryCount = maxAutomaticChildRetries
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	if err := work.Recover(ctx, child.ParentID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildFailed || current.retryCount != maxAutomaticChildRetries {
+		t.Fatalf("retry limit was not enforced: child=%+v err=%v", current, err)
+	}
+	encoded, err := json.Marshal(storedChild{Child: current})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stored["retry_count"]; !ok {
+		t.Fatal("retry count was not persisted in the internal record codec")
+	}
+	public, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visible map[string]json.RawMessage
+	if err := json.Unmarshal(public, &visible); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"retry_count", "retry_at", "owner"} {
+		if _, ok := visible[key]; ok {
+			t.Errorf("internal supervisor field %q leaked into public child JSON", key)
+		}
+	}
+}
+
+func TestRecoverableFailureSchedulesPersistedAutomaticRetry(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("transient-provider-failure")
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Store: &supervisorExecutionStore{snapshot: agent.Snapshot{Status: agent.RunRecoverable}}}
+	claim, err := work.claimChild(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: child.ID, State: string(agent.RunRecoverable), ExitCode: 1}, errors.New("temporary provider failure")); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildInterrupted || current.retryCount != 1 || current.retryAt.IsZero() {
+		t.Fatalf("recoverable provider failure did not schedule retry: child=%+v err=%v", current, err)
+	}
+
+	deterministic := queuedChild("deterministic-resume-error")
+	if err := store.CAS(ctx, "children", deterministic.ID, 0, storedChild{Child: deterministic}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = work.claimChild(ctx, deterministic.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.finishClaim(claim, Result{ID: deterministic.ID, ExitCode: 1}, errors.New("checkpoint generation mismatch")); err != nil {
+		t.Fatal(err)
+	}
+	deterministic, err = work.child(ctx, deterministic.ID)
+	if err != nil || deterministic.Status != ChildFailed || deterministic.retryCount != 0 {
+		t.Fatalf("deterministic error was retried from an old recoverable checkpoint: child=%+v err=%v", deterministic, err)
+	}
+}
+
+func TestCloseCancelsQueuedChildAndReleasesProcessLock(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	work := NewWork(store, 1, 1)
+	child := queuedChild("close-queued-child")
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.slots <- struct{}{} // Keep the admitted child queued until Close cancels its scope.
+	parentCtx, cancelParent := context.WithCancel(ctx)
+	if err := work.launch(parentCtx, child, false); err != nil {
+		t.Fatal(err)
+	}
+	cancelParent()
+	closeCtx, cancelClose := context.WithTimeout(ctx, time.Second)
+	defer cancelClose()
+	if err := work.Close(closeCtx); err != nil {
+		t.Fatal(err)
+	}
+	current, err := work.child(ctx, child.ID)
+	if err != nil || current.Status != ChildInterrupted || current.ExplicitCancel {
+		t.Fatalf("shutdown cancellation was confused with user cancellation: child=%+v err=%v", current, err)
+	}
+	release, acquired, err := store.TryChildProcessLock(ctx, child.ID)
+	if err != nil || !acquired {
+		t.Fatalf("Close did not release process ownership after draining: acquired=%v err=%v", acquired, err)
+	}
+	release()
+}
+
+func TestQueuedChildCannotLaunchWhileProcessLockHeld(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("locked-queue")
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	release, locked, err := store.TryChildProcessLock(ctx, child.ID)
+	if err != nil || !locked {
+		t.Fatalf("lock acquired=%v err=%v", locked, err)
+	}
+	defer release()
+	w := NewWork(store, 1, 1)
+	if err := w.launch(ctx, child, false); !errors.Is(err, ErrChildOwned) {
+		t.Fatalf("launch with held lock: %v", err)
+	}
+	persisted, err := w.child(ctx, child.ID)
+	if err != nil || persisted.Status != ChildQueued || persisted.attempt != child.attempt {
+		t.Fatalf("contended launch changed claim: %v %v", persisted.Status, err)
+	}
+}

@@ -46,7 +46,7 @@ func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) 
 			}
 		}
 		value, err = runtime.Service.Sessions(ctx, offset, limit)
-	case "events", "operations", "decisions", "output":
+	case "events", "operations", "decisions", "output", "supervision", "plan":
 		if len(args) != 2 {
 			return a.fail(2, errors.New("record inspection requires a run ID"), jsonl)
 		}

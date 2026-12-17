@@ -116,7 +116,11 @@ func (r *Runtime) Command(ctx context.Context, text string) (string, error) {
 		case "/tasks":
 			value, err = r.Service.Work.Tasks(ctx, parts[1])
 		case "/agents":
-			value, err = r.Service.Work.Children(ctx, parts[1])
+			if r.Service.Work == nil {
+				value = execution.SupervisionSnapshot{RunID: parts[1], Assignments: []execution.SupervisionAssignment{}}
+			} else {
+				value, err = r.Service.Work.Supervision(ctx, parts[1])
+			}
 		}
 		if err != nil {
 			return "", err

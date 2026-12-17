@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/diasYuri/opera/internal/adapters/processlock"
 	"github.com/diasYuri/opera/internal/modules/accounting"
 	"github.com/diasYuri/opera/internal/modules/records"
 	_ "modernc.org/sqlite"
@@ -21,6 +22,7 @@ var _ accounting.UsageStore = (*Store)(nil)
 type Store struct {
 	db        *sql.DB
 	Workspace string
+	path      string
 }
 type Document = records.Document
 
@@ -56,7 +58,7 @@ func Open(ctx context.Context, path, workspace string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, Workspace: workspace}
+	s := &Store{db: db, Workspace: workspace, path: path}
 	if err := s.migrate(ctx, path); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -115,6 +117,13 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 	return tx.Commit()
 }
 func (s *Store) Close() error { return s.db.Close() }
+
+// TryChildProcessLock supplies execution with an OS lock tied to the durable
+// database location. A successful lock proves any prior owner process exited.
+func (s *Store) TryChildProcessLock(ctx context.Context, id string) (func(), bool, error) {
+	return processlock.TryAcquire(ctx, filepath.Join(filepath.Dir(s.path), "child-locks"), id)
+}
+
 func (s *Store) Get(ctx context.Context, bucket, key string) (Document, error) {
 	d := Document{Key: key}
 	err := s.db.QueryRowContext(ctx, "SELECT data,version FROM opera_documents WHERE workspace=? AND bucket=? AND key=?", s.Workspace, bucket, key).Scan(&d.Data, &d.Version)
