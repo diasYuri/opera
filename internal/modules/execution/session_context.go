@@ -71,6 +71,43 @@ func (s *Service) RegisterContextTools(registry *tools.Registry) error {
 	}))
 }
 
+// ContextUsage is a local input estimate for the foreground conversation.
+// It is transient and independent of provider billing.
+type ContextUsage struct {
+	InputTokens, ContextTokens int64
+}
+
+// CheckpointUsage estimates the projected transcript while no live request
+// exists. Instructions, tools and hydrated media are measured on the next turn.
+func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metadata, raw []ai.Message) ContextUsage {
+	if s.SessionMemory != nil {
+		key := backstageKey{session: metadata.SessionID}
+		if metadata.ParentID != "" {
+			key.child = id
+		}
+		memory, extra, err := s.requestContext(ctx, id, key, metadata, raw)
+		if err != nil {
+			return ContextUsage{}
+		}
+		raw = withSharedContext(contextMessages(raw, memory), extra)
+	}
+	return ContextUsage{InputTokens: providers.EstimateTokens(ai.Context{Messages: raw})}
+}
+
+type usageObserverKey struct{}
+
+// WithContextUsage observes prepared requests and completed checkpoints.
+// The observer may be called by Backstage and must not block execution.
+func WithContextUsage(ctx context.Context, observe func(ContextUsage)) context.Context {
+	return context.WithValue(ctx, usageObserverKey{}, observe)
+}
+
+func reportContextUsage(ctx context.Context, window summarizer.Window) {
+	if observe, _ := ctx.Value(usageObserverKey{}).(func(ContextUsage)); observe != nil {
+		observe(ContextUsage{InputTokens: window.InputTokens, ContextTokens: window.ContextTokens})
+	}
+}
+
 type contextObservationKey struct{}
 
 type contextObservation struct {
@@ -98,7 +135,9 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 			return err
 		}
 		request.Context.Messages = messages
-		return s.reserveContext(ctx, request, summarizer.Measure(*request, s.ModelInfo, int64(s.MaxTokens)))
+		window := summarizer.Measure(*request, s.ModelInfo, int64(s.MaxTokens))
+		reportContextUsage(ctx, window)
+		return s.reserveContext(ctx, request, window)
 	}
 	run := request.Options.RunID
 	metadata, err := s.Metadata(ctx, run)
@@ -131,6 +170,9 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 		}
 		if window.InputTokens <= window.InputLimit {
 			*request = outgoing
+			if metadata.ParentID == "" {
+				reportContextUsage(ctx, window)
+			}
 			if err := s.reserveContext(ctx, request, window); err != nil {
 				return err
 			}
@@ -305,6 +347,7 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 	if err != nil {
 		return err
 	}
+	reportContextUsage(ctx, window)
 	candidate := summarizer.Candidate(raw, true)
 	var summaryErr error
 	if window.ShouldCompact() && candidate.Count > effective.Coverage(raw).Count {
@@ -317,6 +360,11 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 		return errors.Join(summaryErr, err)
 	}
 	s.materializeContext(ctx, session)
+	if summaryErr == nil && window.ShouldCompact() && ctx.Value(usageObserverKey{}) != nil {
+		if _, compacted, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, s.MaxTokens); err == nil {
+			reportContextUsage(ctx, compacted)
+		}
+	}
 	return summaryErr
 }
 

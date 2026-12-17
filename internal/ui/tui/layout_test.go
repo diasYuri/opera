@@ -469,6 +469,8 @@ func TestQuietChatLayout(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.version, m.provider, m.modelName, m.reasoningLevel = "v1.2.3", "openai", "gpt-6-luna", "medium"
+	m.footer.branch = "main"
+	m.footer.usage = execution.ContextUsage{InputTokens: 12400, ContextTokens: 128000}
 	m.homeDir = filepath.Join("home", "dev")
 	m.workspaceRoot, m.workspace = filepath.Join(m.homeDir, "git", "opera"), "opera"
 	m.appendUser("oi", "You")
@@ -481,12 +483,16 @@ func TestQuietChatLayout(t *testing.T) {
 	m = next.(model)
 	view := m.View().Content
 	lines := strings.Split(view, "\n")
-	for row, want := range map[int]string{1: "", 2: "", 3: "› oi", 4: "", 5: "", 6: "• Oi! Como posso ajudar?", 7: "", 19: "", 20: "› Ask Opera to do anything", 21: "", 22: "  gpt-6-luna medium", 23: "  /help shortcuts"} {
+	for row, want := range map[int]string{1: "", 2: "", 3: "› oi", 4: "", 5: "", 6: "• Oi! Como posso ajudar?", 7: "", 19: "", 20: "› Ask Opera to do anything", 21: ""} {
 		if got := strings.TrimRight(lines[row], " "); got != want {
 			t.Fatalf("row %d: got %q, want %q", row, got, want)
 		}
 	}
-	if !strings.HasPrefix(lines[0], "  ◯ Opera   "+filepath.Join("~", "git", "opera")) || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
+	if !strings.HasPrefix(lines[22], "  gpt-6-luna medium ") || !strings.HasSuffix(strings.TrimSpace(lines[22]), "~12.4k / 128k tokens") ||
+		!strings.HasPrefix(lines[23], "  "+filepath.Join("~", "git", "opera")+" (main)") || !strings.HasSuffix(strings.TrimSpace(lines[23]), "/help shortcuts") || ansi.StringWidth(lines[22]) != ansi.StringWidth(lines[23]) {
+		t.Fatalf("unexpected footer: %q", lines[22:])
+	}
+	if !strings.HasPrefix(lines[0], "  ◯ Opera") || strings.Contains(lines[0], "git") || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
 		t.Fatalf("unexpected idle view: %q", view)
 	}
 	next, _ = m.terminalUpdate(result)
@@ -520,5 +526,39 @@ func TestCompletionLabel(t *testing.T) {
 		if got := completionLabel(end.Add(-duration), end); got != "Worked for "+want+" · 14:19" {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestNarrowFooterPreservesContextAndRejectsLateUpdates(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true)
+	m.modelName, m.reasoningLevel = "gpt-6-luna", "high"
+	m.workspaceRoot, m.workspace = filepath.Join("long", strings.Repeat("界", 30), "opera"), "opera"
+	m.footer.branch = "main"
+	m.footer.updates = make(chan usageMsg, 1)
+	m.width = 42
+	usage := usageMsg{m.footer.usageGeneration, execution.ContextUsage{InputTokens: 12400, ContextTokens: 128000}}
+	send := func(msg tea.Msg) { next, _ := m.Update(msg); m = next.(model) }
+	send(usage)
+	lines := strings.Split(m.View().Content, "\n")
+	first, second := lines[len(lines)-2], lines[len(lines)-1]
+	if !strings.Contains(first, "gpt-6-luna high") || !strings.HasSuffix(strings.TrimSpace(first), "~12.4k tokens") || !strings.Contains(second, "opera (main)") || !strings.Contains(second, "/help") {
+		t.Fatalf("narrow footer: %q", lines[len(lines)-2:])
+	}
+	send(tea.FocusMsg{})
+	send(branchLabelMsg{m.footer.branchGeneration, "feature/界\x1b[2J\nfooter"})
+	send(branchLabelMsg{m.footer.branchGeneration - 1, "stale"})
+	if got := m.projectLine(""); strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "feature/界") || ansi.StringWidth(got) > m.contentWidth() {
+		t.Fatalf("branch: %q", got)
+	}
+	m.loadSessionView(SessionView{Usage: execution.ContextUsage{InputTokens: 851}})
+	send(usage)
+	if got := m.sessionLine(); !strings.Contains(got, "~851 tokens") || strings.Contains(got, "128k") {
+		t.Fatal(got)
+	}
+	m.clearConversation()
+	send(usage)
+	if got := m.sessionLine(); strings.Contains(got, "12.4k") || !strings.Contains(got, "— tokens") {
+		t.Fatal(got)
 	}
 }

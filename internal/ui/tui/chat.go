@@ -28,6 +28,7 @@ type ImageFollowUp interface {
 
 type model struct {
 	warnings     <-chan app.ContextWarning
+	footer       footerModel
 	ctx          context.Context
 	service      Executor
 	composer     composerModel
@@ -143,6 +144,7 @@ type ProviderModelChooser interface {
 }
 type recentSessionMsg SessionSummary
 type panelMsg struct {
+	usage         app.ContextUsage
 	text          string
 	err           error
 	title         string
@@ -171,6 +173,7 @@ func Chat(ctx context.Context, service Executor, input io.Reader, output io.Writ
 	warnings := make(chan app.ContextWarning, 32)
 	m := newModel(app.WithContextWarnings(ctx, warnings), service, initial, opts.NoMotion)
 	m.warnings = warnings
+	m.footer.updates = make(chan usageMsg, 16)
 	m.version = opts.Version
 	m.imageProtocol = terminalImageProtocol(output)
 	options := []tea.ProgramOption{tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx), tea.WithFPS(20)}
@@ -204,6 +207,12 @@ func (m model) nextWarning() tea.Cmd {
 func (m model) Init() tea.Cmd {
 	commands := []tea.Cmd{tea.RequestBackgroundColor}
 	var background []tea.Cmd
+	if cmd := m.readBranch(); cmd != nil {
+		background = append(background, cmd)
+	}
+	if m.footer.updates != nil {
+		background = append(background, m.nextUsage())
+	}
 	if reader, ok := m.service.(interface {
 		RecentSession(context.Context) (SessionSummary, error)
 	}); ok && m.resume.ID == "" && m.resume.Prompt == "" && m.modelName != "" {
@@ -241,6 +250,12 @@ func (m model) Init() tea.Cmd {
 func (m model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(message)
 	settled := next.(model)
+	_, focus := message.(tea.FocusMsg)
+	_, shell := message.(shellResultMsg)
+	if focus || shell || m.workspaceRoot != settled.workspaceRoot || m.run.stream != nil && settled.run.stream == nil {
+		settled.footer.branchGeneration++
+		cmd = tea.Batch(cmd, settled.readBranch())
+	}
 	if _, animation := message.(frameMsg); !animation {
 		settled.resize()
 		if len(m.todoLines()) != len(settled.todoLines()) {
@@ -258,6 +273,16 @@ func (m model) busy() bool {
 
 func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
+	case branchLabelMsg:
+		if msg.generation == m.footer.branchGeneration {
+			m.footer.branch = msg.label
+		}
+		return m, nil
+	case usageMsg:
+		if msg.generation == m.footer.usageGeneration {
+			m.footer.usage = msg.usage
+		}
+		return m, m.nextUsage()
 	case recentSessionMsg:
 		if m.previous == "" && len(m.conversation.entries) == 0 {
 			m.recentSession = activityPreview(msg.Title)
@@ -401,6 +426,10 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			title = "Session details"
 		}
 		if msg.err == nil {
+			if title == "compact" {
+				m.resetUsage()
+				m.footer.usage = msg.usage
+			}
 			m.showReport(title, msg.text)
 		} else {
 			m.lastError = msg.err.Error()
@@ -911,7 +940,13 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return m, func() tea.Msg {
 						v, e := commander.Command(m.ctx, commandName+" "+id)
-						return panelMsg{text: v, err: e, title: strings.TrimPrefix(commandName, "/"), runGeneration: generation}
+						result := panelMsg{text: v, err: e, title: strings.TrimPrefix(commandName, "/"), runGeneration: generation}
+						if browser, ok := m.service.(SessionBrowser); ok && e == nil && commandName == "/compact" {
+							if view, err := browser.ReadSession(m.ctx, id, 0); err == nil {
+								result.usage = view.Usage
+							}
+						}
+						return result
 					}
 				}
 			}

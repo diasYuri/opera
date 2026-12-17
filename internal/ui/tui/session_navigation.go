@@ -212,6 +212,8 @@ func (m *model) openSessionPicker(tree bool) tea.Cmd {
 func (m *model) loadSessionView(view SessionView) {
 	m.navigation.stop()
 	m.run.detach()
+	m.resetUsage()
+	m.footer.usage = view.Usage
 	m.question = nil
 	m.navigation.selected = &view.Summary
 	m.approval = nil
@@ -259,6 +261,7 @@ func (m *model) clearConversation() {
 	m.resume = app.Request{}
 	m.retryPrevious = false
 	m.run.detach()
+	m.resetUsage()
 	m.approval = nil
 	m.lastError = ""
 	m.runDetails = ""

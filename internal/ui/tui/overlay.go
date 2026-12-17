@@ -48,7 +48,7 @@ func (m model) surfaceHeader() []string {
 	if m.height < 4 {
 		return nil
 	}
-	lines := strings.Split(m.header(true), "\n")
+	lines := strings.Split(m.header(), "\n")
 	return lines[:min(len(lines), m.height-3)]
 }
 

@@ -37,11 +37,18 @@ func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 	}
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(layeredSummary))
 	runtime := openContextRuntime(t, ctx, cfg, imageContextProvider{namedProvider{firstProvider}}, core.Options{Profile: core.ProfileHeadless})
-	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect the code", ImagePaths: []string{"sample.png"}}, nil)
+	var readings []execution.ContextUsage
+	observed := execution.WithContextUsage(ctx, func(usage execution.ContextUsage) { readings = append(readings, usage) })
+	first, err := runtime.Service.Execute(observed, execution.Request{Prompt: "inspect the code", ImagePaths: []string{"sample.png"}}, nil)
 	if err != nil || first.Text != verbose {
 		t.Fatalf("main response changed: %q %v", first.State, err)
 	}
 	requests := firstProvider.Requests()
+	if len(readings) < 3 || readings[0].InputTokens != providers.EstimateTokens(requests[0].Context) ||
+		readings[0].ContextTokens <= 0 || readings[1].InputTokens <= readings[0].InputTokens ||
+		readings[len(readings)-1].InputTokens >= readings[1].InputTokens {
+		t.Fatalf("expected input, completed checkpoint and smaller compacted context, got %+v", readings)
+	}
 	if len(requests) != 2 || len(requests[1].Context.Tools) != 0 ||
 		requests[1].Options.SessionID == requests[0].Options.SessionID ||
 		!strings.HasPrefix(requests[1].Options.SessionID, "compaction-") {
@@ -634,5 +641,34 @@ func TestLegacySessionHeadUsesCheckpointCompletionOnReplay(t *testing.T) {
 	memory, err = runtime.Service.SessionMemory.Read(ctx, newest.SessionID)
 	if err != nil || memory.HeadRun != newest.ID {
 		t.Fatalf("historical replay took over a legacy session: %q %v", memory.HeadRun, err)
+	}
+}
+
+func TestAutomaticCompactionRetriesOversizedSummary(t *testing.T) {
+	ctx := context.Background()
+	verbose := strings.Repeat("verbose result to archive in the durable transcript. ", 3200)
+	oversized := layeredSummary + strings.Repeat("é", summarizer.MemoryTokens/2)
+	provider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(oversized), agenttest.TextTurn(layeredSummary))
+	cfg := configuration(t)
+	cfg.Values["model"] = config.Value{Value: "gpt-6-luna", Source: "test"}
+	runtime := openContextRuntime(t, ctx, cfg, namedProvider{provider}, core.Options{Profile: core.ProfileHeadless})
+	defer closeRuntime(t, runtime)
+	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+	if err != nil || result.Text != verbose {
+		t.Fatalf("main response changed: %v", err)
+	}
+	memory, err := runtime.Service.SessionMemory.Read(ctx, result.SessionID)
+	if err != nil || memory.Projection.Count != 2 || memory.Markdown != layeredSummary+"\n" {
+		t.Fatalf("valid retry was not published: coverage=%d err=%v", memory.Projection.Count, err)
+	}
+	requests := provider.Requests()
+	for _, request := range requests {
+		if request.Model.ID != "gpt-6-luna" {
+			t.Fatalf("unexpected model %q", request.Model.ID)
+		}
+	}
+	if len(requests) != 3 || requests[1].Context.SystemPrompt == requests[2].Context.SystemPrompt ||
+		requests[1].Context.Messages[0].Content[0].Text != requests[2].Context.Messages[0].Content[0].Text {
+		t.Fatal("retry must tighten instructions and preserve the same evidence")
 	}
 }

@@ -128,12 +128,23 @@ func (m *model) start(request app.Request) tea.Cmd {
 	}
 	m.navigation.stop()
 	m.run.prepare(m.ctx)
+	m.footer.usageGeneration++
 	return m.openRun(request)
 }
 
 func (m model) openRun(request app.Request) tea.Cmd {
 	return func() tea.Msg {
-		stream := m.service.OpenRun(m.ctx, request)
+		ctx := m.ctx
+		if updates := m.footer.updates; updates != nil {
+			generation := m.footer.usageGeneration
+			ctx = app.WithContextUsage(ctx, func(usage app.ContextUsage) {
+				select {
+				case updates <- usageMsg{generation, usage}:
+				default:
+				}
+			})
+		}
+		stream := m.service.OpenRun(ctx, request)
 		return runOpened{m.run.generation, stream, stream.Events(m.run.ctx)}
 	}
 }

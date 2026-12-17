@@ -35,6 +35,7 @@ type HistoryMessage struct {
 }
 
 type SessionView struct {
+	Usage    execution.ContextUsage
 	Summary  SessionSummary
 	Messages []HistoryMessage
 }

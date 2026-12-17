@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
+	"github.com/diasYuri/opera/internal/adapters/platform"
 	"github.com/diasYuri/opera/internal/core"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -225,6 +226,10 @@ func promptLoginInput(ctx context.Context, notify func(execution.LoginNotice) er
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+func (*chatSession) GitBranch(ctx context.Context, root string) string {
+	return platform.GitBranch(ctx, root)
 }
 
 func (s *chatSession) SessionInfo() (string, string, string) {
@@ -946,7 +951,8 @@ func (s *chatSession) ReadSession(ctx context.Context, id string, version uint64
 		}
 		messages = append(messages, ui.HistoryMessage{ID: fmt.Sprintf("history:%s:%d", id, index), Role: role, Text: contextfiles.RedactText(text.String()), Intermediate: message.Role == ai.RoleAssistant && len(message.ToolCalls) > 0})
 	}
-	return ui.SessionView{Summary: entry, Messages: messages}, nil
+	usage := service.CheckpointUsage(ctx, id, metadata, snapshot.Agent.Transcript)
+	return ui.SessionView{Summary: entry, Messages: messages, Usage: usage}, nil
 }
 
 func (s *chatSession) BranchSession(ctx context.Context, id string, version uint64) (string, error) {

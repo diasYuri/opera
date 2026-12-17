@@ -47,6 +47,9 @@ func newModel(ctx context.Context, service Executor, initial execution.Request, 
 func (m *model) refreshContext() {
 	if info, ok := m.service.(SessionInfo); ok {
 		workspace, provider, name := info.SessionInfo()
+		if (m.modelName != name || m.provider != displayProvider(provider)) && !m.run.opening && m.run.stream == nil {
+			m.resetUsage()
+		}
 		m.provider, m.modelName = displayProvider(provider), name
 		if workspace != "" {
 			m.workspaceRoot, m.workspace = workspace, filepath.Base(workspace)
@@ -103,38 +106,15 @@ func (m *model) sizeEditor() {
 	m.composer.editor.SetHeight(min(5, max(1, m.height-4), lines))
 }
 
-func (m model) sessionLine() string {
-	t := m.theme()
-	parts := []string{}
-	if m.modelName != "" {
-		name := strings.TrimPrefix(m.modelName, m.provider+"/")
-		parts = append(parts, t.model.Render(strings.Join(strings.Fields(safeText(name+" "+m.reasoningLevel)), " ")))
-	}
-	if m.workspace != "" && (m.height < 12 || m.width < 24 || m.workspaceRoot == "") {
-		parts = append(parts, t.success.Render(strings.ReplaceAll(safeText(m.workspace), "\n", " ")))
-	}
-	line := strings.Join(parts, t.muted.Render(" · "))
-	if m.runtimeMode != "" && m.runtimeMode != execution.RuntimeModeDefault {
-		if mode, err := execution.ResolveRuntimeMode(m.runtimeMode); err == nil {
-			label := strings.ToLower(mode.Name)
-			if line != "" {
-				line += t.muted.Render(" · ")
-			}
-			line += t.info.Render(safeText(label))
-		}
-	}
-	return line
-}
-
 // renderHelpLine keeps each shortcut readable while giving its action key a
 // stronger accent, similar to the compact context hints in Codex.
-func (m model) renderHelpLine() string {
+func (m model) renderHelpLine(hint string, width int) string {
 	t := m.theme()
-	parts := strings.Split(m.helpLine(), " · ")
+	parts := strings.Split(hint, " · ")
 	used := 0
 	for i, part := range parts {
 		used += ansi.StringWidth(part)
-		if i > 0 && used > m.contentWidth() {
+		if i > 0 && used > width {
 			parts = parts[:i]
 			break
 		}
@@ -146,7 +126,7 @@ func (m model) renderHelpLine() string {
 			parts[i] = t.muted.Render(part)
 		}
 	}
-	return strings.Join(parts, t.muted.Render(" · "))
+	return ansi.Truncate(strings.Join(parts, t.muted.Render(" · ")), width, "…")
 }
 
 func isHelpKey(value string) bool {
@@ -194,25 +174,9 @@ func (m model) updateFrame(msg frameMsg) (tea.Model, tea.Cmd) {
 	return m, m.animate()
 }
 
-func (m model) header(compact bool) string {
+func (m model) header() string {
 	t := m.theme()
 	title := t.accent.Render("◯ ") + t.text.Bold(true).Render("Opera")
-	if !compact && m.width >= 24 && m.height >= 12 && m.workspaceRoot != "" {
-		path := m.workspaceRoot
-		if m.homeDir != "" {
-			if path == m.homeDir {
-				path = "~"
-			} else if rest, ok := strings.CutPrefix(path, m.homeDir+string(filepath.Separator)); ok {
-				path = "~" + string(filepath.Separator) + rest
-			}
-		}
-		path = strings.ReplaceAll(safeText(path), "\n", " ")
-		available := m.contentWidth() - ansi.StringWidth(title) - 3
-		if cut := ansi.StringWidth(path) - available; cut > 0 {
-			path = ansi.TruncateLeft(path, cut+1, "…")
-		}
-		title += "   " + t.muted.Render(path)
-	}
 	if m.version != "" {
 		version := strings.Join(strings.Fields(safeText(m.version)), " ")
 		if gap := m.contentWidth() - ansi.StringWidth(title) - ansi.StringWidth(version); gap >= 4 {
@@ -388,7 +352,6 @@ func (m model) queuedStackView() string {
 // resize uses these same blocks to give the history the remaining terminal rows.
 func (m model) defaultFixedParts() []string {
 	t := m.theme()
-	width := m.contentWidth()
 	var parts []string
 	if m.approval != nil {
 		parts = append(parts, m.approvalView())
@@ -429,11 +392,10 @@ func (m model) defaultFixedParts() []string {
 	if m.question == nil && m.approval == nil && len(m.completions) > 0 {
 		parts = append(parts, m.completionView())
 	}
-	if session := m.sessionLine(); session != "" {
-		parts = append(parts, ansi.Truncate(session, width, "…"))
-	}
+	parts = append(parts, m.sessionLine())
+	var hint string
 	if m.question == nil && (m.approval != nil || len(m.completions) == 0) {
-		hint := m.renderHelpLine()
+		hint = m.helpLine()
 		if n := len(m.attachments) + len(m.pastedImages); n > 0 && m.approval == nil {
 			label := "attachment"
 			if n > 1 {
@@ -442,10 +404,10 @@ func (m model) defaultFixedParts() []string {
 			if n == 1 && (len(m.pastedImages) > 0 || m.attachments[0].Kind == "image") {
 				label = "image"
 			}
-			hint = m.theme().muted.Render(fmt.Sprintf("%d %s · ", n, label)) + hint
+			hint = fmt.Sprintf("%d %s · ", n, label) + hint
 		}
-		parts = append(parts, ansi.Truncate(hint, width, "…"))
 	}
+	parts = append(parts, m.projectLine(hint))
 	if footer := m.extensionFooter(); footer != "" && m.approval == nil {
 		parts = append(parts, footer)
 	}
@@ -505,7 +467,7 @@ func (m model) View() tea.View {
 	if m.compactApproval() {
 		parts = append(parts, m.inset(m.approvalView()))
 		if blockRows(parts) < m.height {
-			parts = append(parts, m.inset(m.renderHelpLine()))
+			parts = append(parts, m.inset(m.renderHelpLine(m.helpLine(), m.contentWidth())))
 		}
 	} else if m.loginInProgress() || m.overlay.selecting || m.overlay.panelOpen {
 		for _, part := range m.surfaceParts() {
@@ -513,7 +475,7 @@ func (m model) View() tea.View {
 		}
 	} else {
 		if m.historyTop() > 0 {
-			parts = append(parts, m.inset(m.header(false)))
+			parts = append(parts, m.inset(m.header()))
 		}
 		fixed := m.defaultFixedParts()
 		if m.conversation.Height() > 0 {
@@ -549,6 +511,7 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
+	view.ReportFocus = true
 	view.MouseMode = tea.MouseModeCellMotion
 	return view
 }
@@ -590,7 +553,7 @@ func (m model) historyTop() int {
 	if m.height < 6 {
 		return 0
 	}
-	return strings.Count(m.header(false), "\n") + 1
+	return strings.Count(m.header(), "\n") + 1
 }
 
 func blockRows(parts []string) int {
