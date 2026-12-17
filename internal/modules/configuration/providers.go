@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,9 +25,11 @@ var providerNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 type CustomProvider struct {
 	Name         string                `json:"name"`
 	BaseURL      string                `json:"baseUrl"`
-	ProviderType string                `json:"provider_type"`
+	ProviderType string                `json:"providerType"`
+	APIKeyHeader string                `json:"apiKeyHeader,omitempty"`
 	APIKey       string                `json:"-"`
 	APIKeyHelper string                `json:"-"`
+	Headers      map[string]string     `json:"-"`
 	Models       []CustomProviderModel `json:"models"`
 }
 
@@ -36,9 +39,11 @@ func (p *CustomProvider) UnmarshalJSON(raw []byte) error {
 	var value struct {
 		Name         string                `json:"name"`
 		BaseURL      string                `json:"baseUrl"`
-		ProviderType string                `json:"provider_type"`
-		APIKey       string                `json:"apikey"`
-		APIKeyHelper string                `json:"apikeyhelper"`
+		ProviderType string                `json:"providerType"`
+		APIKeyHeader string                `json:"apiKeyHeader,omitempty"`
+		APIKey       string                `json:"apiKey"`
+		APIKeyHelper string                `json:"apiKeyHelper"`
+		Headers      map[string]string     `json:"headers"`
 		Models       []CustomProviderModel `json:"models"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -50,7 +55,7 @@ func (p *CustomProvider) UnmarshalJSON(raw []byte) error {
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return errors.New("invalid provider JSON")
 	}
-	*p = CustomProvider{Name: value.Name, BaseURL: value.BaseURL, ProviderType: value.ProviderType, APIKey: value.APIKey, APIKeyHelper: value.APIKeyHelper, Models: value.Models}
+	*p = CustomProvider{Name: value.Name, BaseURL: value.BaseURL, ProviderType: value.ProviderType, APIKeyHeader: value.APIKeyHeader, APIKey: value.APIKey, APIKeyHelper: value.APIKeyHelper, Headers: value.Headers, Models: value.Models}
 	return nil
 }
 
@@ -135,7 +140,7 @@ func (p CustomProvider) Validate() error {
 		return errors.New("name must be a lowercase provider identifier (letters, numbers, dot, underscore or hyphen)")
 	}
 	if p.ProviderType != "openai" && p.ProviderType != "anthropic" {
-		return errors.New("provider_type must be openai or anthropic")
+		return errors.New("providerType must be openai or anthropic")
 	}
 	parsed, err := url.Parse(p.BaseURL)
 	if err != nil || parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -145,16 +150,19 @@ func (p CustomProvider) Validate() error {
 		return errors.New("baseUrl must use HTTPS except for loopback hosts")
 	}
 	if (strings.TrimSpace(p.APIKey) == "") == (strings.TrimSpace(p.APIKeyHelper) == "") {
-		return errors.New("configure exactly one of apikey or apikeyhelper")
+		return errors.New("configure exactly one of apiKey or apiKeyHelper")
 	}
 	if strings.ContainsAny(p.APIKey, "\x00\r\n\x1b") || strings.ContainsAny(p.APIKeyHelper, "\x00\r\n\x1b") {
 		return errors.New("credential fields cannot contain control characters")
 	}
 	if p.APIKeyHelper != "" && !filepath.IsAbs(p.APIKeyHelper) {
-		return errors.New("apikeyhelper must be an absolute executable path")
+		return errors.New("apiKeyHelper must be an absolute executable path")
 	}
 	if len(p.APIKey) > 64*1024 || len(p.APIKeyHelper) > 4096 {
 		return errors.New("credential field exceeds its size limit")
+	}
+	if err := validateCustomProviderHeaders(p.APIKeyHeader, p.Headers); err != nil {
+		return err
 	}
 	if len(p.Models) == 0 {
 		return errors.New("models must contain at least one model")
@@ -199,6 +207,77 @@ func (p CustomProvider) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validateCustomProviderHeaders(apiKeyHeader string, headers map[string]string) error {
+	if apiKeyHeader != "" && !validCustomHeaderName(apiKeyHeader) {
+		return errors.New("apiKeyHeader must be a valid custom HTTP header name")
+	}
+	if apiKeyHeader != "" && reservedCustomHeader(apiKeyHeader) {
+		return errors.New("apiKeyHeader cannot be a standard authentication or transport header")
+	}
+	if len(headers) > 64 {
+		return errors.New("headers cannot contain more than 64 entries")
+	}
+	seen := make(map[string]struct{}, len(headers))
+	for name, value := range headers {
+		if !validCustomHeaderName(name) || reservedAdditionalHeader(name) {
+			return errors.New("headers contain an invalid or reserved HTTP header name")
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		if _, exists := seen[canonical]; exists {
+			return errors.New("headers contain duplicate header names")
+		}
+		seen[canonical] = struct{}{}
+		if apiKeyHeader != "" && strings.EqualFold(name, apiKeyHeader) {
+			return errors.New("apiKeyHeader cannot also appear in headers")
+		}
+		if value == "" || len(value) > 8*1024 || !validCustomHeaderValue(value) {
+			return errors.New("headers values must be non-empty valid HTTP header values up to 8 KiB")
+		}
+	}
+	return nil
+}
+
+func validCustomHeaderName(name string) bool {
+	if name == "" || len(name) > 256 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validCustomHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func reservedCustomHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "authorization", "proxy-authorization", "proxy-authenticate", "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
+func reservedAdditionalHeader(name string) bool {
+	return reservedCustomHeader(name) || strings.EqualFold(name, "X-API-Key")
 }
 
 func validThinkingLevel(level string) bool {

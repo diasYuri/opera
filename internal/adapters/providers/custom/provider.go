@@ -20,15 +20,16 @@ func Entry(def config.CustomProvider) providercatalog.Entry {
 	return providercatalog.Entry{ID: id, Name: def.Name, Description: "Custom " + def.ProviderType + " provider", KnownModels: func() []ai.Model { return newCustomProvider(nil, id, "", def).listed }, Factory: func(_ context.Context, _ config.Resolved, _ func(context.Context, string) (string, error)) (providers.Provider, error) {
 		var provider providers.Provider
 		var api string
+		headers := requestHeaderMiddleware(def.APIKeyHeader, def.Headers)
 		switch def.ProviderType {
 		case "openai":
-			provider = openai.NewCompatible(def.BaseURL, openai.WithEnvLookup(func(string) string { return "" }))
+			provider = openai.NewCompatible(def.BaseURL, openai.WithEnvLookup(func(string) string { return "" }), openai.WithMiddleware(headers))
 			api = "openai-completions"
 		case "anthropic":
-			provider = anthropic.New(anthropic.WithBaseURL(def.BaseURL), anthropic.WithEnvLookup(func(string) string { return "" }))
+			provider = anthropic.New(anthropic.WithBaseURL(def.BaseURL), anthropic.WithEnvLookup(func(string) string { return "" }), anthropic.WithMiddleware(headers))
 			api = "anthropic-messages"
 		default:
-			return nil, fmt.Errorf("custom provider %q has unsupported provider_type", def.Name)
+			return nil, fmt.Errorf("custom provider %q has unsupported providerType", def.Name)
 		}
 		return newCustomProvider(provider, id, api, def), nil
 	}}
