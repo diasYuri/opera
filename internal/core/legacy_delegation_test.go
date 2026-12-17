@@ -20,7 +20,7 @@ import (
 const (
 	legacyDelegationRunID           = "legacy-parent-01"
 	legacyDelegationToolGeneration  = "859131014811df03f3c1a4ebd1d385785aea9296cbe83e2e0488da899ab4ce63"
-	legacyDelegationSkillGeneration = "0121682323c1e763a9155c1d495e2a1c11c00585f8fb03899cf1518049d17fe4"
+	legacyDelegationSkillGeneration = ""
 	legacyDelegationModeDigest      = "6d921a815ce6fddc212df4b17f375b99fb39d2d3ee7ab64826989156120a50c6"
 	legacyDelegationProfileDigest   = "9b4ec3b70344fa06558c4b4324fd711f932ad6a2b1d1ef1baedee23404ccef9e"
 )
@@ -89,6 +89,9 @@ func TestLegacyDelegationFixtureCanBeInspected(t *testing.T) {
 }
 
 func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
+	// This legacy checkpoint predates the built-in skill catalog. Keep the
+	// user's installed skills out of the fixture so its catalog digest is stable.
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
 	cfg := configuration(t)
 	runtime := seedLegacyDelegationFixture(t, cfg)
 	closeRuntime(t, runtime)
