@@ -267,10 +267,24 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	}
 	node, ok := delegationNodeByID(plan, nodeID)
 	if !ok {
+		if archived, found := rejectedDelegationNodeByID(plan.RejectedHistory, nodeID); found {
+			if decision == "reject" && archived.Attempt == attempt && strings.TrimSpace(archived.Rejected) == strings.TrimSpace(evidence) {
+				return plan, nil
+			}
+			return DelegationPlan{}, archivedReviewError(plan, archived)
+		}
 		return DelegationPlan{}, errors.New("delegation node does not belong to this parent")
 	}
 	if node.Owner == "child" && node.Attempt != attempt {
 		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect child %s and supply current attempt %d", attempt, node.ChildID, node.Attempt)
+	}
+	if node.State == "accepted" || node.State == "rejected" {
+		sameDecision := decision == "accept" && node.State == "accepted" && strings.TrimSpace(node.Evidence) == strings.TrimSpace(evidence) ||
+			decision == "reject" && node.State == "rejected" && strings.TrimSpace(node.Rejected) == strings.TrimSpace(evidence)
+		if sameDecision {
+			return plan, nil
+		}
+		return DelegationPlan{}, errors.New("delegation node already has a final review with a different decision")
 	}
 	for _, dependency := range node.DependsOn {
 		prerequisite, found := delegationNodeByID(plan, dependency)
@@ -286,9 +300,6 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	}
 	if decision == "reject" && node.Owner == "child" && node.State != "review" && node.State != "blocked" {
 		return DelegationPlan{}, errors.New("child assignment must settle before it can be rejected")
-	}
-	if node.State == "accepted" || node.State == "rejected" {
-		return DelegationPlan{}, errors.New("delegation node already has a final review")
 	}
 	updated, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 		for i := range current.Nodes {
@@ -315,6 +326,43 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		return w.ScheduleDelegationPlan(ctx, parent)
 	}
 	return updated, nil
+}
+
+func rejectedDelegationNodeByID(nodes []DelegationNode, id string) (DelegationNode, bool) {
+	for _, node := range nodes {
+		if node.ID == id {
+			return node, true
+		}
+	}
+	return DelegationNode{}, false
+}
+
+func archivedReviewError(plan DelegationPlan, archived DelegationNode) error {
+	current, ok := currentDelegationAttempt(plan, archived)
+	if !ok {
+		return fmt.Errorf("delegation node %q is archived rejected history from attempt %d; inspect its history before replanning", archived.ID, archived.Attempt)
+	}
+	if current.Attempt > 0 {
+		return fmt.Errorf("delegation node %q is archived rejected history from attempt %d; inspect its history and review current node %q at attempt %d", archived.ID, archived.Attempt, current.ID, current.Attempt)
+	}
+	return fmt.Errorf("delegation node %q is archived rejected history; inspect its history and current node %q", archived.ID, current.ID)
+}
+
+func currentDelegationAttempt(plan DelegationPlan, archived DelegationNode) (DelegationNode, bool) {
+	if archived.SupersededBy != "" {
+		if node, ok := delegationNodeByID(plan, archived.SupersededBy); ok {
+			return node, true
+		}
+	}
+	var match DelegationNode
+	matches := 0
+	for _, node := range plan.Nodes {
+		if node.TaskID == archived.TaskID {
+			match = node
+			matches++
+		}
+	}
+	return match, matches == 1
 }
 
 func delegationNodeByID(plan DelegationPlan, id string) (DelegationNode, bool) {

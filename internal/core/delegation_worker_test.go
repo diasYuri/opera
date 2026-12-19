@@ -16,6 +16,7 @@ import (
 	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
@@ -499,8 +500,11 @@ func findDelegationNode(plan execmod.DelegationPlan, id string) (execmod.Delegat
 
 type rejectedReviewProvider struct {
 	*providertest.FakeProvider
-	root string
-	turn int
+	root               string
+	turn               int
+	sawArchivedReview  bool
+	sawArchivedListing bool
+	sawSynthesis       bool
 }
 
 func (p *rejectedReviewProvider) ID() string { return "openai" }
@@ -524,6 +528,16 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 		}
 		return fakeEvents(ctx, r, ai.TextDelta{Text: "Unrelated response."})
 	}
+	synthesisEvidence := childSynthesisEvidence(r)
+	if synthesisEvidence != "" {
+		p.sawSynthesis = true
+		if strings.Contains(synthesisEvidence, "Unrelated response.") {
+			return nil, errors.New("rejected child result leaked into parent synthesis")
+		}
+		if !strings.Contains(synthesisEvidence, "Checked git status and diff.") {
+			return nil, errors.New("accepted child result was missing from parent synthesis")
+		}
+	}
 	p.turn++
 	switch p.turn {
 	case 1, 5:
@@ -538,11 +552,94 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 		return fakeEvents(ctx, r, toolCall("plan-"+id, "subagent_plan", fmt.Sprintf(`{"decision":"delegate","reason":"review worktree","nodes":[{"id":"%s","owner":"child","objective":"Review worktree","deliverable":"Git status","read_scope":["."]}]}`, id)))
 	case 3:
 		return fakeEvents(ctx, r, toolCall("reject", "subagent_review", `{"node_id":"standards","decision":"reject","evidence":"unrelated response"}`))
+	case 6:
+		return fakeEvents(ctx, r, toolCall("list-after-replan", "subagent_list", `{}`))
 	case 7:
+		return fakeEvents(ctx, r, toolCall("repeat-reject", "subagent_review", `{"node_id":"standards","attempt":1,"decision":"reject","evidence":"unrelated response"}`))
+	case 8:
+		return fakeEvents(ctx, r, ai.TextDelta{Text: "Wait for the replacement result before reviewing it."})
+	case 9:
+		if !hasArchivedReviewResult(r, "standards", "retry") || !hasArchivedChildListing(r, "standards", "retry") {
+			return nil, errors.New("repeated archived review or child listing omitted history/current attempt state")
+		}
+		p.sawArchivedReview = true
+		p.sawArchivedListing = true
 		return fakeEvents(ctx, r, toolCall("accept", "subagent_review", `{"node_id":"retry","decision":"accept","evidence":"verified status"}`))
 	default:
 		return fakeEvents(ctx, r, ai.TextDelta{Text: "Reporting review progress."})
 	}
+}
+
+func childSynthesisEvidence(request providers.StreamRequest) string {
+	for _, message := range request.Context.Messages {
+		for _, block := range message.Content {
+			if strings.Contains(block.Text, "Opera child evidence ") {
+				return block.Text
+			}
+		}
+	}
+	return ""
+}
+
+func hasArchivedReviewResult(request providers.StreamRequest, archivedID, currentID string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_review" {
+			continue
+		}
+		raw := message.ToolResult.Details
+		if len(raw) == 0 && len(message.ToolResult.Content) > 0 {
+			raw = json.RawMessage(message.ToolResult.Content[0].Text)
+		}
+		var plan execmod.DelegationPlan
+		if json.Unmarshal(raw, &plan) != nil {
+			continue
+		}
+		archived := false
+		for _, node := range plan.RejectedHistory {
+			if node.ID == archivedID && node.SupersededBy == currentID {
+				archived = true
+				break
+			}
+		}
+		if !archived {
+			continue
+		}
+		for _, node := range plan.Nodes {
+			if node.ID == currentID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasArchivedChildListing(request providers.StreamRequest, archivedNodeID, currentNodeID string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
+			continue
+		}
+		raw := message.ToolResult.Details
+		if len(raw) == 0 && len(message.ToolResult.Content) > 0 {
+			raw = json.RawMessage(message.ToolResult.Content[0].Text)
+		}
+		var children []struct {
+			NodeID         string `json:"node_id"`
+			RunState       string `json:"run_state"`
+			DeliveryState  string `json:"delivery_state"`
+			Archived       bool   `json:"archived"`
+			CurrentNodeID  string `json:"current_node_id"`
+			CurrentAttempt uint64 `json:"current_attempt"`
+		}
+		if json.Unmarshal(raw, &children) != nil {
+			continue
+		}
+		for _, child := range children {
+			if child.NodeID == archivedNodeID && child.RunState == "completed" && child.DeliveryState == "rejected" && child.Archived && child.CurrentNodeID == currentNodeID && child.CurrentAttempt > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestRejectedReviewReplansWorktree(t *testing.T) {
@@ -572,12 +669,52 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("review: %v %v", result.ExitCode, err)
 	}
+	if !p.sawArchivedReview {
+		t.Fatal("scripted provider did not receive the archived rejection and current attempt after repeating its review")
+	}
+	if !p.sawArchivedListing {
+		t.Fatal("scripted provider did not receive archived run/delivery state from subagent_list")
+	}
+	if !p.sawSynthesis {
+		t.Fatal("scripted provider did not receive final child evidence for synthesis")
+	}
 	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
 	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "retry" || plan.Nodes[0].State != "accepted" {
 		t.Fatalf("plan: %+v %v", plan, err)
 	}
 	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].Rejected != "unrelated response" || plan.RejectedHistory[0].ChildID == plan.Nodes[0].ChildID {
 		t.Fatalf("rejection history: %+v", plan.RejectedHistory)
+	}
+	if plan.RejectedHistory[0].SupersededBy != "retry" {
+		t.Fatalf("archived rejection points to %q, want current node retry", plan.RejectedHistory[0].SupersededBy)
+	}
+	inspection, err := runtime.Service.InspectRecords(ctx, result.ID, "supervision", execmod.InspectFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var supervision execmod.SupervisionSnapshot
+	if err := json.Unmarshal(inspection, &supervision); err != nil {
+		t.Fatal(err)
+	}
+	if supervision.Plan == nil || supervision.Plan.State != "accepted" || len(supervision.Assignments) != 2 {
+		t.Fatalf("public supervision inspection omitted archive history: %+v", supervision)
+	}
+	archived := supervision.Assignments[0]
+	if archived.NodeID != "standards" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry" {
+		t.Fatalf("public supervision archive = %+v", archived)
+	}
+	workSnapshot, modelSupervision, err := execmod.LoadWorkContext(ctx, runtime.Service.Work, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelState := execmod.DeriveTaskState(workSnapshot, modelSupervision, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+	rejectedSummary := strings.Join(modelState.RejectedAttempts, " ")
+	acceptedSummary := strings.Join(modelState.AcceptedOutcomes, " ")
+	if !strings.Contains(rejectedSummary, "standards") || !strings.Contains(rejectedSummary, "archived") || !strings.Contains(rejectedSummary, "retry") {
+		t.Fatalf("model state omitted rejected archive/current attempt: %+v", modelState)
+	}
+	if !strings.Contains(acceptedSummary, "retry") || strings.Contains(acceptedSummary, "unrelated response") {
+		t.Fatalf("model state mixed rejected evidence into accepted outcomes: %+v", modelState)
 	}
 	if got := runToolErrors(ctx, runtime, plan.Nodes[0].ChildID); !strings.Contains(got, "git_status: error=false") || !strings.Contains(got, "git_diff: error=false") || !strings.Contains(got, "+review-evidence") {
 		t.Fatalf("child status: %s", got)

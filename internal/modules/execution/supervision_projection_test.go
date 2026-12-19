@@ -65,6 +65,48 @@ func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *te
 	}
 }
 
+func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	for _, child := range []Child{
+		{ID: "rejected-run", ParentID: "root-run", Status: ChildCompleted, Outcome: Result{State: "completed", Text: "rejected private result"}, attempt: 1},
+		{ID: "current-run", ParentID: "root-run", Status: ChildCompleted, Outcome: Result{State: "completed", Text: "current private result"}, attempt: 1},
+	} {
+		if err := store.Put(ctx, "children", child.ID, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := DelegationPlan{
+		ParentID: "root-run", RootID: "root-run", Workspace: "/workspace", Revision: 2,
+		Decision:        "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old-review", TaskID: "task-1", Owner: "child", State: "rejected", ChildID: "rejected-run", Attempt: 1, Rejected: "missing check", SupersededBy: "retry-review"}},
+		Nodes:           []DelegationNode{{ID: "retry-review", TaskID: "task-1", Owner: "child", State: "review", ChildID: "current-run", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root-run", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := work.Supervision(ctx, "root-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 2 {
+		t.Fatalf("assignments = %+v, want archived delivery and current attempt", view.Assignments)
+	}
+	archived := view.Assignments[0]
+	if archived.NodeID != "old-review" || archived.RunID != "rejected-run" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry-review" || archived.CurrentAttempt != 1 {
+		t.Fatalf("archived delivery projection = %+v", archived)
+	}
+	if archived.Legacy || archived.NextAction != "inspect_history_and_current_attempt" {
+		t.Fatalf("archived child was projected as a legacy review: %+v", archived)
+	}
+	current := view.Assignments[1]
+	if current.NodeID != "retry-review" || current.State != "review" || current.RunState != "completed" || current.DeliveryState != "awaiting_review" || current.Archived {
+		t.Fatalf("current attempt projection = %+v", current)
+	}
+}
+
 func TestLegacySupervisionProjectionMapsUncertainOutcomeAndHidesPrompt(t *testing.T) {
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 1, 1)
