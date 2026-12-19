@@ -557,11 +557,11 @@ func (s *Service) resolveContextReadBinding(ctx context.Context, req tools.ToolR
 	grant, hasGrant := s.effectiveContextReadRootGrant(ctx, req.RunID)
 	if hasGrant && grant.AllowRootRead {
 		if s.Work != nil {
-			node, _, err := s.Work.delegationScopeForRun(ctx, req.RunID)
+			scope, err := s.Work.delegationScopeForRun(ctx, req.RunID)
 			if err != nil {
 				return resolvedContextReadBinding{}, fmt.Errorf("verify child delegation scope: %w", err)
 			}
-			if node.State == "rejected" || node.State == "canceled" {
+			if scope.node.State == "rejected" || scope.node.State == "canceled" {
 				hasGrant = false
 			}
 		}
@@ -593,9 +593,9 @@ func (s *Service) effectiveContextReadRootGrant(ctx context.Context, runID strin
 		return grant, true
 	}
 	if s.Work != nil && runID != "" {
-		if node, _, err := s.Work.delegationScopeForRun(ctx, runID); err == nil && node.ContextReadGrant != nil {
-			if node.State != "rejected" && node.State != "canceled" {
-				return *node.ContextReadGrant, true
+		if scope, err := s.Work.delegationScopeForRun(ctx, runID); err == nil && scope.node.ContextReadGrant != nil {
+			if scope.node.State != "rejected" && scope.node.State != "canceled" {
+				return *scope.node.ContextReadGrant, true
 			}
 		}
 	}

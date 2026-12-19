@@ -1083,3 +1083,111 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 		t.Fatalf("child status: %s", got)
 	}
 }
+
+func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "git", "init", "-q", cfg.Paths.Workspace).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	files := map[string]string{
+		"review.txt":    "original review\n",
+		"docs/guide.md": "original guide\n",
+	}
+	for name, content := range files {
+		path := filepath.Join(cfg.Paths.Workspace, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", cfg.Paths.Workspace, "add", "--", "review.txt", "docs/guide.md").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s %v", out, err)
+	}
+	for name, content := range map[string]string{
+		"review.txt":    "replacement review\n",
+		"docs/guide.md": "replacement guide\n",
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directDiff, err := exec.CommandContext(ctx, "git", "-C", cfg.Paths.Workspace, "diff", "--", "review.txt", "docs/guide.md").CombinedOutput()
+	if err != nil || !strings.Contains(string(directDiff), "+replacement review") || !strings.Contains(string(directDiff), "+replacement guide") {
+		t.Fatalf("Git fixture does not contain both requested changes: %s %v", directDiff, err)
+	}
+
+	provider := &parentReadAfterRejectionProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Review and integrate the rejected assignment"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("supervised run = %+v, %v; tool results: %s", result, err, runToolErrors(ctx, runtime, result.ID))
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "integration" || plan.Nodes[0].State != "accepted" {
+		t.Fatalf("replacement plan = %+v, %v", plan, err)
+	}
+	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].ID != "review" || plan.RejectedHistory[0].State != "rejected" {
+		t.Fatalf("rejected assignment was not archived before parent review: %+v", plan.RejectedHistory)
+	}
+	toolResults := runToolErrors(ctx, runtime, result.ID)
+	if !strings.Contains(toolResults, "git_diff: error=false") || !strings.Contains(toolResults, "+replacement review") || !strings.Contains(toolResults, "+replacement guide") {
+		snapshot, _ := runtime.Service.Store.Load(ctx, result.ID)
+		var details string
+		for _, message := range snapshot.Agent.Transcript {
+			if message.ToolResult != nil && message.ToolResult.ToolName == "git_diff" {
+				details = string(message.ToolResult.Details)
+			}
+		}
+		t.Fatalf("parent could not inspect both authorized Git paths after replacement: details=%s results=%s", details, toolResults)
+	}
+}
+
+type parentReadAfterRejectionProvider struct {
+	*providertest.FakeProvider
+	mu    sync.Mutex
+	root  string
+	turns int
+}
+
+func (p *parentReadAfterRejectionProvider) ID() string { return "openai" }
+
+func (p *parentReadAfterRejectionProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	isRoot := p.root == request.Options.RunID
+	turn := 0
+	if isRoot {
+		p.turns++
+		turn = p.turns
+	}
+	p.mu.Unlock()
+	if !isRoot {
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The assignment is complete but not accepted."})
+	}
+	switch turn {
+	case 1:
+		return fakeEvents(ctx, request, toolCall("initial-plan", "subagent_plan", `{"decision":"delegate","reason":"review before integration","nodes":[{"id":"review","owner":"child","objective":"Review the worktree","deliverable":"Report findings","read_scope":["."]}]}`))
+	case 3:
+		return fakeEvents(ctx, request, toolCall("reject-review", "subagent_review", `{"node_id":"review","decision":"reject","evidence":"The result does not verify the changed files."}`))
+	case 5:
+		return fakeEvents(ctx, request, toolCall("takeover-plan", "subagent_plan", `{"decision":"delegate","reason":"the parent will integrate the rejected work","nodes":[{"id":"integration","owner":"parent","objective":"Inspect and integrate the changes","deliverable":"Verified integration","read_scope":["internal"],"write_scope":["internal"]}]}`))
+	case 6:
+		return fakeEvents(ctx, request, toolCall("integration-diff", "git_diff", `{"cwd":".","paths":["review.txt","docs/guide.md"]}`))
+	case 7:
+		return fakeEvents(ctx, request, toolCall("accept-integration", "subagent_review", `{"node_id":"integration","decision":"accept","evidence":"Reviewed both changed paths with git_diff."}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Integrated after inspecting the rejected result."})
+	}
+}
