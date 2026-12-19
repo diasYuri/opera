@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
@@ -580,7 +581,10 @@ func (w *Work) AgentOption() agent.Option {
 					return agent.CompletionAllow, err
 				}
 				if len(snap.Tasks) > 0 && !manager.AllComplete() {
-					a.Steer(ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Finish the persisted task plan using task tools before completing."}}})
+					a.Steer(summarizer.TagMessageDetails(
+						ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Finish the persisted task plan using task tools before completing."}}},
+						summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "task_plan"},
+					))
 					return agent.CompletionContinue, nil
 				}
 				return w.completeEvidence(ctx, a, id)
@@ -731,6 +735,9 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 			}
 		}
 	}
-	a.Steer(ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: marker + "\nReview these durable child results before completing:\n" + string(raw)}}})
+	a.Steer(summarizer.TagMessageDetails(
+		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: marker + "\nReview these durable child results before completing:\n" + string(raw)}}},
+		summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "child_evidence"},
+	))
 	return agent.CompletionContinue, nil
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	extensionhost "github.com/diasYuri/y/pkg/extensions"
@@ -29,6 +30,7 @@ type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
 	PreDelegationView func(context.Context, string, string) bool
 	LegacyContextView func(context.Context, string, string) bool
+	IsChildRun        func(context.Context, string) bool
 	Host              *extensionhost.Host
 	Registry          *tools.Registry
 	WASM              wasm.Manager
@@ -290,6 +292,27 @@ func (m *Manager) ToolGeneration() string {
 	return m.toolGenerationLocked(m.Registry.List())
 }
 
+// PreContextReadGeneration recognizes checkpoints created when session_context_note
+// and delegation tools existed, before session_context_read was introduced.
+func (m *Manager) PreContextReadGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preContextReadLocked(m.Registry.List())
+}
+
+func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) string {
+	if m.LegacyContextView == nil {
+		return ""
+	}
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == execution.SessionContextReadToolName
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
 // PreDelegationGeneration retains every other descriptor and the extension digest.
 func (m *Manager) PreDelegationGeneration() string {
 	m.mu.Lock()
@@ -301,17 +324,23 @@ func (m *Manager) preDelegationLocked(descriptors []tools.ToolDescriptor) string
 	if m.PreDelegationView == nil {
 		return ""
 	}
+	hasDelegation := false
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return execution.IsDelegationExtensionTool(tool.Name)
+		if execution.IsDelegationExtensionTool(tool.Name) {
+			hasDelegation = true
+			return true
+		}
+		return tool.Name == execution.SessionContextReadToolName
 	})
-	if len(previous) == len(descriptors) {
+	if !hasDelegation {
 		return ""
 	}
 	return m.toolGenerationLocked(previous)
 }
 
 // LegacyToolGeneration recognizes checkpoints created before the session context
-// tool existed. All other descriptors and extension configuration remain pinned.
+// tools and delegation extensions existed. All other descriptors and extension
+// configuration remain pinned.
 func (m *Manager) LegacyToolGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -324,22 +353,30 @@ func (m *Manager) WithoutContextGeneration() string {
 	defer m.mu.Unlock()
 	return m.withoutContextLocked(m.Registry.List())
 }
+
 func (m *Manager) withoutContextLocked(descriptors []tools.ToolDescriptor) string {
+	return m.withoutContextDescriptorsLocked(descriptors)
+}
+
+func (m *Manager) withoutContextDescriptorsLocked(descriptors []tools.ToolDescriptor) string {
 	if m.LegacyContextView == nil {
 		return ""
 	}
-	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool { return tool.Name == execution.SessionContextNote })
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == execution.SessionContextNote || tool.Name == execution.SessionContextReadToolName
+	})
 	if len(previous) == len(descriptors) {
 		return ""
 	}
 	return m.toolGenerationLocked(previous)
 }
+
 func (m *Manager) legacyToolGenerationLocked(descriptors []tools.ToolDescriptor) string {
 	if m.LegacyContextView == nil {
 		return ""
 	}
 	legacy := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == execution.SessionContextNote || execution.IsDelegationExtensionTool(tool.Name)
+		return tool.Name == execution.SessionContextNote || tool.Name == execution.SessionContextReadToolName || execution.IsDelegationExtensionTool(tool.Name)
 	})
 	if len(legacy) == len(descriptors) {
 		return ""
@@ -387,7 +424,7 @@ func (m *Manager) allowCapability(request wasm.CapabilityRequest) wasm.Decision 
 // use separately visible tools; raw filesystem/network/process/secrets are denied.
 func (m *Manager) invokeReadTool(ctx context.Context, extensionID, name string, args json.RawMessage) (wasm.HostToolInvokeResult, error) {
 	// Agent Skills can include user-level files outside the workspace.
-	if name == execution.SessionContextNote || execution.IsWorkspaceMutation(name) || strings.HasPrefix(name, "wasm_") || strings.HasPrefix(name, "task_") || strings.HasPrefix(name, "subagent_") || strings.HasPrefix(name, "skill_") {
+	if name == execution.SessionContextNote || name == execution.SessionContextReadToolName || execution.IsWorkspaceMutation(name) || strings.HasPrefix(name, "wasm_") || strings.HasPrefix(name, "task_") || strings.HasPrefix(name, "subagent_") || strings.HasPrefix(name, "skill_") {
 		return wasm.HostToolInvokeResult{}, errors.New("WASM bridge supports classified read tools only")
 	}
 	view, ok := agent.RuntimeViewFromContext(ctx)
@@ -434,14 +471,50 @@ func (m *Manager) AgentOptions() []agent.Option {
 					return nil
 				}
 				snapshot := a.Snapshot()
+				isChild := false
+				if m.IsChildRun != nil {
+					runID := ""
+					if req, ok := execution.ToolRequestFromContext(ctx); ok && req.RunID != "" {
+						runID = req.RunID
+					} else if identity, ok := agent.RuntimeIdentityFromContext(ctx); ok {
+						runID = identity.RunID
+					}
+					if runID != "" {
+						isChild = m.IsChildRun(ctx, runID)
+					}
+				}
+				classCtx := summarizer.ClassificationContext{
+					IsChild:              isChild,
+					DurableTranscript:    len(snapshot.Transcript),
+					DurableTranscriptSet: true,
+				}
+				foundHuman := false
 				for i := len(snapshot.Transcript) - 1; i >= 0; i-- {
 					message := snapshot.Transcript[i]
-					if message.Role == ai.RoleUser {
-						hook := m.Memory.Hooks().BeforeMessage
-						if hook != nil {
-							return hook(ctx, &message)
-						}
+					if message.Role != ai.RoleUser {
+						continue
+					}
+					origin := summarizer.ClassifyMessage(i, message, classCtx)
+					if origin == summarizer.OriginChildAssignment || origin == summarizer.OriginRuntimeSteer {
+						// Never walk backward past a child assignment or runtime steer
+						// to inherit consent from an earlier human message.
 						break
+					}
+					if !summarizer.IsHumanVerifiableOrigin(origin) {
+						continue
+					}
+					foundHuman = true
+					if hook := m.Memory.Hooks().BeforeMessage; hook != nil {
+						return hook(ctx, &message)
+					}
+					break
+				}
+				if !foundHuman {
+					if hook := m.Memory.Hooks().BeforeMessage; hook != nil {
+						empty := ai.Message{Role: ai.RoleUser}
+						if err := hook(ctx, &empty); err != nil {
+							return err
+						}
 					}
 				}
 				return nil
@@ -454,8 +527,6 @@ func (m *Manager) AgentOptions() []agent.Option {
 // A stable, content-derived identity lets an explicitly reviewed approval survive
 // a CLI restart while the SDK still owns leases on the exact captured handlers.
 func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	view, err := m.Host.AcquireRuntimeView(ctx)
 	if err != nil {
 		return nil, err
@@ -463,13 +534,27 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	info := view.Info()
 	identity, _ := agent.RuntimeIdentityFromContext(ctx)
 	descriptors := view.Tools().List()
+
+	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
-	if previous := m.preDelegationLocked(descriptors); previous != "" && identity.RunID != "" && m.PreDelegationView(ctx, identity.RunID, previous) {
-		generation = previous
-	} else if legacy := m.legacyToolGenerationLocked(descriptors); legacy != "" && identity.RunID != "" && m.LegacyContextView(ctx, identity.RunID, legacy) {
-		generation = legacy
-	} else if previous := m.withoutContextLocked(descriptors); previous != "" && identity.RunID != "" && m.LegacyContextView(ctx, identity.RunID, previous) {
-		generation = previous
+	preContextRead := m.preContextReadLocked(descriptors)
+	preDelegation := m.preDelegationLocked(descriptors)
+	legacy := m.legacyToolGenerationLocked(descriptors)
+	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
+	legacyView := m.LegacyContextView
+	preDelegationView := m.PreDelegationView
+	m.mu.Unlock()
+
+	if identity.RunID != "" {
+		if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
+			generation = preContextRead
+		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
+			generation = preDelegation
+		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {
+			generation = legacy
+		} else if withoutContext != "" && legacyView != nil && legacyView(ctx, identity.RunID, withoutContext) {
+			generation = withoutContext
+		}
 	}
 	info.ID = "opera:" + identity.RunID + ":" + generation
 	wrapped, err := agent.NewRuntimeView(info, view.Tools(), view.ContextResolver(), view.Hooks(), view.Close)

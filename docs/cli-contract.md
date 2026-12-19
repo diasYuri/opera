@@ -83,14 +83,37 @@ and Ctrl+D on an empty editor will exit. No job is detached from its CLI.
   a recoverable branch; completed conversations use `run --continue <run-id>`.
 - `retry <run-id>` follows the same recovery checks. Completed runs replay their
   durable result; uncertain operations block with code 4 until explicit reconciliation.
-- `compact <run-id>` consolidates the latest completed checkpoint of the main
-  conversation into L1 (current objective), L2 (work and evidence), and L3
-  (outcomes). It archives the original before publishing the summary and
-  replacing the live transcript. Repeat the command to finish an interrupted
-  compaction. Use `sessions branch` to work from an earlier checkpoint.
-- Backstage starts automatic compaction at 60% of the operational context window.
-  The main agent and its descendants receive the same session context.
-  Subagents can compact their own requests using private projections. See [session context architecture](adr/013-session-context-compaction.md).
+- `compact <run-id>` and `/compact` run via an explicit Backstage job on the
+  latest completed checkpoint of the main conversation. They preserve at least
+  10% of the operational window (minimum 20,000 estimated tokens, i.e.,
+  `max(20,000, 10% of operational window)`) of intact recent conversation tail,
+  archive the eligible prefix durably before rewriting the checkpoint to
+  `[summary marker] + tail`, reuse a valid automatic summary when present, and
+  refuse proposals without net input reduction. When no eligible prefix exists,
+  they return an informative no-op with zero model inference and no rewrite.
+  In `--format=jsonl`, the `session.compacted` event carries `compacted`,
+  `no_eligible_prefix`, `reused_summary`, and `resumed_journal` (plus `run_id`,
+  `session_id`, `message`, `prefix_count`, `tail_start`, `tail_tokens`,
+  `reduced`, `warning`, `checkpoint_version`, and `archive_key` when set).
+  Repeat the command to finish an interrupted compaction. Use `sessions branch`
+  to work from an earlier checkpoint.
+- `ForkSummary` runs with execution composition and Backstage; with no eligible
+  prefix it creates an isolated intact copy and reports that no reduction
+  occurred.
+- Backstage updates derived rules and task state below 60% without inference
+  and starts automatic Context Mode consolidation at 60% of the operational
+  window (38,400 on the default 64,000 budget). The main agent and its
+  descendants share authorized root rules/context while keeping private child
+  projections isolated. Streaming/JSONL runs emit additive `context.warning` and
+  `context.usage` events (`schema_version: 1`) when applicable, using a
+  monotonic per-command `sequence` counter starting at `1` across additive
+  context events (distinct from the durable SDK event sequence carried on
+  execution events); standalone `output.WriteWarning`/`output.WriteUsage` calls
+  default `sequence` to `1`. Plain-text mode prints sanitized warnings to
+  `stderr` (and append-only accessible mode prints them inline without
+  color/motion); failed writes of additive warnings or usage events exit with
+  code `1` in both text and JSONL modes. See
+  [Context Mode architecture](adr/013-session-context-compaction.md).
 - Chat adds `/tasks`, `/agents`, `/compact`, `/retry` and `/review [task]`.
   `/review` invokes the read-only reviewer AgentProfile inside the currently
   selected RuntimeMode. `/mode` and `/plan` select RuntimeMode; profile

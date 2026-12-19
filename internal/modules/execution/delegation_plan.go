@@ -39,19 +39,20 @@ type DelegationPlan struct {
 }
 
 type DelegationNode struct {
-	ID          string   `json:"id"`
-	TaskID      string   `json:"task_id,omitempty"`
-	Objective   string   `json:"objective"`
-	Deliverable string   `json:"deliverable"`
-	Owner       string   `json:"owner"` // "parent" or "child".
-	DependsOn   []string `json:"depends_on,omitempty"`
-	ReadScope   []string `json:"read_scope,omitempty"`
-	WriteScope  []string `json:"write_scope,omitempty"`
-	State       string   `json:"state,omitempty"`
-	ChildID     string   `json:"child_id,omitempty"`
-	Attempt     uint64   `json:"attempt,omitempty"`
-	Evidence    string   `json:"evidence,omitempty"`
-	Rejected    string   `json:"rejected,omitempty"`
+	ID               string                `json:"id"`
+	TaskID           string                `json:"task_id,omitempty"`
+	Objective        string                `json:"objective"`
+	Deliverable      string                `json:"deliverable"`
+	Owner            string                `json:"owner"` // "parent" or "child".
+	DependsOn        []string              `json:"depends_on,omitempty"`
+	ReadScope        []string              `json:"read_scope,omitempty"`
+	WriteScope       []string              `json:"write_scope,omitempty"`
+	State            string                `json:"state,omitempty"`
+	ChildID          string                `json:"child_id,omitempty"`
+	Attempt          uint64                `json:"attempt,omitempty"`
+	Evidence         string                `json:"evidence,omitempty"`
+	Rejected         string                `json:"rejected,omitempty"`
+	ContextReadGrant *ContextReadRootGrant `json:"context_read_grant,omitempty"`
 }
 
 // ValidateDelegationPlan checks the complete proposed graph before it can be
@@ -95,6 +96,9 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 		}
 		if len(node.TaskID) > 128 || !validDelegationText(node.TaskID) {
 			return fmt.Errorf("delegation node %q has an invalid task ID", node.ID)
+		}
+		if node.ContextReadGrant != nil {
+			return fmt.Errorf("delegation node %q cannot specify context_read_grant", node.ID)
 		}
 		for _, scope := range append(append([]string(nil), node.ReadScope...), node.WriteScope...) {
 			if _, err := normalizeDelegationScope(workspace, scope); err != nil {

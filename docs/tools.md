@@ -21,6 +21,7 @@ without invoking them. `/tools` inspects the live registry. `tools call <name>
 | Search | search_text, search_ast, outline, find_files | rg fallback; ast-grep optional and never auto-installed |
 | Semantic navigation | definition, references, hover, symbols, callers/callees | Scoped lazy LSP; external server/capabilities required |
 | Tasks/children | task_create/refine/start/complete/list, subagent_spawn/list/wait/cancel/plan/review/post/read | Persisted IDs, process-owned children and shared reservation/write limits |
+| Session context | session_context_note, session_context_read | `session-context` pack; attributed notes and scoped search/paginated read (max 10 hits / 2,000 tokens / 32 KiB per page) over archived segments |
 | Agent skills | skill_catalog/load/resource | Read-only access to the pinned catalog, including the bundled Opera guide |
 | MCP | namespaced tools/resources/templates/prompts | Explicit activation/credential references, scoped clients, conservative policy |
 | Memory | memory.search/read/list/save/forget | Workspace-isolated durable store; explicit write/forget intent |
@@ -67,3 +68,21 @@ the next read to acknowledge that page. Notices appear on the next active reques
 Posting never starts a turn, approves operations or changes task status.
 The host checks permissions for each member. Direct database writers remain
 trusted. Messages are limited to 4 KiB each and the tree to 1 MiB.
+
+## Session context tools
+
+The `session-context` pack registers `session_context_note` (attributed facts
+without rule authority, consolidated by revision) and `session_context_read`
+(scoped full-text search and paginated segment reads over published archived
+prefixes, capped at 10 search results, 2,000 tokens, or 32 KiB per page with
+opaque cursors bound to scope, query and revision). The runtime supplies
+workspace, session and run identity; model-supplied paths, SQL, session IDs or
+arbitrary operation IDs are rejected. Child runs cannot read sibling archives
+or root archives without an explicit `ContextReadRootGrant`.
+
+Resumed checkpoints from pre-`session_context_read` or
+pre-`session_context_note` tool generations keep their prior generation and
+approvals. When `session_context_read` is unavailable or disabled, Opera omits
+the archive index and inaccessible `seg_...` IDs from the prompt and avoids
+omitting recoverable prefix messages. See
+[ADR 013](adr/013-session-context-compaction.md).

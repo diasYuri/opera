@@ -17,7 +17,7 @@ mean its future execution capability is already implemented.
 10. [Agent profiles and runtime modes](010-agent-profiles-and-runtime-modes.md)
 11. [Distribuição de bundles externos (proposta)](011-external-bundle-distribution.md)
 12. [Bundled Opera skill](012-bundled-opera-skill.md)
-13. [Backstage da sessão e compactação por camadas](013-session-context-compaction.md)
+13. [Backstage da sessão, Context Mode e compactação por camadas](013-session-context-compaction.md)
 14. [Verificação e atualização explícita de versões](014-version-management.md)
 15. [Sessões de navegador isoladas por agente](015-browser-session-ownership.md)
 16. [Delegação local e supervisão por padrão](016-delegation.md)

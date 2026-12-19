@@ -159,13 +159,15 @@ only. The `thinking` setting controls the model's reasoning level.
 | --- | --- | --- |
 | `agents.max_concurrent` | 4 | 1–32 children at once; bounded shared capacity |
 | `agents.max_depth` | 1 | 0–8; zero disables delegation |
-| `limits.context_tokens` | 64000 | 1024–2000000; application budget, capped by model context in F1/F2 |
+| `limits.context_tokens` | 64000 | 1024–2000000; application budget, capped by model context minus reserved output |
 | `limits.output_bytes` | 1048576 | 1024–67108864; per-tool stdout/stderr/result budget |
 | `limits.attachment_bytes` | 10485760 | 1024–104857600; per-attachment size, also subject to provider limits |
 | `limits.process_timeout` | `2m` | Positive Go duration, at most 24 hours |
 | `limits.shutdown_timeout` | `10s` | Positive Go duration, at most 24 hours; separate cleanup context |
 
 In interactive chat, `user_question` waits for your answer until you cancel or the run ends. The process timeout still applies to other tools and to questions without an interactive chat. Resuming an aborted question records the missing answer as a failure. Other uncertain effects still require reconciliation.
+
+For Context Mode, the preventive compaction trigger is 60% of the smaller of `limits.context_tokens` and the known model context window (38,400 on the default 64,000 budget). It is distinct from both the input limit (window minus reserved output) and the estimated protected tail target of `max(20,000, 10% of operational context window)` (for example, 20,000 on 64k–200k windows, 40,000 on 400k, and 100,000 on 1M). Disposable digest-verified segment cache files live separately under `$OPERA_DATA_DIR/cache/context-segments` (`0700` dirs, `0600` files) and are reconstructed from durable storage on demand.
 
 Limits are validated when loading configuration. F1 enforces process/tool timeout, filesystem output bounds, bounded run turns and an estimated context budget before provider calls. Responses default to at most 4096 output tokens. Attachment and child-agent limits become active with their later-phase capabilities. A requested context budget does not assert that a model
 supports that many tokens. Output truncation must be visible; tool metadata and

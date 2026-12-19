@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
+
 	"github.com/diasYuri/opera/internal/core"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
-	"strconv"
 )
 
 func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) {
@@ -17,11 +19,23 @@ func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) 
 	if err != nil {
 		return a.fail(1, err, jsonl)
 	}
+	closed := false
 	defer func() {
-		if err := runtime.Close(ctx); err != nil {
-			code = a.fail(1, err, jsonl)
+		if !closed {
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = runtime.Close(cleanup)
 		}
 	}()
+	closeRuntime := func() error {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		closed = true
+		if closeErr := runtime.Close(cleanup); closeErr != nil {
+			return fmt.Errorf("cleanup failed: %w", closeErr)
+		}
+		return nil
+	}
 	args := opts.args[1:]
 	if len(args) == 0 {
 		args = []string{"list"}
@@ -86,8 +100,9 @@ func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) 
 	default:
 		return a.fail(2, errors.New("usage: opera sessions list|inspect|export|branch"), jsonl)
 	}
-	if err != nil {
-		return a.fail(1, err, jsonl)
+	closeErr := closeRuntime()
+	if joined := errors.Join(err, closeErr); joined != nil {
+		return a.fail(1, joined, jsonl)
 	}
 	if jsonl {
 		return a.emit("sessions."+args[0], value)
@@ -110,16 +125,27 @@ func (a App) compact(opts options, cfg config.Resolved, jsonl bool) (code int) {
 	if err != nil {
 		return a.fail(1, err, jsonl)
 	}
+	closed := false
 	defer func() {
-		if err := runtime.Close(ctx); err != nil {
-			code = a.fail(1, err, jsonl)
+		if !closed {
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = runtime.Close(cleanup)
 		}
 	}()
-	if err := runtime.Service.Compact(ctx, opts.args[1]); err != nil {
-		return a.fail(1, err, jsonl)
+	res, compactErr := runtime.Service.CompactWithResult(ctx, opts.args[1])
+	cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	closeErr := runtime.Close(cleanup)
+	cancel()
+	closed = true
+	if closeErr != nil {
+		closeErr = fmt.Errorf("cleanup failed: %w", closeErr)
+	}
+	if joined := errors.Join(compactErr, closeErr); joined != nil {
+		return a.fail(1, joined, jsonl)
 	}
 	if jsonl {
-		return a.emit("session.compacted", map[string]string{"run_id": opts.args[1]})
+		return a.emit("session.compacted", res)
 	}
-	return a.writeText(fmt.Sprintf("Compacted %s; the original checkpoint is archived.\n", opts.args[1]))
+	return a.writeText(res.Message + "\n")
 }

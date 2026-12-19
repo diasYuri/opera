@@ -3,10 +3,21 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/diasYuri/opera/internal/modules/configuration"
+	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
+	"github.com/diasYuri/y/pkg/agent/agenttest"
+	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/policy"
+	"github.com/diasYuri/y/pkg/providers"
+	"github.com/diasYuri/y/pkg/providers/providertest"
+	yruntime "github.com/diasYuri/y/pkg/runtime"
 	"github.com/diasYuri/y/pkg/search"
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -66,6 +77,248 @@ func TestWebSearchToolPackRegistersAuditedCitationTool(t *testing.T) {
 	if provider.calls != 1 || len(response.Content) != 1 || response.Content[0].Text == "" || !strings.Contains(response.Content[0].Text, "https://example.com/source") {
 		t.Fatalf("search call/response = %d, %#v", provider.calls, response)
 	}
+}
+
+func TestSessionContextToolPackRegistersAndExecutesSessionContextRead(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	cfg.Values["policy"] = config.Value{Value: "read-only", Source: "flag"}
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(ctx, cfg, Options{
+		Profile: ProfileHeadless,
+		Offline: true,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return providertest.NewFakeProvider(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	registry, err := yruntime.Resolve(r.Harness, yruntime.ToolRegistryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptors := registry.List()
+	idx := slices.IndexFunc(descriptors, func(d tools.ToolDescriptor) bool {
+		return d.Name == execution.SessionContextReadToolName
+	})
+	if idx < 0 {
+		t.Fatalf("%s not registered in default session-context toolpack", execution.SessionContextReadToolName)
+	}
+	if descriptors[idx].Sensitive {
+		t.Fatalf("%s must not be marked sensitive", execution.SessionContextReadToolName)
+	}
+
+	// Seed run metadata and publish a segment into the real SQLite-backed ContextArchive.
+	runID := "run-toolpack-read"
+	sessionID := "sess-toolpack-read"
+	rawMeta, err := json.Marshal(execution.Metadata{
+		Workspace:      cfg.Paths.Workspace,
+		SessionID:      sessionID,
+		ToolGeneration: r.Extensions.ToolGeneration(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Service.Store.PutMetadata(ctx, "run:"+runID, rawMeta); err != nil {
+		t.Fatal(err)
+	}
+	scope := summarizer.ContextScope{Workspace: cfg.Paths.Workspace, SessionID: sessionID}
+	seg, text, err := summarizer.BuildSegment(summarizer.BuildSegmentInput{
+		Scope:        scope,
+		Kind:         summarizer.SegmentKindConversation,
+		RawText:      "Verified end-to-end toolpack registration with secret Authorization: Bearer secret_token_xyz123456.",
+		StartOrdinal: 0,
+		EndOrdinal:   2,
+		Title:        "Archived Decision Log",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := summarizer.BuildIndexPage(scope.ScopeKey(), 1, 1, []summarizer.IndexEntry{summarizer.IndexEntryFromSegment(seg)}, seg.CreatedAt)
+	manifest := summarizer.Manifest{
+		FormatVersion: summarizer.ManifestFormatVersion,
+		Scope:         scope,
+		HeadRun:       runID,
+		Boundary:      summarizer.ManifestBoundary{PrefixCount: 2, TailStart: 2, PinnedRequestIndex: -1},
+		Counter:       summarizer.NewLocalCounter("m", summarizer.DefaultBudgetPolicy()).Spec(),
+		SegmentIDs:    []string{seg.ID},
+		IndexPageIDs:  []string{page.ID},
+	}
+	if _, err := r.Service.ContextArchive.PublishRevision(ctx, scope, manifest, []summarizer.Segment{seg}, map[string]string{seg.ID: text}, []summarizer.IndexPage{page}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Execute search through full Registry + Policy ("read-only") + Guard + Backstage stack.
+	resp, err := registry.Handle(ctx, tools.ToolRequest{
+		ID:        "tc-search-1",
+		RunID:     runID,
+		Name:      execution.SessionContextReadToolName,
+		Arguments: json.RawMessage(`{"action":"search","query":"toolpack"}`),
+	})
+	if err != nil {
+		t.Fatalf("session_context_read search failed under read-only policy: %v", err)
+	}
+	var searchOut execution.ContextReadSearchResponse
+	if err := json.Unmarshal([]byte(resp.Content[0].Text), &searchOut); err != nil {
+		t.Fatal(err)
+	}
+	if searchOut.TotalMatches != 1 || searchOut.Results[0].ID != seg.ID {
+		t.Fatalf("unexpected search output: %+v", searchOut)
+	}
+	if strings.Contains(searchOut.Results[0].Excerpt, "secret_token_xyz") {
+		t.Fatalf("unredacted secret in search excerpt: %q", searchOut.Results[0].Excerpt)
+	}
+
+	// Execute read and verify audit event was persisted in decisions bucket.
+	readResp, err := registry.Handle(ctx, tools.ToolRequest{
+		ID:        "tc-read-1",
+		RunID:     runID,
+		Name:      execution.SessionContextReadToolName,
+		Arguments: json.RawMessage(`{"action":"read","id":"` + seg.ID + `","limit":200}`),
+	})
+	if err != nil {
+		t.Fatalf("session_context_read read failed under read-only policy: %v", err)
+	}
+	if ids, ok := execution.ContextReadSourceSegments(readResp.Details, readResp.Metadata); !ok || len(ids) != 1 || ids[0] != seg.ID {
+		t.Fatalf("missing opera_source_segments metadata: ok=%v ids=%v", ok, ids)
+	}
+	decisions, err := r.Service.Records.List(ctx, "decisions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAudit := false
+	for _, doc := range decisions {
+		if strings.Contains(string(doc.Data), execution.SessionContextReadToolName) {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected policy audit event for %s in decisions bucket", execution.SessionContextReadToolName)
+	}
+}
+
+func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a Gen 3 checkpoint created when session_context_note & delegation existed,
+	// BEFORE session_context_read was introduced: disable default session-context pack and
+	// register a custom pack with ONLY session_context_note.
+	noteOnlyPack := ToolPack{
+		ID: "legacy-session-note-only",
+		Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
+			if c.Service == nil || c.Service.SessionMemory == nil {
+				return nil
+			}
+			return c.Service.RegisterContextTools(r)
+		},
+	}
+
+	firstProvider := agenttest.NewScriptProvider(t,
+		agenttest.ToolTurn("write_file", `{"path":"note.txt","content":"legacy ok"}`),
+	)
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"session-context"},
+		ToolPacks:         []ToolPack{noteOnlyPack},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGen := oldRuntime.Extensions.ToolGeneration()
+
+	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
+	if err != nil {
+		t.Fatalf("initial run failed: %v", err)
+	}
+	if firstResult.State != "waiting_approval" || firstResult.Approval == nil {
+		t.Fatalf("expected waiting_approval, got state=%q approval=%+v", firstResult.State, firstResult.Approval)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now open the NEW default runtime (which includes session_context_read) with ResumeID pointing
+	// at the Gen 3 checkpoint, and approve the pending write_file tool call!
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	newRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: firstResult.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := newRuntime.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if got := newRuntime.Extensions.PreContextReadGeneration(); got != oldGen {
+		t.Fatalf("PreContextReadGeneration() = %q, want oldGen %q", got, oldGen)
+	}
+	if newRuntime.Service.PreContextReadGenerationSource == nil || newRuntime.Service.PreContextReadGenerationSource() != oldGen {
+		t.Fatalf("expected PreContextReadGenerationSource() to return %q", oldGen)
+	}
+	if newRuntime.Service.Guard.IsContextReadAllowed(firstResult.ID) {
+		t.Fatal("Guard must keep session_context_read disabled for resumed Gen 3 checkpoint")
+	}
+
+	resumed, err := newRuntime.Service.Execute(ctx, execution.Request{
+		ID:      firstResult.ID,
+		Approve: firstResult.Approval.ID,
+	}, nil)
+	if err != nil {
+		t.Fatalf("resuming pre-session_context_read checkpoint failed: %v", err)
+	}
+	if resumed.State != "completed" || resumed.Text != "resumed cleanly" {
+		t.Fatalf("unexpected resumed result: %+v", resumed)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "note.txt"))
+	if err != nil || string(data) != "legacy ok" {
+		t.Fatalf("approved write_file did not apply on resume: %q %v", data, err)
+	}
+
+	// Verify the resumed Gen 3 turn did NOT advertise session_context_read, while keeping session_context_note.
+	reqs := resumeProvider.Requests()
+	if len(reqs) == 0 {
+		t.Fatal("expected at least one provider request on resume")
+	}
+	hasNote, hasRead := false, false
+	for _, tool := range reqs[0].Context.Tools {
+		switch tool.Name {
+		case execution.SessionContextNote:
+			hasNote = true
+		case execution.SessionContextReadToolName:
+			hasRead = true
+		}
+	}
+	if hasRead {
+		t.Fatalf("resumed pre-context-read checkpoint must NOT advertise %s", execution.SessionContextReadToolName)
+	}
+	if !hasNote {
+		t.Fatalf("resumed pre-context-read checkpoint must preserve %s", execution.SessionContextNote)
+	}
+	_ = ai.RoleAssistant
 }
 
 func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs ToolPackContext, custom []ToolPack, disabled []string) error {

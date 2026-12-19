@@ -95,11 +95,29 @@ func (m model) sessionLine() string {
 	usage := m.footer.usage
 	count := "—"
 	if usage.InputTokens > 0 || usage.ContextTokens > 0 {
-		count = "~" + tokenCount(usage.InputTokens)
+		prefix := "~"
+		if !usage.Estimated && usage.CounterVersion != "" {
+			prefix = ""
+		}
+		count = prefix + tokenCount(usage.InputTokens)
 	}
 	available := width - ansi.StringWidth(name) - ansi.StringWidth(suffix) - 2
 	tokens := count + " tokens"
-	if full := count + " / " + tokenCount(usage.ContextTokens) + " tokens"; usage.ContextTokens > 0 && ansi.StringWidth(full)+2 <= available {
+	if usage.Estimated && (usage.InputTokens > 0 || usage.ContextTokens > 0) {
+		fullEst := count + " / " + tokenCount(usage.ContextTokens) + " tokens est."
+		medEst := count + " tokens est."
+		shortEst := count + " est."
+		switch {
+		case usage.ContextTokens > 0 && ansi.StringWidth(fullEst)+2 <= available:
+			tokens = fullEst
+		case ansi.StringWidth(medEst) <= available:
+			tokens = medEst
+		case ansi.StringWidth(shortEst) <= available:
+			tokens = shortEst
+		default:
+			tokens = count
+		}
+	} else if full := count + " / " + tokenCount(usage.ContextTokens) + " tokens"; usage.ContextTokens > 0 && ansi.StringWidth(full)+2 <= available {
 		tokens = full
 	} else if ansi.StringWidth(tokens) > available {
 		tokens = count

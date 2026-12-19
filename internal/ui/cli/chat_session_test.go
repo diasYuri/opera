@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,8 @@ import (
 	"github.com/diasYuri/opera/internal/modules/execution"
 	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
 	ui "github.com/diasYuri/opera/internal/ui/tui"
+	"github.com/diasYuri/y/pkg/ai"
+	"github.com/diasYuri/y/pkg/providers"
 )
 
 func sessionConfig(t *testing.T) config.Resolved {
@@ -215,4 +219,162 @@ func (s *chatSession) loginMethod(id string) *loginMethod {
 		}
 	}
 	return nil
+}
+
+func TestChatForkSessionRequiresExecutionCompositionNotInspection(t *testing.T) {
+	cfg := sessionConfig(t)
+	// Without a configured provider/model or ProviderFactory, ForkSession must
+	// refuse instead of falling back to offline ProfileInspection.
+	s := newChatSession(App{}, cfg, core.Options{}, nil)
+	if _, err := s.ForkSession(context.Background(), "some-run-id"); err == nil || !strings.Contains(err.Error(), "/login") {
+		t.Fatalf("expected ForkSession to require execution composition/login, got: %v", err)
+	}
+}
+
+type chatTextStream struct {
+	events []ai.Event
+	idx    int
+}
+
+func (s *chatTextStream) Next(context.Context) (ai.Event, error) {
+	if s.idx >= len(s.events) {
+		return nil, io.EOF
+	}
+	ev := s.events[s.idx]
+	s.idx++
+	return ev, nil
+}
+
+func (s *chatTextStream) Close() error { return nil }
+
+type failingCloseProvider struct {
+	reply    string
+	closeErr error
+	closed   int
+}
+
+func (*failingCloseProvider) ID() string                                 { return "custom-cli" }
+func (*failingCloseProvider) Models(context.Context) ([]ai.Model, error) { return nil, nil }
+func (*failingCloseProvider) Capabilities(string) providers.Capabilities {
+	return providers.Capabilities{Streaming: true}
+}
+func (*failingCloseProvider) CountTokens(context.Context, string, ai.Context) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+func (p *failingCloseProvider) Stream(context.Context, providers.StreamRequest) (providers.EventStream, error) {
+	if p.reply == "" {
+		return nil, errors.New("unexpected provider stream call")
+	}
+	return &chatTextStream{events: []ai.Event{
+		ai.TextDelta{Text: p.reply},
+		ai.StopEvent{Reason: ai.StopReasonStop},
+	}}, nil
+}
+func (p *failingCloseProvider) Close() error {
+	p.closed++
+	return p.closeErr
+}
+
+func TestChatForkSessionJoinsTemporaryRuntimeCloseError(t *testing.T) {
+	root := t.TempDir()
+	paths, err := platform.Resolve(root, root, runtime.GOOS, func(key string) string {
+		return map[string]string{
+			"OPERA_CONFIG_DIR": filepath.Join(root, "config"),
+			"OPERA_DATA_DIR":   filepath.Join(root, "data"),
+			"OPERA_CACHE_DIR":  filepath.Join(root, "cache"),
+		}[key]
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(config.Options{Paths: paths, Flags: map[string]string{"provider": "custom-cli", "model": "scripted"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a real completed run first so ForkSession passes core.Open(ResumeID).
+	seedOpts := core.Options{
+		Profile: core.ProfileHeadless,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return &failingCloseProvider{reply: "seed reply"}, nil
+		},
+	}
+	seedRT, err := core.Open(context.Background(), cfg, seedOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := seedRT.Service.Execute(context.Background(), execution.Request{Prompt: "seed"}, nil)
+	if err != nil {
+		_ = seedRT.Close(context.Background())
+		t.Fatal(err)
+	}
+	if err := seedRT.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	wantCloseErr := errors.New("boom close")
+	provider := &failingCloseProvider{
+		closeErr: wantCloseErr,
+	}
+	opts := core.Options{
+		Profile: core.ProfileHeadless,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return provider, nil
+		},
+	}
+	s := newChatSession(App{}, cfg, opts, nil)
+	_, err = s.ForkSession(context.Background(), res.ID)
+	if err == nil {
+		t.Fatal("expected ForkSession to return joined close error")
+	}
+	if provider.closed == 0 {
+		t.Fatal("expected temporary runtime to close its provider")
+	}
+	if !errors.Is(err, wantCloseErr) {
+		t.Fatalf("expected joined close error %v, got %v", wantCloseErr, err)
+	}
+}
+
+func TestChatSessionCloseWaitsForRuntimeLease(t *testing.T) {
+	cfg := sessionConfig(t)
+	rt, err := core.Open(context.Background(), cfg, core.Options{Profile: core.ProfileInspection})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newChatSession(App{}, cfg, core.Options{}, rt)
+	s.mu.Lock()
+	leased, release := s.acquireRuntimeLocked()
+	s.mu.Unlock()
+	if leased != rt {
+		t.Fatal("expected leased runtime to match session runtime")
+	}
+
+	// Expired wait restores s.runtime without closing it underneath the lease.
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Close(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded while lease held, got %v", err)
+	}
+	s.mu.Lock()
+	stillPresent := s.runtime == rt
+	s.mu.Unlock()
+	if !stillPresent {
+		t.Fatal("expected s.runtime to remain intact after wait timeout")
+	}
+
+	// Release unblocks Close cleanly.
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Close(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned before lease was released: %v", err)
+	default:
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("expected clean Close after lease release, got %v", err)
+	}
 }

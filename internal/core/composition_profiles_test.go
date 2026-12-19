@@ -59,11 +59,14 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f" {
+			if got := r.Extensions.ToolGeneration(); got != "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456" {
 				t.Errorf("default tool generation = %s", got)
 			}
+			if got := r.Extensions.PreContextReadGeneration(); got != "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f" {
+				t.Errorf("pre-context-read tool generation = %s", got)
+			}
 			if got := r.Extensions.PreDelegationGeneration(); got != "859131014811df03f3c1a4ebd1d385785aea9296cbe83e2e0488da899ab4ce63" {
-				t.Errorf("default tool generation = %s", got)
+				t.Errorf("pre-delegation tool generation = %s", got)
 			}
 			if got := r.Extensions.LegacyToolGeneration(); got != "678178519c46c92649d70a40b4610e4649a6aeb101391790bd7ad132d9cf8393" {
 				t.Errorf("legacy tool generation = %s", got)

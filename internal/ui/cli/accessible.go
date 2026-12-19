@@ -11,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/ui/cli/output"
 	ui "github.com/diasYuri/opera/internal/ui/tui"
 )
 
@@ -70,11 +71,29 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 	var buffer []string
 	var assistantDraft strings.Builder
 	runDisplay := activityDisplay
+	// Never close warnings: Backstage jobs may outlive their originating run.
+	warnings := make(chan execution.ContextWarning, 64)
+	runCtx := execution.WithContextWarnings(ctx, warnings)
 	write := func(text string) bool { _, err := fmt.Fprint(a.Out, ansi.Strip(text)); return err == nil }
+	writeWarning := func(w execution.ContextWarning) bool {
+		return write(output.FormatWarning(warningData(w)) + "\n")
+	}
+	drainWarnings := func() bool {
+		for {
+			select {
+			case w := <-warnings:
+				if !writeWarning(w) {
+					return false
+				}
+			default:
+				return true
+			}
+		}
+	}
 	start := func(req execution.Request) {
 		runDisplay = activityDisplay
 		assistantDraft.Reset()
-		currentExecution = r.Start(ctx, req)
+		currentExecution = r.Start(runCtx, req)
 		updates = currentExecution.Updates
 		pending = nil
 	}
@@ -87,7 +106,20 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 			if currentExecution != nil {
 				currentExecution.Cancel()
 			}
+			_ = drainWarnings()
 			return 130
+		case w := <-warnings:
+			if !writeWarning(w) {
+				if currentExecution != nil {
+					currentExecution.Cancel()
+				}
+				return 1
+			}
+			if currentExecution == nil && pending == nil && !multiline && !closedInput && len(loginProviders) == 0 && len(modelMenu) == 0 && loginCancel == nil {
+				if !write("You> ") {
+					return 1
+				}
+			}
 		case <-signals:
 			if loginCancel != nil {
 				loginCancel()
@@ -99,6 +131,7 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 					return 1
 				}
 			} else {
+				_ = drainWarnings()
 				return 0
 			}
 		case in := <-lines:
@@ -109,6 +142,9 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 				closedInput = true
 				lines = nil
 				if currentExecution == nil && loginCancel == nil {
+					if !drainWarnings() {
+						return 1
+					}
 					if pending != nil {
 						return 3
 					}
@@ -591,6 +627,9 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 				updates = nil
 				currentExecution = nil
 				if closedInput || quitting {
+					if !drainWarnings() {
+						return 1
+					}
 					return lastCode
 				}
 				continue
@@ -633,6 +672,9 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 			if result.ExitCode == 0 && result.Approval == nil && !write(assistantDraft.String()) {
 				return 1
 			}
+			if !drainWarnings() {
+				return 1
+			}
 			updates = nil
 			currentExecution = nil
 			if result.State != "" {
@@ -666,6 +708,9 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 				continue
 			}
 			if quitting || closedInput {
+				if !drainWarnings() {
+					return 1
+				}
 				return lastCode
 			}
 			if !write("You> ") {

@@ -17,6 +17,10 @@ func (s *Service) preDelegation(generation string) bool {
 	return generation != "" && s.PreDelegationGenerationSource != nil && generation == s.PreDelegationGenerationSource()
 }
 
+func (s *Service) preContextRead(generation string) bool {
+	return generation != "" && s.PreContextReadGenerationSource != nil && generation == s.PreContextReadGenerationSource()
+}
+
 func (s *Service) withoutContext(generation string) bool {
 	return generation != "" && s.WithoutContextGenerationSource != nil && generation == s.WithoutContextGenerationSource()
 }
@@ -27,7 +31,10 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if err != nil {
 			return agent.Snapshot{}, metadata, false, err
 		}
-		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.withoutContext(metadata.ToolGeneration) &&
+		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
+			!s.preDelegation(metadata.ToolGeneration) &&
+			!s.preContextRead(metadata.ToolGeneration) &&
+			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
 			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")
 		}
@@ -37,7 +44,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if s.Skills != nil {
 			skills := s.Skills.CatalogFor(id)
 			if metadata.SkillGeneration != skills.Digest {
-				if skills.LegacyDigest == nil || metadata.SkillGeneration != *skills.LegacyDigest {
+				if !skills.MatchesLegacyDigest(metadata.SkillGeneration) {
 					return agent.Snapshot{}, metadata, false, errors.New("skill catalog differs from checkpoint; restore the original skills before resume")
 				}
 				metadata.SkillGeneration = skills.Digest

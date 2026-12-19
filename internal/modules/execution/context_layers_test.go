@@ -1,0 +1,604 @@
+package execution
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/diasYuri/opera/internal/modules/records"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
+	"github.com/diasYuri/y/pkg/ai"
+	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
+	"github.com/diasYuri/y/pkg/providers"
+)
+
+type layersEventStream struct {
+	events []ai.Event
+	idx    int
+}
+
+func (s *layersEventStream) Next(ctx context.Context) (ai.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.idx >= len(s.events) {
+		return nil, io.EOF
+	}
+	ev := s.events[s.idx]
+	s.idx++
+	return ev, nil
+}
+
+func (s *layersEventStream) Close() error { return nil }
+
+type layersMockSummarizer struct {
+	turns    [][]ai.Event
+	requests []providers.StreamRequest
+}
+
+func (m *layersMockSummarizer) Stream(_ context.Context, req providers.StreamRequest) (providers.EventStream, error) {
+	m.requests = append(m.requests, req)
+	idx := len(m.requests) - 1
+	if idx >= len(m.turns) {
+		return nil, errors.New("unexpected summarizer call")
+	}
+	return &layersEventStream{events: m.turns[idx]}, nil
+}
+
+func TestDeriveTaskStateFromWorkTasksAndSupervisionDistinguishesRejectedReviewAccepted(t *testing.T) {
+	plan := &DelegationPlan{
+		Workspace: "/repo",
+		RootID:    "run_root",
+		ParentID:  "run_root",
+		Revision:  3,
+		Decision:  "delegate",
+		Reason:    "split migration and tests",
+		Nodes: []DelegationNode{
+			{
+				ID:          "node_1",
+				TaskID:      "t_1",
+				Objective:   "Fix SQLite busy_timeout",
+				Deliverable: "WAL + busy_timeout verified",
+				Owner:       "child",
+				State:       "accepted",
+				ChildID:     "child_1",
+				Attempt:     1,
+				Evidence:    "tests passed",
+			},
+			{
+				ID:          "node_2_v2",
+				TaskID:      "t_1",
+				Objective:   "Add lock regression test",
+				Deliverable: "concurrent lock test",
+				Owner:       "child",
+				State:       "review",
+				ChildID:     "child_2b",
+				Attempt:     2,
+			},
+		},
+		RejectedHistory: []DelegationNode{
+			{
+				ID:          "node_2_v1",
+				TaskID:      "t_1",
+				Objective:   "Add lock regression test",
+				Deliverable: "flaky sleep-based test",
+				Owner:       "child",
+				State:       "rejected",
+				ChildID:     "child_2a",
+				Attempt:     1,
+				Rejected:    "used time.Sleep instead of barrier synchronization",
+			},
+		},
+	}
+
+	work := WorkSnapshot{
+		RunID: "run_root",
+		Tasks: taskmanager.Snapshot{
+			Tasks: []taskmanager.Task{
+				{ID: "t_1", Name: "Fix SQLite lock contention", Description: "No SQLITE_BUSY under concurrent writes", Status: taskmanager.StatusInProgress},
+			},
+		},
+		Plan:     plan,
+		Revision: 3,
+	}
+	sup := SupervisionProjection{
+		Plan: plan,
+		Snapshot: SupervisionSnapshot{
+			RunID: "run_root",
+			Plan:  &SupervisionPlan{Decision: "delegate", Revision: 3, State: "review", NextAction: "inspect_evidence_and_review"},
+			Assignments: []SupervisionAssignment{
+				{NodeID: "node_1", RunID: "child_1", State: "accepted", Attempt: 1, Evidence: EvidenceProjection{Available: true, Kind: "parent_review"}},
+				{NodeID: "node_2_v2", RunID: "child_2b", State: "review", Attempt: 2, Evidence: EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 7}},
+			},
+		},
+	}
+
+	task := DeriveTaskState(work, sup, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 4)
+
+	if task.TaskID != "t_1" {
+		t.Fatalf("expected TaskID t_1, got %q", task.TaskID)
+	}
+	if task.Status != "review" {
+		t.Fatalf("expected status 'review' distinguishing review from accepted, got %q", task.Status)
+	}
+	if task.Attempt != 2 {
+		t.Fatalf("expected authoritative Attempt=2, got %d", task.Attempt)
+	}
+	if task.NextStep != "inspect_evidence_and_review" {
+		t.Fatalf("expected next step inspect_evidence_and_review, got %q", task.NextStep)
+	}
+	// Accepted outcome present; rejected attempt MUST NEVER appear in ConfirmedDecisions or AcceptedOutcomes!
+	if len(task.AcceptedOutcomes) != 1 || !strings.Contains(task.AcceptedOutcomes[0], "node_1") {
+		t.Fatalf("expected only node_1 in AcceptedOutcomes, got %+v", task.AcceptedOutcomes)
+	}
+	for _, dec := range append(slices.Clone(task.ConfirmedDecisions), task.AcceptedOutcomes...) {
+		if strings.Contains(dec, "node_2_v1") || strings.Contains(dec, "flaky") || strings.Contains(dec, "node_2_v2") {
+			t.Fatalf("rejected or unreviewed node leaked into accepted/confirmed outcomes: %q", dec)
+		}
+	}
+	if len(task.RejectedAttempts) != 1 || !strings.Contains(task.RejectedAttempts[0], "node_2_v1") {
+		t.Fatalf("expected rejected node_2_v1 in RejectedAttempts, got %+v", task.RejectedAttempts)
+	}
+	if !strings.Contains(task.FailureOrUncertainty, "node_2_v1") {
+		t.Fatalf("expected rejected attempt surfaced in FailureOrUncertainty, got %q", task.FailureOrUncertainty)
+	}
+	if !slices.Contains(task.EvidenceRefs, "checkpoint:7") || !slices.Contains(task.EvidenceRefs, "child:child_2a") {
+		t.Fatalf("expected operational evidence refs, got %+v", task.EvidenceRefs)
+	}
+}
+
+func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
+	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		Nodes: []DelegationNode{
+			{ID: "node_deploy", TaskID: "t_9", Objective: "Run migration script", Deliverable: "Schema v2", Owner: "child", State: "blocked", ChildID: "child_doubt", Attempt: 1},
+		},
+	}
+	work := WorkSnapshot{
+		RunID: "run_root",
+		Tasks: taskmanager.Snapshot{Tasks: []taskmanager.Task{{ID: "t_9", Name: "Migrate schema", Status: taskmanager.StatusInProgress}}},
+		Plan:  plan,
+		Children: []Child{
+			{ID: "child_doubt", Status: ChildFailed, Outcome: Result{State: "in_doubt", Checkpoint: 11}},
+		},
+	}
+	sup := SupervisionProjection{
+		Plan: plan,
+		Snapshot: SupervisionSnapshot{
+			Assignments: []SupervisionAssignment{
+				{NodeID: "node_deploy", RunID: "child_doubt", State: "blocked", Reason: "uncertain_effect", Attempt: 1},
+			},
+		},
+	}
+	task := DeriveTaskState(work, sup, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+	if !strings.Contains(task.FailureOrUncertainty, "in_doubt") || task.Status != "blocked" {
+		t.Fatalf("expected uncertain in_doubt outcome preserved, got status=%q uncertainty=%q", task.Status, task.FailureOrUncertainty)
+	}
+
+	// Case B: Without a formal plan, provider/transport retries NEVER increment Attempt (stays 0).
+	msgs := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Refactor counter.go for cleaner safety margin"}}},
+		{Role: ai.RoleAssistant, ToolCalls: []ai.ToolCall{{ID: "call_1", Name: "http_fetch"}}},
+		{Role: ai.RoleToolResult, ToolResult: &ai.ToolResult{
+			ToolCallID: "call_1",
+			ToolName:   "http_fetch",
+			IsError:    true,
+			Content:    []ai.ContentBlock{{Type: ai.ContentText, Text: "HTTP 429 rate limit exceeded, transport retry scheduled"}},
+		}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Could not verify whether remote write committed; uncertain whether retry duplicated effect."}}},
+	}
+	noPlanTask := DeriveTaskState(WorkSnapshot{}, SupervisionProjection{}, msgs, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+	if noPlanTask.Attempt != 0 {
+		t.Fatalf("expected Attempt == 0 without formal plan even after transport retry, got %d", noPlanTask.Attempt)
+	}
+	if !strings.Contains(noPlanTask.Objective, "Refactor counter.go") {
+		t.Fatalf("expected observable objective from latest human message, got %q", noPlanTask.Objective)
+	}
+	if !strings.Contains(strings.ToLower(noPlanTask.FailureOrUncertainty), "uncertain") {
+		t.Fatalf("expected uncertain assistant result preserved, got %q", noPlanTask.FailureOrUncertainty)
+	}
+}
+
+func TestDeriveTaskStateGoalSwitchClosesPriorObjectiveAndClearsStaleFailures(t *testing.T) {
+	prior := summarizer.TaskState{
+		Objective:            "Fix SQLite busy_timeout lock bug",
+		Status:               "blocked",
+		Attempt:              3,
+		FailureOrUncertainty: "SQLITE_BUSY on table runs",
+		Uncertainty:          "SQLITE_BUSY on table runs",
+		RejectedAttempts:     []string{"node_old: bad patch"},
+		RecentActions:        []string{"tool run_command (error)"},
+	}
+
+	msgs := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Fix SQLite busy_timeout lock bug"}}},
+		{Role: ai.RoleAssistant, ToolCalls: []ai.ToolCall{{ID: "c1", Name: "run_command"}}},
+		{Role: ai.RoleToolResult, ToolResult: &ai.ToolResult{
+			ToolCallID: "c1", ToolName: "run_command", IsError: true,
+			Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "SQLITE_BUSY error"}},
+		}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Forget that, let's switch to writing dark theme colors in TUI."}}},
+	}
+
+	next := DeriveTaskState(WorkSnapshot{}, SupervisionProjection{}, msgs, summarizer.ClassificationContext{}, prior, 2)
+	if !strings.Contains(next.Objective, "dark theme colors") {
+		t.Fatalf("expected switched objective, got %q", next.Objective)
+	}
+	if next.FailureOrUncertainty != "" || next.Uncertainty != "" {
+		t.Fatalf("expected stale failure cleared after goal switch, got %q", next.FailureOrUncertainty)
+	}
+	if next.Attempt != 0 || len(next.RejectedAttempts) != 0 {
+		t.Fatalf("expected stale attempt/rejections cleared after goal switch, got attempt=%d rej=%+v", next.Attempt, next.RejectedAttempts)
+	}
+	if len(next.History) != 1 || next.History[0].Objective != prior.Objective || next.History[0].Attempt != 3 {
+		t.Fatalf("expected prior objective closed in History, got %+v", next.History)
+	}
+}
+
+func TestOrganizeContextRevisionSkipsRecursiveReindexingOfSessionContextReadAndConsumesNotesOnce(t *testing.T) {
+	now := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+	scope := summarizer.ContextScope{Workspace: "/repo", SessionID: "sess_org_1"}
+	policy := summarizer.BudgetPolicy{TailTargetTokens: 60, SafetyMarginPct: 0}
+	counter := summarizer.NewLocalCounter("gpt-5", policy)
+
+	// Revision 1: archive initial prefix and consolidate note rev 1.
+	ledger := summarizer.NewNoteLedger()
+	_, _, err := ledger.Add("root", "session", "Checkpoint uses WAL mode", now)
+	if err != nil {
+		t.Fatalf("add note: %v", err)
+	}
+
+	msgsRev1 := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Sempre preserve compatibilidade SQLite. " + strings.Repeat("detalhe inicial ", 35)}}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("investigação inicial do banco ", 35)}}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("cauda recente ativa ", 20)}}},
+	}
+
+	// Build expected first segment ID by letting Revision 1 organize without summary first or with mock summary.
+	mockSum1 := &layersMockSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: summarizer.SummaryHeadingDecisions + "\n- Verified SQLite WAL setup.\n" + summarizer.SummaryHeadingOutcomes + "\n- Continue testing.\n"},
+			ai.StopEvent{Reason: ai.StopReasonStop},
+		}},
+	}
+
+	res1, err := OrganizeContextRevision(t.Context(), OrganizeInput{
+		Scope:             scope,
+		HeadRun:           "run_1",
+		Messages:          msgsRev1,
+		Counter:           counter,
+		Policy:            policy,
+		Notes:             ledger,
+		Summarizer:        mockSum1,
+		StreamRequest:     providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}},
+		SummaryInputLimit: 4096,
+		Now:               now,
+	})
+	if err != nil {
+		t.Fatalf("OrganizeContextRevision rev 1 failed: %v", err)
+	}
+	if len(res1.NewSegments) == 0 || len(res1.Manifest.SegmentIDs) == 0 {
+		t.Fatalf("expected archived segments in rev 1, got %+v", res1)
+	}
+	if res1.NotesConsumedUpTo != 1 || len(ledger.ActiveNotes(10, 0, counter)) != 1 {
+		t.Fatalf("expected NotesConsumedUpTo=1 without mutating caller ledger, got consumed=%d active=%d", res1.NotesConsumedUpTo, len(ledger.ActiveNotes(10, 0, counter)))
+	}
+	ledger.MarkConsumed(res1.NotesConsumedUpTo)
+	if len(ledger.ActiveNotes(10, 0, counter)) != 0 {
+		t.Fatalf("expected note rev 1 marked consumed after caller commit, got active=%d", len(ledger.ActiveNotes(10, 0, counter)))
+	}
+
+	// Verify pure session_context_read group with opera_no_reindex:true and zero segment refs is skipped.
+	noReindexMeta, _ := json.Marshal(map[string]any{"opera_no_reindex": true})
+	pure, refs := inspectContextReadGroup([]ai.Message{
+		{
+			Role:      ai.RoleAssistant,
+			ToolCalls: []ai.ToolCall{{ID: "tc_empty", Name: SessionContextReadToolName, Arguments: json.RawMessage(`{"action":"search","query":"none"}`)}},
+		},
+		{
+			Role: ai.RoleToolResult,
+			ToolResult: &ai.ToolResult{
+				ToolCallID: "tc_empty",
+				ToolName:   SessionContextReadToolName,
+				Metadata:   noReindexMeta,
+			},
+		},
+	}, nil)
+	if !pure || len(refs) != 0 {
+		t.Fatalf("expected opera_no_reindex:true with 0 refs to be treated as pureContextRead, got pure=%v refs=%v", pure, refs)
+	}
+
+	// Publish rev 1 into in-memory ContextArchive to verify full Stage 04 compatibility.
+	store := newMemArchiveStore()
+	archive := &ContextArchive{Store: store}
+	published1, err := archive.PublishRevision(t.Context(), scope, res1.Manifest, res1.NewSegments, res1.Payloads, res1.NewIndexPages)
+	if err != nil {
+		t.Fatalf("PublishRevision rev 1 failed: %v", err)
+	}
+	origSegID := published1.SegmentIDs[0]
+
+	// Revision 2: append a session_context_read call/result that fetches origSegID,
+	// plus enough new tail messages to push the session_context_read group into the archived prefix!
+	readCallArgs, _ := json.Marshal(map[string]any{"action": "read", "id": origSegID, "limit": 1000})
+	readResultDetails, _ := json.Marshal(map[string]any{ContextReadSourceSegmentsKey: []string{origSegID}})
+	msgsRev2 := append(slices.Clone(msgsRev1),
+		ai.Message{
+			Role:      ai.RoleAssistant,
+			ToolCalls: []ai.ToolCall{{ID: "call_ctx_read", Name: SessionContextReadToolName, Arguments: readCallArgs}},
+		},
+		ai.Message{
+			Role: ai.RoleToolResult,
+			ToolResult: &ai.ToolResult{
+				ToolCallID: "call_ctx_read",
+				ToolName:   SessionContextReadToolName,
+				Content: []ai.ContentBlock{{
+					Type:    ai.ContentText,
+					Text:    "[" + origSegID + " p1/1] COPIED_ARCHIVED_CONTENT_UNIQUE_TOKEN_DO_NOT_REINDEX " + strings.Repeat("copied text ", 40),
+					Details: readResultDetails,
+				}},
+			},
+		},
+		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("nova cauda longa mantendo 20k ", 25)}}},
+	)
+
+	mockSum2 := &layersMockSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: summarizer.SummaryHeadingDecisions + "\n- Consulted " + origSegID + " cleanly.\n" + summarizer.SummaryHeadingOutcomes + "\n- Ready.\n"},
+			ai.StopEvent{Reason: ai.StopReasonStop},
+		}},
+	}
+
+	res2, err := OrganizeContextRevision(t.Context(), OrganizeInput{
+		Scope:             scope,
+		HeadRun:           "run_1",
+		Messages:          msgsRev2,
+		Counter:           counter,
+		Policy:            policy,
+		PriorManifest:     &published1,
+		PriorIndexEntries: res1.AllIndexEntries,
+		Notes:             ledger, // Note rev 1 is ALREADY consumed; must NOT be re-concatenated!
+		Summarizer:        mockSum2,
+		StreamRequest:     providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}},
+		SummaryInputLimit: 4096,
+		Now:               now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("OrganizeContextRevision rev 2 failed: %v", err)
+	}
+
+	// Verify session_context_read group linked origSegID and did NOT create a duplicate segment containing the copied payload!
+	if !slices.Contains(res2.LinkedSegmentRefs, origSegID) {
+		t.Fatalf("expected original segment %s in LinkedSegmentRefs, got %+v", origSegID, res2.LinkedSegmentRefs)
+	}
+	for segID, body := range res2.Payloads {
+		if strings.Contains(body, "COPIED_ARCHIVED_CONTENT_UNIQUE_TOKEN_DO_NOT_REINDEX") {
+			t.Fatalf("session_context_read output was recursively re-indexed into new segment %s", segID)
+		}
+	}
+	// Verify already-consumed note rev 1 was NOT re-sent in consolidation input!
+	if len(mockSum2.requests) != 1 {
+		t.Fatalf("expected 1 consolidation call in rev 2, got %d", len(mockSum2.requests))
+	}
+	sentDelta := mockSum2.requests[0].Context.Messages[0].Content[0].Text
+	if strings.Contains(sentDelta, "Checkpoint uses WAL mode") {
+		t.Fatalf("already-consumed note was re-concatenated in rev 2 consolidation:\n%s", sentDelta)
+	}
+	if strings.Contains(sentDelta, "COPIED_ARCHIVED_CONTENT_UNIQUE_TOKEN_DO_NOT_REINDEX") {
+		t.Fatalf("session_context_read payload leaked into rev 2 summary delta:\n%s", sentDelta)
+	}
+
+	// Publish rev 2 cleanly via CAS!
+	published2, err := archive.PublishRevision(t.Context(), scope, res2.Manifest, res2.NewSegments, res2.Payloads, res2.NewIndexPages)
+	if err != nil {
+		t.Fatalf("PublishRevision rev 2 failed: %v", err)
+	}
+	if published2.Version != 2 {
+		t.Fatalf("expected published manifest version 2, got %d", published2.Version)
+	}
+}
+
+func TestOrganizeContextRevisionNeverProducesPublishableManifestOnFailedStream(t *testing.T) {
+	scope := summarizer.ContextScope{Workspace: "/repo", SessionID: "sess_fail"}
+	policy := summarizer.BudgetPolicy{TailTargetTokens: 40, SafetyMarginPct: 0}
+	counter := summarizer.NewLocalCounter("gpt-5", policy)
+
+	msgs := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("old prefix message ", 30)}}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("old answer ", 30)}}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("current tail ", 20)}}},
+	}
+
+	// Stream ends without StopEvent!
+	brokenSum := &layersMockSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: summarizer.SummaryHeadingDecisions + "\n- partial"},
+		}},
+	}
+
+	res, err := OrganizeContextRevision(t.Context(), OrganizeInput{
+		Scope:             scope,
+		HeadRun:           "run_fail",
+		Messages:          msgs,
+		Counter:           counter,
+		Policy:            policy,
+		Summarizer:        brokenSum,
+		StreamRequest:     providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}},
+		SummaryInputLimit: 4096,
+	})
+	if !errors.Is(err, summarizer.ErrSummaryIncomplete) {
+		t.Fatalf("expected ErrSummaryIncomplete, got %v", err)
+	}
+	if res.Manifest.FormatVersion != 0 || res.Manifest.Summary.Content() != "" || len(res.Manifest.SegmentIDs) != 0 {
+		t.Fatalf("failed stream must never produce a publishable manifest, got %+v", res.Manifest)
+	}
+	if res.SummaryResult == nil || res.SummaryResult.Attempts != 1 {
+		t.Fatalf("expected failed inference attempt to still be accounted for, got %+v", res.SummaryResult)
+	}
+}
+
+func TestOrganizeContextRevisionLinksRulesToPriorSegments(t *testing.T) {
+	scope := summarizer.ContextScope{Workspace: "/repo", SessionID: "sess_rule_link"}
+	policy := summarizer.BudgetPolicy{TailTargetTokens: 40, SafetyMarginPct: 0}
+	counter := summarizer.NewLocalCounter("gpt-5", policy)
+
+	msgs := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Always use tabs for indentation in Go files."}}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("acknowledged ", 20)}}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("later turn ", 25)}}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("later reply ", 25)}}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: strings.Repeat("current tail ", 20)}}},
+	}
+
+	priorSegID := "seg_aaaa11112222"
+	priorManifest := summarizer.Manifest{
+		FormatVersion: summarizer.ManifestFormatVersion,
+		Version:       1,
+		Scope:         scope,
+		Boundary:      summarizer.ManifestBoundary{PrefixCount: 2, TailStart: 2, PinnedRequestIndex: -1},
+		SegmentIDs:    []string{priorSegID},
+		Summary: summarizer.SummaryLayer{
+			Markdown:      summarizer.SummaryHeadingDecisions + "\n- Initial rule noted (" + priorSegID + ").\n" + summarizer.SummaryHeadingOutcomes + "\n- Ready.\n",
+			CoverageCount: 2,
+		},
+	}
+	priorEntries := []summarizer.IndexEntry{{
+		SegmentID:    priorSegID,
+		StartOrdinal: 0,
+		EndOrdinal:   2,
+	}}
+	sum := &layersMockSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: summarizer.SummaryHeadingDecisions + "\n- Continued (" + priorSegID + ").\n" + summarizer.SummaryHeadingOutcomes + "\n- Done.\n"},
+			ai.StopEvent{Reason: ai.StopReasonStop},
+		}},
+	}
+	res, err := OrganizeContextRevision(t.Context(), OrganizeInput{
+		Scope:             scope,
+		HeadRun:           "run_rule_link",
+		Messages:          msgs,
+		Counter:           counter,
+		Policy:            policy,
+		PriorManifest:     &priorManifest,
+		PriorIndexEntries: priorEntries,
+		Summarizer:        sum,
+		StreamRequest:     providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}},
+		SummaryInputLimit: 4096,
+	})
+	if err != nil {
+		t.Fatalf("OrganizeContextRevision: %v", err)
+	}
+	if len(res.Manifest.Rules) == 0 {
+		t.Fatal("expected human rule at ordinal 0 to be extracted")
+	}
+	foundLinked := false
+	for _, r := range res.Manifest.Rules {
+		if r.OriginOrdinal == 0 && r.OriginSegmentID == priorSegID {
+			foundLinked = true
+		}
+	}
+	if !foundLinked {
+		t.Fatalf("expected rule at ordinal 0 to link to prior segment %s, got %+v", priorSegID, res.Manifest.Rules)
+	}
+}
+
+func TestSplitDurableAndHookMessagesBoundaries(t *testing.T) {
+	raw := []ai.Message{
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "durable prompt"}}},
+		{Role: ai.RoleAssistant, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "durable reply"}}},
+		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "untagged hook resource"}}},
+	}
+
+	// Exact durable length splits cleanly and tags trailing hook message.
+	durable, hooks := splitDurableAndHookMessages(WithDurableTranscriptLen(t.Context(), 2), raw, false)
+	if len(durable) != 2 || len(hooks) != 1 {
+		t.Fatalf("n=2: expected (2, 1), got (%d, %d)", len(durable), len(hooks))
+	}
+	if summarizer.ClassifyMessage(2, hooks[0], summarizer.ClassificationContext{DurableTranscript: 2, DurableTranscriptSet: true}) != summarizer.OriginHookResource {
+		t.Fatalf("expected trailing hook message tagged as OriginHookResource")
+	}
+
+	// n=0 treats entire raw slice as hook resources.
+	durable, hooks = splitDurableAndHookMessages(WithDurableTranscriptLen(t.Context(), 0), raw, false)
+	if len(durable) != 0 || len(hooks) != 3 {
+		t.Fatalf("n=0: expected (0, 3), got (%d, %d)", len(durable), len(hooks))
+	}
+
+	// n=len(raw) keeps all durable messages with zero hooks.
+	durable, hooks = splitDurableAndHookMessages(WithDurableTranscriptLen(t.Context(), len(raw)), raw, false)
+	if len(durable) != 3 || len(hooks) != 0 {
+		t.Fatalf("n=len(raw): expected (3, 0), got (%d, %d)", len(durable), len(hooks))
+	}
+
+	// Out-of-bounds n (< 0 or > len(raw)) falls back safely without panicking.
+	for _, bad := range []int{-1, len(raw) + 5} {
+		durable, hooks = splitDurableAndHookMessages(WithDurableTranscriptLen(t.Context(), bad), raw, false)
+		if len(durable)+len(hooks) != len(raw) {
+			t.Fatalf("n=%d: expected partition sum %d, got %d+%d", bad, len(raw), len(durable), len(hooks))
+		}
+	}
+}
+
+type noteCASConflictOnceStore struct {
+	*memoryCASStore
+	conflictsLeft int
+	casCalls      int
+	putCalls      int
+}
+
+func (s *noteCASConflictOnceStore) Put(ctx context.Context, bucket, key string, value any) error {
+	s.putCalls++
+	return s.memoryCASStore.Put(ctx, bucket, key, value)
+}
+
+func (s *noteCASConflictOnceStore) CAS(ctx context.Context, bucket, key string, expected uint64, value any) error {
+	s.casCalls++
+	if s.conflictsLeft > 0 {
+		s.conflictsLeft--
+		// Simulate a concurrent writer advancing version by inserting another note.
+		var cur *summarizer.NoteLedger
+		if doc, err := s.Get(ctx, bucket, key); err == nil && len(doc.Data) > 0 {
+			cur = summarizer.NewNoteLedger()
+			_ = json.Unmarshal(doc.Data, cur)
+		} else {
+			cur = summarizer.NewNoteLedger()
+		}
+		_, _, _ = cur.Add("peer", "session", "concurrent note from peer", time.Now().UTC())
+		_ = s.memoryCASStore.CAS(ctx, bucket, key, expected, cur)
+		return records.ErrConflict
+	}
+	return s.memoryCASStore.CAS(ctx, bucket, key, expected, value)
+}
+
+func TestCommitNoteLedgerUsesRecordsCASWhenSessionMemoryNil(t *testing.T) {
+	store := &noteCASConflictOnceStore{
+		memoryCASStore: newMemoryCASStore(),
+		conflictsLeft:  1,
+	}
+	svc := &Service{Records: store} // SessionMemory intentionally nil.
+	rec, rev, err := svc.appendNoteLedger(t.Context(), "sess_cas_notes", "agent", "session", "local note after conflict")
+	if err != nil {
+		t.Fatalf("appendNoteLedger: %v", err)
+	}
+	if rec.ID == "" || rev < 2 {
+		t.Fatalf("expected merged revision >= 2, got rec=%+v rev=%d", rec, rev)
+	}
+	if store.putCalls != 0 {
+		t.Fatalf("expected zero non-CAS Put calls when Records implements versionedRecords, got %d", store.putCalls)
+	}
+	if store.casCalls != 2 {
+		t.Fatalf("expected 2 CAS attempts (1 conflict + 1 retry), got %d", store.casCalls)
+	}
+	ledger, _, err := svc.loadNoteLedger(t.Context(), "sess_cas_notes")
+	if err != nil {
+		t.Fatalf("loadNoteLedger: %v", err)
+	}
+	if len(ledger.Records) != 2 {
+		t.Fatalf("expected both concurrent peer note and local note preserved, got %+v", ledger.Records)
+	}
+}

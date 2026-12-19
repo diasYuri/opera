@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 )
@@ -32,6 +33,10 @@ func (w *Work) DecorateBoardRequest(ctx context.Context, request *providers.Stre
 		}
 		notice.WriteString(entry)
 	}
-	request.Context.Messages = append(request.Context.Messages, ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: notice.String()}}})
+	msg := summarizer.TagMessageDetails(
+		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: notice.String()}}},
+		summarizer.OriginEnvelope{Origin: summarizer.OriginBoardNotice, Version: 1, Kind: "board_notice"},
+	)
+	request.Context.Messages = append(request.Context.Messages, msg)
 	return nil
 }

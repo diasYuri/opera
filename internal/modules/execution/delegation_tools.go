@@ -18,15 +18,38 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 		if mode != delegationPlanned {
 			return tools.ToolResponse{}, errors.New("delegation planning is unavailable for this execution generation")
 		}
+		type planNodeInput struct {
+			ID          string   `json:"id"`
+			TaskID      string   `json:"task_id,omitempty"`
+			Objective   string   `json:"objective"`
+			Deliverable string   `json:"deliverable"`
+			Owner       string   `json:"owner"`
+			DependsOn   []string `json:"depends_on,omitempty"`
+			ReadScope   []string `json:"read_scope,omitempty"`
+			WriteScope  []string `json:"write_scope,omitempty"`
+		}
 		var input struct {
-			Decision string           `json:"decision"`
-			Reason   string           `json:"reason"`
-			Nodes    []DelegationNode `json:"nodes"`
+			Decision string          `json:"decision"`
+			Reason   string          `json:"reason"`
+			Nodes    []planNodeInput `json:"nodes"`
 		}
 		if err := json.Unmarshal(request.Arguments, &input); err != nil {
 			return tools.ToolResponse{}, fmt.Errorf("decode delegation plan: %w", err)
 		}
-		plan, err := w.SubmitDelegationPlan(ctx, request.RunID, DelegationPlan{Decision: input.Decision, Reason: input.Reason, Nodes: input.Nodes})
+		nodes := make([]DelegationNode, len(input.Nodes))
+		for i, n := range input.Nodes {
+			nodes[i] = DelegationNode{
+				ID:          n.ID,
+				TaskID:      n.TaskID,
+				Objective:   n.Objective,
+				Deliverable: n.Deliverable,
+				Owner:       n.Owner,
+				DependsOn:   n.DependsOn,
+				ReadScope:   n.ReadScope,
+				WriteScope:  n.WriteScope,
+			}
+		}
+		plan, err := w.SubmitDelegationPlan(ctx, request.RunID, DelegationPlan{Decision: input.Decision, Reason: input.Reason, Nodes: nodes})
 		return delegationToolResponse(plan, err)
 	})); err != nil {
 		return err

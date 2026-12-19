@@ -54,7 +54,13 @@ func defaultToolPacks() []ToolPack {
 			if c.Service == nil {
 				return nil
 			}
-			return c.Service.RegisterContextTools(r)
+			if err := c.Service.RegisterContextTools(r); err != nil {
+				return err
+			}
+			if c.Service.SessionMemory == nil {
+				return nil
+			}
+			return c.Service.RegisterContextReadTool(r, execution.WithContextReadMaxBytes(int(c.Limits.MaxOutputBytes)))
 		}},
 		{ID: "work", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error { return c.Work.Register(r) }},
 		{ID: "user-question", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error { return c.Questions.Register(r) }},

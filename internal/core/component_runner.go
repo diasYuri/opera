@@ -8,6 +8,8 @@ import (
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
 	contextdata "github.com/diasYuri/opera/internal/modules/context"
+	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/component"
@@ -52,44 +54,68 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 			return err
 		}
 		state.service.SummaryTimeout = timeout
-		beforeRequest := func(ctx context.Context, request *providers.StreamRequest) (*agent.HookedResponse, error) {
-			if request.Options.ResponseFormat != nil {
-				if err := providers.ValidateStructuredOutputRequest(*request, providerAdapter.ID(), providerAdapter.Capabilities(request.Model.ID)); err != nil {
-					return nil, err
-				}
-			}
-			if opts.Thinking != "" && opts.Thinking != "off" && !providerAdapter.Capabilities(request.Model.ID).Reasoning {
-				return nil, errors.New("thinking is unsupported by the selected model")
-			}
-			if guard != nil {
-				request.Context.Tools = guard.FilterTools(request.Options.RunID, request.Context.Tools)
-			}
-			vision := providerAdapter.Capabilities(request.Model.ID).Vision
-			limit := min(cfg.Int("limits.context_tokens")*2, cfg.Int("limits.attachment_bytes"), 256*1024)
-			paths := contextPaths.Current()
-			// Include transient notices in the measured request, never in the shared projection.
-			var notices []ai.Message
-			for _, tool := range request.Context.Tools {
-				if work != nil && tool.Name == "subagent_read" {
-					notice := *request
-					notice.Context.Messages = nil
-					if err := work.DecorateBoardRequest(ctx, &notice); err != nil {
+		beforeRequestOption := func(a *agent.Agent) {
+			agent.WithBeforeRequest(func(ctx context.Context, request *providers.StreamRequest) (*agent.HookedResponse, error) {
+				if request.Options.ResponseFormat != nil {
+					if err := providers.ValidateStructuredOutputRequest(*request, providerAdapter.ID(), providerAdapter.Capabilities(request.Model.ID)); err != nil {
 						return nil, err
 					}
-					notices = notice.Context.Messages
-					break
 				}
-			}
-			if err := state.service.PrepareContext(ctx, request, func(ctx context.Context, messages []ai.Message) ([]ai.Message, error) {
-				hydrated, err := hydrateRequestImages(ctx, cfg.Paths.Workspace, messages, paths, vision, limit)
-				if err != nil {
+				if opts.Thinking != "" && opts.Thinking != "off" && !providerAdapter.Capabilities(request.Model.ID).Reasoning {
+					return nil, errors.New("thinking is unsupported by the selected model")
+				}
+				if guard != nil {
+					request.Context.Tools = guard.FilterTools(request.Options.RunID, request.Context.Tools)
+				}
+				durableLen := -1
+				if a != nil {
+					// Deadlock-free per contract-01.md: Y releases a.mu before invoking BeforeRequest.
+					durableLen = len(a.Snapshot().Transcript)
+					ctx = execution.WithDurableTranscriptLen(ctx, durableLen)
+				}
+				isChild := false
+				if state.service != nil && request.Options.RunID != "" {
+					if metadata, metaErr := state.service.Metadata(ctx, request.Options.RunID); metaErr == nil && metadata.ParentID != "" {
+						isChild = true
+					}
+				}
+				hydrateClassCtx := summarizer.ClassificationContext{IsChild: isChild}
+				if state.service == nil || (state.service.ContextArchive == nil && state.service.SessionMemory == nil) {
+					if durableLen >= 0 {
+						hydrateClassCtx.DurableTranscript = durableLen
+						hydrateClassCtx.DurableTranscriptSet = true
+					}
+				}
+				vision := providerAdapter.Capabilities(request.Model.ID).Vision
+				limit := min(cfg.Int("limits.context_tokens")*2, cfg.Int("limits.attachment_bytes"), 256*1024)
+				paths := contextPaths.Current()
+				// Include transient notices in the measured request, never in the shared projection.
+				var notices []ai.Message
+				for _, tool := range request.Context.Tools {
+					if work != nil && tool.Name == "subagent_read" {
+						notice := *request
+						notice.Context.Messages = nil
+						if err := work.DecorateBoardRequest(ctx, &notice); err != nil {
+							return nil, err
+						}
+						notices = notice.Context.Messages
+						break
+					}
+				}
+				if len(notices) > 0 {
+					ctx = execution.WithBoardNotices(ctx, notices)
+				}
+				if err := state.service.PrepareContext(ctx, request, func(ctx context.Context, messages []ai.Message) ([]ai.Message, error) {
+					hydrated, err := hydrateRequestImages(ctx, cfg.Paths.Workspace, messages, paths, vision, limit, hydrateClassCtx)
+					if err != nil {
+						return nil, err
+					}
+					return append(hydrated[:len(hydrated):len(hydrated)], notices...), nil
+				}); err != nil {
 					return nil, err
 				}
-				return append(hydrated[:len(hydrated):len(hydrated)], notices...), nil
-			}); err != nil {
-				return nil, err
-			}
-			return nil, nil
+				return nil, nil
+			})(a)
 		}
 		agentOptions := append(extensions.AgentOptions(),
 			work.AgentOption(),
@@ -99,7 +125,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 				Timeout: timeout, MaxTokens: 4096, Reasoning: ai.ThinkingLevel(opts.Thinking),
 				ThinkingBudgets: defaultThinkingBudgets(), ResponseFormat: opts.ResponseFormat,
 			}),
-			agent.WithBeforeRequest(beforeRequest),
+			beforeRequestOption,
 		)
 		options := []agent.RunnerOption{
 			agent.WithRunnerStateStore(store),
@@ -119,7 +145,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 	})
 }
 
-func hydrateRequestImages(ctx context.Context, workspace string, messages []ai.Message, paths []string, vision bool, limit int) ([]ai.Message, error) {
+func hydrateRequestImages(ctx context.Context, workspace string, messages []ai.Message, paths []string, vision bool, limit int, classCtx summarizer.ClassificationContext) ([]ai.Message, error) {
 	var references []string
 	positions := make(map[string]int)
 	canonicalImage := func(block ai.ContentBlock) string {
@@ -132,8 +158,24 @@ func hydrateRequestImages(ctx context.Context, workspace string, messages []ai.M
 		}
 		return filepath.Clean(path)
 	}
-	for _, message := range messages {
+	isSynthetic := func(origin summarizer.MessageOrigin) bool {
+		switch origin {
+		case summarizer.OriginContextMode,
+			summarizer.OriginLegacySummary,
+			summarizer.OriginBoardNotice,
+			summarizer.OriginHookResource,
+			summarizer.OriginRuntimeSteer:
+			return true
+		default:
+			return false
+		}
+	}
+	for i, message := range messages {
 		if message.Role != ai.RoleUser {
+			continue
+		}
+		origin := summarizer.ClassifyMessage(i, message, classCtx)
+		if isSynthetic(origin) {
 			continue
 		}
 		for _, block := range message.Content {
@@ -161,12 +203,18 @@ func hydrateRequestImages(ctx context.Context, workspace string, messages []ai.M
 		return messages, nil
 	}
 	out := append([]ai.Message(nil), messages...)
-	latestUser := -1
+	latestHuman := -1
 	for i, message := range messages {
 		if message.Role != ai.RoleUser {
 			continue
 		}
-		latestUser = i
+		origin := summarizer.ClassifyMessage(i, message, classCtx)
+		if isSynthetic(origin) {
+			continue
+		}
+		if summarizer.IsHumanVerifiableOrigin(origin) {
+			latestHuman = i
+		}
 		if len(attached) == 0 {
 			continue
 		}
@@ -179,8 +227,8 @@ func hydrateRequestImages(ctx context.Context, workspace string, messages []ai.M
 		}
 		out[i].Content = blocks
 	}
-	if latestUser >= 0 && len(images) > 0 {
-		out[latestUser].Content = append(append([]ai.ContentBlock(nil), out[latestUser].Content...), images...)
+	if latestHuman >= 0 && len(images) > 0 {
+		out[latestHuman].Content = append(append([]ai.ContentBlock(nil), out[latestHuman].Content...), images...)
 	}
 	return out, nil
 }

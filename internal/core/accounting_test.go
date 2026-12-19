@@ -12,7 +12,11 @@ import (
 
 func TestUsageSurvivesReplayBranchAndCompaction(t *testing.T) {
 	cfg := configuration(t)
-	r := open(t, cfg, agenttest.TextTurn(strings.Repeat("context ", 1000)), agenttest.TextTurn("second answer"), agenttest.TextTurn(layeredSummary))
+	r := open(t, cfg,
+		agenttest.TextTurn(strings.Repeat("context prefix detail ", 700)),
+		agenttest.TextTurn(strings.Repeat("recent intact tail detail ", 3500)),
+		agenttest.TextTurn(contextModeSummary),
+	)
 	defer closeRuntime(t, r)
 	ctx := context.Background()
 	first, err := r.Service.Execute(ctx, execution.Request{Prompt: "one"}, nil)

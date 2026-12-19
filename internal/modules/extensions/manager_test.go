@@ -154,3 +154,71 @@ func TestConsentStoreRejectsParentSymlinkIntoWorkspace(t *testing.T) {
 		t.Fatal("parent symlink redirected consent into workspace")
 	}
 }
+
+func TestSessionContextReadLegacyGenerationsAndWASMBridgeDenial(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	registry := tools.NewRegistry()
+	defer func() { _ = registry.Close(ctx) }()
+
+	noop := tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		return tools.ToolResponse{}, nil
+	})
+	for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan"} {
+		if err := registry.Add(tools.ToolDescriptor{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`)}, noop); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m, err := New(ctx, cfg, registry, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close(ctx) }()
+
+	// WASM read bridge MUST deny session_context_read.
+	if _, err := m.invokeReadTool(ctx, "test", execution.SessionContextReadToolName, json.RawMessage(`{"action":"search"}`)); err == nil {
+		t.Fatal("WASM read bridge must reject session_context_read")
+	}
+
+	m.PreDelegationView = func(context.Context, string, string) bool { return false }
+	m.LegacyContextView = func(context.Context, string, string) bool { return false }
+
+	cur := m.ToolGeneration()
+	preRead := m.PreContextReadGeneration()
+	preDel := m.PreDelegationGeneration()
+	legacy := m.LegacyToolGeneration()
+	withoutCtx := m.WithoutContextGeneration()
+
+	for label, gen := range map[string]string{
+		"current":        cur,
+		"preContextRead": preRead,
+		"preDelegation":  preDel,
+		"legacy":         legacy,
+		"withoutContext": withoutCtx,
+	} {
+		if gen == "" {
+			t.Fatalf("%s generation was empty", label)
+		}
+	}
+	if cur == preRead || preRead == preDel || preDel == legacy || preRead == withoutCtx {
+		t.Fatalf("expected distinct generations: cur=%s preRead=%s preDel=%s legacy=%s withoutCtx=%s", cur, preRead, preDel, legacy, withoutCtx)
+	}
+	if got := m.WithoutContextGeneration(); got != withoutCtx {
+		t.Fatalf("WithoutContextGeneration() = %q, want %q", got, withoutCtx)
+	}
+
+	// AcquireRuntimeView pins preContextRead generation when LegacyContextView recognizes it.
+	m.LegacyContextView = func(_ context.Context, runID, generation string) bool {
+		return runID == "run-gen3" && generation == preRead
+	}
+	runCtx := agent.WithRuntimeIdentity(ctx, agent.RuntimeIdentity{RunID: "run-gen3"})
+	view, err := m.AcquireRuntimeView(runCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	if want := "opera:run-gen3:" + preRead; view.Info().ID != want {
+		t.Fatalf("AcquireRuntimeView ID = %q, want %q", view.Info().ID, want)
+	}
+}

@@ -204,6 +204,40 @@ func (m model) nextWarning() tea.Cmd {
 	}
 }
 
+func formatContextWarning(w app.ContextWarning) string {
+	msg := strings.TrimSpace(strings.ReplaceAll(safeText(w.Message), "\n", " "))
+	code := strings.TrimSpace(strings.ReplaceAll(safeText(w.Code), "\n", " "))
+	if msg == "" && code != "" {
+		msg = code
+	}
+	parts := []string{"Warning: " + msg}
+	if code != "" {
+		parts = append(parts, "code="+code)
+	}
+	if w.TargetTokens > 0 {
+		parts = append(parts, fmt.Sprintf("target=%d", w.TargetTokens))
+	}
+	if w.RetainedTokens > 0 || code == "tail_reduced" || code == "emergency_archive" || code == "window_blocked" {
+		parts = append(parts, fmt.Sprintf("retained=%d", w.RetainedTokens))
+	}
+	if w.InputLimit > 0 {
+		parts = append(parts, fmt.Sprintf("limit=%d", w.InputLimit))
+	}
+	if reason := strings.TrimSpace(strings.ReplaceAll(safeText(w.Reason), "\n", " ")); reason != "" {
+		parts = append(parts, "reason="+reason)
+	}
+	if w.Estimated {
+		parts = append(parts, "(estimated)")
+	}
+	if key, id := strings.TrimSpace(strings.ReplaceAll(safeText(w.Key), "\n", " ")), strings.TrimSpace(strings.ReplaceAll(safeText(w.ID), "\n", " ")); key != "" && id != "" {
+		parts = append(parts, key+"="+id)
+	}
+	if action := strings.TrimSpace(strings.ReplaceAll(safeText(w.Action), "\n", " ")); action != "" {
+		parts = append(parts, "action="+action)
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (m model) Init() tea.Cmd {
 	commands := []tea.Cmd{tea.RequestBackgroundColor}
 	var background []tea.Cmd
@@ -292,8 +326,8 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case app.ContextWarning:
-		text := "Warning: " + msg.Message + " · " + msg.Key + "=" + msg.ID
-		m.appendEntry(conversationEntry{id: "warning:" + text, kind: conversationSystem, text: text})
+		text := formatContextWarning(msg)
+		m.appendEntry(conversationEntry{id: "warning:" + text, kind: conversationSystem, text: text, warning: true})
 		m.refreshConversation()
 		return m, m.nextWarning()
 	case sessionNavigationResult:

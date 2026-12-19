@@ -11,6 +11,8 @@ import (
 	"github.com/diasYuri/y/pkg/storage/sqlite"
 )
 
+var _ execution.ContextArchiveStore = (*operasqlite.Store)(nil)
+
 func storageDefinition(keys compositionKeys, data, workspace string) component.Definition {
 	return componentDefinition("storage", "durable-storage", []component.ServiceRef{component.Reference(keys.store), component.Reference(keys.records)}, nil, func(ctx context.Context, scope *component.Scope) error {
 		store, err := sqlite.Open(ctx, filepath.Join(data, "opera.db"))

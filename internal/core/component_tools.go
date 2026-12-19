@@ -27,9 +27,10 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 		cfg, opts := settings.cfg, settings.opts
 		service := state.service
 		records, guard := service.Records, service.Guard
-		engine := execution.Policy(cfg.String("policy"), policy.AuditSinkFunc(func(ctx context.Context, event policy.AuditEvent) error {
+		audit := policy.AuditSinkFunc(func(ctx context.Context, event policy.AuditEvent) error {
 			return records.Put(ctx, "decisions", event.EventID, event)
-		}))
+		})
+		engine := execution.ContextReadPolicy(execution.Policy(cfg.String("policy"), audit), audit)
 		timeout, err := time.ParseDuration(cfg.String("limits.process_timeout"))
 		if err != nil {
 			return err
@@ -66,12 +67,36 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 		}
 		extensions.PreDelegationView = func(ctx context.Context, run, generation string) bool {
 			metadata, err := service.Metadata(ctx, run)
-			return err == nil && metadata.ToolGeneration == generation
+			if err != nil || metadata.ToolGeneration != generation {
+				return false
+			}
+			guard.SetLegacyContextRead(run, true)
+			return true
+		}
+		extensions.IsChildRun = func(ctx context.Context, run string) bool {
+			if run == "" {
+				return false
+			}
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ParentID != ""
 		}
 		if service.SessionMemory != nil && slices.ContainsFunc(packs, func(pack ToolPack) bool { return pack.ID == "session-context" }) {
+			var preContextReadGen string
 			extensions.LegacyContextView = func(ctx context.Context, run, generation string) bool {
 				metadata, err := service.Metadata(ctx, run)
-				return err == nil && metadata.ToolGeneration == generation
+				if err != nil || metadata.ToolGeneration != generation {
+					return false
+				}
+				if preContextReadGen != "" && generation == preContextReadGen {
+					guard.SetLegacyContextRead(run, true)
+				}
+				return true
+			}
+			preContextReadGen = extensions.PreContextReadGeneration()
+			if opts.ResumeID != "" && preContextReadGen != "" {
+				if metadata, metaErr := service.Metadata(ctx, opts.ResumeID); metaErr == nil && metadata.ToolGeneration == preContextReadGen {
+					guard.SetLegacyContextRead(opts.ResumeID, true)
+				}
 			}
 		}
 		if err := scope.Track(extensions.Close); err != nil {

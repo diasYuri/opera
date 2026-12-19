@@ -111,10 +111,18 @@ scanSources:
 	if err != nil {
 		catalog.Issues = append(catalog.Issues, Issue{Name: builtinSkillName, Source: builtinSource, Error: err.Error()})
 	} else {
-		legacyDigest := digestCatalog(catalog.Skills)
+		diskOnly := catalog.Skills
+		legacyDigest := digestCatalog(diskOnly)
 		catalog.LegacyDigest = &legacyDigest
+		priorBuiltin := builtin
+		priorBuiltin.Digest = priorBuiltinSkillDigest
+		priorCatalogDigest := digestCatalog(append([]Skill{priorBuiltin}, diskOnly...))
+		catalog.LegacyDigests = []string{legacyDigest}
+		if priorCatalogDigest != legacyDigest {
+			catalog.LegacyDigests = append(catalog.LegacyDigests, priorCatalogDigest)
+		}
 		// Keep the native entry visible even when the prompt catalog is truncated.
-		catalog.Skills = append([]Skill{builtin}, catalog.Skills...)
+		catalog.Skills = append([]Skill{builtin}, diskOnly...)
 	}
 	catalog.Digest = digestCatalog(catalog.Skills)
 	return catalog

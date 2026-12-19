@@ -7,6 +7,7 @@ import (
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
+	"github.com/diasYuri/opera/internal/modules/execution"
 )
 
 type commandExecutor struct {
@@ -47,5 +48,35 @@ func TestNoMotionAndColorlessStatusCarryTextualMeaning(t *testing.T) {
 	content := m.View().Content
 	if !strings.Contains(content, "Running") || strings.Contains(content, "· ·") {
 		t.Fatal(content)
+	}
+}
+
+func TestNoColorAndNoMotionShowEstimatedUsageAndContextWarning(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width, m.height = 80, 24
+	m.modelName, m.reasoningLevel = "gpt-6-luna", "medium"
+	m.footer.usage = execution.ContextUsage{InputTokens: 12400, ContextTokens: 128000, Estimated: true, CounterVersion: "y-estimate/v1"}
+	text := formatContextWarning(execution.ContextWarning{
+		Message:        "Tail reduced to fit window",
+		Code:           execution.ContextWarningCodeTailReduced,
+		TargetTokens:   20000,
+		RetainedTokens: 12000,
+		InputLimit:     16000,
+		Reason:         "window_constrained",
+		Action:         "switch to a larger model",
+		Estimated:      true,
+	})
+	m.appendEntry(conversationEntry{id: "warning:" + text, kind: conversationSystem, text: text, warning: true})
+	m.refreshConversation()
+	content := m.View().Content
+	if strings.ContainsRune(content, '\x1b') {
+		t.Fatalf("NO_COLOR leaked ANSI escape:\n%s", content)
+	}
+	flat := strings.ReplaceAll(content, "\n", " ")
+	for _, want := range []string{"~12.4k / 128k tokens est.", "code=tail_reduced", "(estimated)", "action=switch"} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("missing %q in accessible TUI view:\n%s", want, content)
+		}
 	}
 }

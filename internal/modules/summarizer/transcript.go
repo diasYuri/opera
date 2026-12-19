@@ -45,6 +45,50 @@ func prefixDigest(messages []ai.Message) string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
+// DigestMessages returns a deterministic SHA-256 hex digest over the canonical
+// digests of messages, invariant to slice offset and image hydration.
+func DigestMessages(messages []ai.Message) string {
+	if len(messages) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, msg := range messages {
+		_, _ = fmt.Fprintf(h, "%s\n", CanonicalMessageDigest(msg))
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// DigestIdentities returns a deterministic SHA-256 hex digest over the message
+// digests in identities, matching DigestMessages for the corresponding slice.
+func DigestIdentities(identities []MessageIdentity) string {
+	if len(identities) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, id := range identities {
+		_, _ = fmt.Fprintf(h, "%s\n", id.Digest)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// PrefixDigest returns the canonical digest of messages[:count], or "" if count
+// is out of range.
+func PrefixDigest(messages []ai.Message, count int) string {
+	if count <= 0 || count > len(messages) {
+		return ""
+	}
+	return DigestMessages(messages[:count])
+}
+
+// TailDigest returns the canonical digest of messages[start:], or "" if start
+// is out of range.
+func TailDigest(messages []ai.Message, start int) string {
+	if start < 0 || start >= len(messages) {
+		return ""
+	}
+	return DigestMessages(messages[start:])
+}
+
 func (p Projection) Matches(messages []ai.Message) bool {
 	if p.Count <= 0 || p.Count > len(messages) || p.KeepUser < 0 || p.KeepUser > p.Count || p.Digest == "" {
 		return false
@@ -52,7 +96,7 @@ func (p Projection) Matches(messages []ai.Message) bool {
 	if p.Summary {
 		return p.Count == 1 && p.Digest == RewrittenPrefix(messages[0]).Digest
 	}
-	return p.Digest == prefixDigest(messages[:p.Count])
+	return p.Digest == prefixDigest(messages[:p.Count]) || p.Digest == PrefixDigest(messages, p.Count)
 }
 
 // Apply expects the same message ordering used to verify Matches. The outgoing

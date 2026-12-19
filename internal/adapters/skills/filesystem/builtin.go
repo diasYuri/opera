@@ -12,6 +12,11 @@ const (
 	builtinSkillName = "opera"
 	builtinSource    = "builtin"
 	builtinRoot      = "builtin/" + builtinSkillName
+
+	// priorBuiltinSkillDigest is the SHA-256 package digest of the bundled
+	// opera skill before the Context Mode reference updates, allowing resumed
+	// checkpoints from the prior release to verify cleanly.
+	priorBuiltinSkillDigest = "cdd3d40912329be4e9eac77b2a282c2d61bb4266383acac5a49525774d7ae719"
 )
 
 //go:embed builtin/opera

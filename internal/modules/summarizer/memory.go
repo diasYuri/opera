@@ -81,9 +81,6 @@ func (m Memory) CommitPrivate(ctx context.Context, run string, value Context) er
 }
 
 func (m Memory) commit(ctx context.Context, namespace, key string, value Context) error {
-	if len(value.Markdown) > MemoryTokens {
-		return errors.New("session context exceeds its 5000-byte ceiling")
-	}
 	return m.Store.CAS(ctx, namespace, key, value.Version, value)
 }
 

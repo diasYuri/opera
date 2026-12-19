@@ -2,6 +2,33 @@
 
 ## Agent skills
 
+### opera-skills: orientação embarcada do Opera
+
+`opera-skills` é o conjunto versionado de skills embarcadas nos binários padrão do
+Opera. Hoje seu ponto de entrada é a skill reservada `opera`, com referências
+especializadas carregadas sob demanda. O nome identifica o conjunto; use `opera`
+como nome da skill nos comandos e ferramentas.
+
+Ao desenvolver o Opera, use progressive disclosure para chegar rápido à fonte
+certa:
+
+1. Leia este `AGENTS.md` e `docs/refactoring-plan.md` para entender as regras e a
+   arquitetura alvo.
+2. Consulte `internal/adapters/skills/filesystem/builtin/opera/SKILL.md` como
+   índice de desenvolvimento e abra somente a referência ligada à tarefa:
+   `develop.md` para mudanças no produto ou `extend.md` para capacidades e
+   integrações. `operate.md` é para uso e diagnóstico do binário.
+3. A partir dessa referência, leia os contratos, ADRs, código e testes do owner
+   afetado. Os documentos do repositório e o código da revisão atual são a fonte
+   de verdade; a skill embarcada orienta a navegação e deve acompanhar essas
+   fontes.
+
+Mantenha o `SKILL.md` como índice curto, com instruções detalhadas em referências
+focadas. Ao mudar uma referência, carregue apenas as que cobrem o fluxo alterado e
+verifique o impacto no digest de skills fixado por checkpoints. Para uma skill
+embarcada nova, primeiro identifique um fluxo coeso que justifique uma entrada
+separada; evite criar várias entradas que repetem estas regras gerais.
+
 ### Issue tracker
 
 Issues e especificações ficam em arquivos Markdown em `.scratch/<feature>/`. Veja `docs/agents/issue-tracker.md`.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 )
@@ -459,6 +460,9 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			}
 		}
 	}
-	a.Steer(ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: text}}})
+	a.Steer(summarizer.TagMessageDetails(
+		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: text}}},
+		summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "delegation_gate"},
+	))
 	return agent.CompletionContinue, nil
 }

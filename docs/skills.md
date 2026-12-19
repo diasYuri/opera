@@ -4,6 +4,12 @@ Opera supports the Agent Skills `SKILL.md` format. A skill is a directory with
 YAML frontmatter and Markdown instructions, with optional references, scripts,
 assets, and other bundled files.
 
+The built-in collection is named `opera-skills`. It is versioned with Opera and
+embedded in standard binaries. Today it contains the reserved `opera` skill,
+which acts as a short entry point to operational, development and extension
+references. `opera-skills` names the collection; `opera` is the skill name used
+by the catalog and tools.
+
 ## Locations and precedence
 
 Every standard Opera binary includes the `opera` skill and its references.

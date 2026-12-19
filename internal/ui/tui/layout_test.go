@@ -488,11 +488,11 @@ func TestQuietChatLayout(t *testing.T) {
 			t.Fatalf("row %d: got %q, want %q", row, got, want)
 		}
 	}
-	if !strings.HasPrefix(lines[22], "  gpt-6-luna medium ") || !strings.HasSuffix(strings.TrimSpace(lines[22]), "~12.4k / 128k tokens") ||
-		!strings.HasPrefix(lines[23], "  "+filepath.Join("~", "git", "opera")+" (main)") || !strings.HasSuffix(strings.TrimSpace(lines[23]), "/help shortcuts") || ansi.StringWidth(lines[22]) != ansi.StringWidth(lines[23]) {
+	if !strings.HasPrefix(lines[22], "    gpt-6-luna medium ") || !strings.HasSuffix(strings.TrimSpace(lines[22]), "~12.4k / 128k tokens") ||
+		!strings.HasPrefix(lines[23], "    "+filepath.Join("~", "git", "opera")+" (main)") || !strings.HasSuffix(strings.TrimSpace(lines[23]), "/help shortcuts") || ansi.StringWidth(lines[22]) != ansi.StringWidth(lines[23]) {
 		t.Fatalf("unexpected footer: %q", lines[22:])
 	}
-	if !strings.HasPrefix(lines[0], "  ◯ Opera") || strings.Contains(lines[0], "git") || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
+	if !strings.HasPrefix(lines[0], "    ◯ Opera") || strings.Contains(lines[0], "git") || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
 		t.Fatalf("unexpected idle view: %q", view)
 	}
 	next, _ = m.terminalUpdate(result)
@@ -560,5 +560,30 @@ func TestNarrowFooterPreservesContextAndRejectsLateUpdates(t *testing.T) {
 	send(usage)
 	if got := m.sessionLine(); strings.Contains(got, "12.4k") || !strings.Contains(got, "— tokens") {
 		t.Fatal(got)
+	}
+}
+
+func TestFooterEstimatedAndExactUsage(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true)
+	m.modelName, m.reasoningLevel = "gpt-6-luna", "medium"
+	m.width = 80
+	m.footer.usage = execution.ContextUsage{InputTokens: 12400, ContextTokens: 128000, Estimated: true, CounterVersion: "y-estimate/v1"}
+	if got := m.sessionLine(); !strings.Contains(got, "~12.4k / 128k tokens est.") {
+		t.Fatalf("wide estimated footer: %q", got)
+	}
+	m.width = 42
+	if got := m.sessionLine(); !strings.Contains(got, "~12.4k est.") || ansi.StringWidth(got) > m.contentWidth() {
+		t.Fatalf("narrow estimated footer: %q", got)
+	}
+	m.modelName = "modelo-界🙂"
+	m.width = 36
+	if got := m.sessionLine(); ansi.StringWidth(got) > m.contentWidth() || !strings.Contains(got, "modelo") {
+		t.Fatalf("unicode narrow estimated footer overflow: %q", got)
+	}
+	m.width = 80
+	m.footer.usage = execution.ContextUsage{InputTokens: 12400, ContextTokens: 128000, Estimated: false, CounterVersion: "provider/v2"}
+	if got := m.sessionLine(); !strings.Contains(got, "12.4k / 128k tokens") || strings.Contains(got, "~") || strings.Contains(got, "est.") {
+		t.Fatalf("exact counter footer should omit ~ and est.: %q", got)
 	}
 }

@@ -65,29 +65,29 @@ func (s *Service) Close(ctx context.Context) error {
 		operation.cancel()
 	}
 	s.activeMu.Unlock()
-	var backstageDone <-chan struct{}
 	if s.Backstage != nil {
-		backstageDone = s.Backstage.stop()
+		s.Backstage.stop()
 	}
-	var workErr error
+	var errs []error
 	if s.Work != nil {
-		workErr = s.Work.Close(ctx)
+		if err := s.Work.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	done := make(chan struct{})
 	go func() { s.activeWG.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-ctx.Done():
-		return errors.Join(workErr, ctx.Err())
+		errs = append(errs, ctx.Err())
+		return errors.Join(errs...)
 	}
-	if backstageDone != nil {
-		select {
-		case <-backstageDone:
-		case <-ctx.Done():
-			return errors.Join(workErr, ctx.Err())
+	if s.Backstage != nil {
+		if err := s.Backstage.Close(ctx); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return workErr
+	return errors.Join(errs...)
 }
 
 // CancelRun cancels an admitted run in this execution service by ID.

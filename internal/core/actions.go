@@ -111,8 +111,9 @@ func (r *Runtime) Command(ctx context.Context, text string) (string, error) {
 		var err error
 		switch parts[0] {
 		case "/compact":
-			err = r.Service.Compact(ctx, parts[1])
-			value = "Compacted; the original checkpoint is archived"
+			var compactRes execution.CompactResult
+			compactRes, err = r.Service.CompactWithResult(ctx, parts[1])
+			value = compactRes
 		case "/tasks":
 			value, err = r.Service.Work.Tasks(ctx, parts[1])
 		case "/agents":

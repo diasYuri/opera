@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/diasYuri/opera/internal/core"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/ui/cli/output"
 	ui "github.com/diasYuri/opera/internal/ui/tui"
 )
 
@@ -149,8 +151,72 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 	}
 	signalCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
+	var outMu sync.Mutex
+	var obsWriteErr error
+	var obsSeq int
+	writeWarning := func(w execution.ContextWarning) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		var writeErr error
+		if jsonl {
+			obsSeq++
+			writeErr = output.WriteWarningSeq(a.Out, obsSeq, warningData(w))
+		} else {
+			_, writeErr = fmt.Fprintln(a.Err, output.FormatWarning(warningData(w)))
+		}
+		if writeErr != nil && obsWriteErr == nil {
+			obsWriteErr = writeErr
+		}
+	}
+	writeUsage := func(u execution.ContextUsage) {
+		if !jsonl {
+			return
+		}
+		outMu.Lock()
+		defer outMu.Unlock()
+		obsSeq++
+		if writeErr := output.WriteUsageSeq(a.Out, obsSeq, usageData(u)); writeErr != nil && obsWriteErr == nil {
+			obsWriteErr = writeErr
+		}
+	}
+	// Never close warnings/usages: Backstage jobs may outlive the run.
+	warnings := make(chan execution.ContextWarning, 64)
+	usages := make(chan execution.ContextUsage, 64)
+	stopObs := make(chan struct{})
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			select {
+			case w := <-warnings:
+				writeWarning(w)
+			case u := <-usages:
+				writeUsage(u)
+			case <-stopObs:
+				for {
+					select {
+					case w := <-warnings:
+						writeWarning(w)
+					case u := <-usages:
+						writeUsage(u)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+	execCtx := execution.WithContextWarnings(signalCtx, warnings)
+	execCtx = execution.WithContextUsage(execCtx, func(u execution.ContextUsage) {
+		select {
+		case usages <- u:
+		default:
+		}
+	})
 	lastAgent := ""
-	result, err := runtime.Service.Execute(signalCtx, request, func(event execution.Event) error {
+	result, err := runtime.Service.Execute(execCtx, request, func(event execution.Event) error {
+		outMu.Lock()
+		defer outMu.Unlock()
 		if jsonl {
 			return json.NewEncoder(a.Out).Encode(event)
 		}
@@ -174,6 +240,8 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 		}
 		return nil
 	})
+	close(stopObs)
+	<-drainDone
 	if jsonl {
 		if writeErr := json.NewEncoder(a.Out).Encode(struct {
 			SchemaVersion int              `json:"schema_version"`
@@ -195,5 +263,32 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 	if err != nil {
 		return a.fail(result.ExitCode, err, jsonl)
 	}
+	if obsWriteErr != nil {
+		return 1
+	}
 	return result.ExitCode
+}
+
+func warningData(w execution.ContextWarning) output.WarningData {
+	return output.WarningData{
+		Message:        w.Message,
+		Key:            w.Key,
+		ID:             w.ID,
+		Code:           w.Code,
+		TargetTokens:   w.TargetTokens,
+		RetainedTokens: w.RetainedTokens,
+		InputLimit:     w.InputLimit,
+		Reason:         w.Reason,
+		Action:         w.Action,
+		Estimated:      w.Estimated,
+	}
+}
+
+func usageData(u execution.ContextUsage) output.UsageData {
+	return output.UsageData{
+		InputTokens:    u.InputTokens,
+		ContextTokens:  u.ContextTokens,
+		Estimated:      u.Estimated,
+		CounterVersion: u.CounterVersion,
+	}
 }

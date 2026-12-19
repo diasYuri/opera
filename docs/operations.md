@@ -97,3 +97,21 @@ the lock. Do not delete lock files. Recoverable interruptions can retry twice
 with persisted delays near 1 and 4 seconds. Explicit cancellation stops retries.
 Exit 3 requires a decision for the requesting operation. Exit 4 requires
 reconciliation of an uncertain effect before resuming. See [ADR 016](adr/016-delegation.md).
+
+## Context Mode archive, cache and rollback
+
+Backstage manages up to two workers per composition with per-session (or
+per-child) serialization, bounded fair queues, and graceful drain before
+providers and stores close. Durable segment payloads, index pages and manifests
+live in SQLite; `$OPERA_DATA_DIR/cache/context-segments` is a disposable
+digest-verified cache (`0700`/`0600`) that may be deleted or quota-pruned safely
+and is reconstructed on demand without model inference.
+
+`sessions` and manual `compact` preserve legacy dual-read compatibility: old
+full-coverage automatic summaries reconstruct the protected recent tail
+(`max(20,000, 10% of operational context window)`) from the durable transcript,
+and orphan legacy markers without durable archives record `LegacyGap: true`
+explicitly. Checkpoints created with a prior bundled `opera` skill digest as
+well as pre-builtin checkpoints remain seamlessly forward-resumable; do not
+downgrade to a binary unable to read newer checkpoints or manifests. See
+[ADR 013](adr/013-session-context-compaction.md).

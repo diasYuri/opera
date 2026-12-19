@@ -6,6 +6,7 @@
 | --- | --- |
 | Graph, profiles of compiled components, startup and shutdown | `internal/core`, `docs/composition.md`, ADRs 001 and 009 |
 | Runs, task plans, local children, approvals and sessions | `internal/modules/execution`, `docs/operations.md`, ADRs 002–004 and 010 |
+| Context Mode, Backstage, protected tail (`max(20,000, 10% of operational context window)`), archive and compaction | `internal/modules/summarizer`, `internal/modules/execution/context_*.go`, `internal/adapters/persistence/sqlite/context_archive.go`, `internal/adapters/context/filesystem/segment_cache.go`, ADR 013 |
 | Agent instructions | `internal/modules/execution/prompt_builder.go`, `prompt_guidance.go`, `profiles.go` and `modes.go` |
 | Configuration, accounting, workspace or context rules | Matching capability in `internal/modules` and its concrete adapters |
 | Command-line entry, JSONL, exit codes or chat commands | `internal/ui/cli`, `docs/cli-contract.md` |

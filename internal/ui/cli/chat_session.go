@@ -35,6 +35,8 @@ type loginMethod struct {
 type chatSession struct {
 	completionDiscovery composerDiscovery
 	mu                  sync.Mutex
+	runtimeRefs         map[*core.Runtime]int
+	runtimeIdle         map[*core.Runtime]chan struct{}
 	app                 App
 	cfg                 config.Resolved
 	opts                core.Options
@@ -964,30 +966,145 @@ func (s *chatSession) BranchSession(ctx context.Context, id string, version uint
 	return service.Fork(ctx, id, version)
 }
 
-func (s *chatSession) NewSession(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *chatSession) acquireRuntimeLocked() (*core.Runtime, func()) {
 	if s.runtime == nil {
-		return nil
+		return nil, func() {}
 	}
-	if s.runtime.Service.Active() {
-		return errors.New("resolve the active execution before starting a new session")
+	r := s.runtime
+	if s.runtimeRefs == nil {
+		s.runtimeRefs = make(map[*core.Runtime]int)
 	}
-	if err := s.runtime.Close(ctx); err != nil {
+	s.runtimeRefs[r]++
+	var once sync.Once
+	return r, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.runtimeRefs[r]--
+			if s.runtimeRefs[r] <= 0 {
+				delete(s.runtimeRefs, r)
+				if ch, ok := s.runtimeIdle[r]; ok {
+					delete(s.runtimeIdle, r)
+					close(ch)
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *chatSession) waitRuntimeIdleLocked(ctx context.Context, r *core.Runtime) error {
+	for s.runtimeRefs[r] > 0 {
+		ch := s.runtimeIdle[r]
+		if ch == nil {
+			if s.runtimeIdle == nil {
+				s.runtimeIdle = make(map[*core.Runtime]chan struct{})
+			}
+			ch = make(chan struct{})
+			s.runtimeIdle[r] = ch
+		}
+		s.mu.Unlock()
+		select {
+		case <-ch:
+			s.mu.Lock()
+		case <-ctx.Done():
+			s.mu.Lock()
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (s *chatSession) closeCurrentRuntime(ctx context.Context, requireIdle bool) (bool, error) {
+	s.mu.Lock()
+	if s.runtime == nil {
+		s.mu.Unlock()
+		return false, nil
+	}
+	if requireIdle && s.runtime.Service.Active() {
+		s.mu.Unlock()
+		return false, errors.New("resolve the active execution before starting a new session")
+	}
+	r := s.runtime
+	s.runtime = nil
+	if err := s.waitRuntimeIdleLocked(ctx, r); err != nil {
+		if s.runtime == nil {
+			s.runtime = r
+		}
+		s.mu.Unlock()
+		return false, err
+	}
+	s.mu.Unlock()
+	if err := r.Close(ctx); err != nil {
+		s.mu.Lock()
+		if s.runtime == nil {
+			s.runtime = r
+		}
+		s.mu.Unlock()
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *chatSession) NewSession(ctx context.Context) error {
+	closed, err := s.closeCurrentRuntime(ctx, true)
+	if err != nil {
 		return err
 	}
-	s.runtime = nil
-	s.opts.ResumeID = ""
+	if closed {
+		s.mu.Lock()
+		if s.runtime == nil {
+			s.opts.ResumeID = ""
+		}
+		s.mu.Unlock()
+	}
 	return nil
 }
 
 func (s *chatSession) ForkSession(ctx context.Context, id string) (string, error) {
-	service, closeService, err := s.inspectionService(ctx)
+	s.mu.Lock()
+	if s.runtime != nil {
+		rt, release := s.acquireRuntimeLocked()
+		s.mu.Unlock()
+		defer release()
+		res, err := rt.Service.ForkSummaryWithResult(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		return res.RunID, nil
+	}
+	cfg := s.cfg
+	cfg.Values = cloneValues(s.cfg.Values)
+	opts := s.opts
+	s.mu.Unlock()
+
+	if opts.ProviderFactory == nil && (cfg.String("provider") == "" || cfg.String("model") == "") {
+		return "", errors.New("use /login to connect and choose a model with /model before creating a summarized session")
+	}
+	opts.ResumeID = id
+	runtime, err := core.Open(ctx, cfg, opts)
 	if err != nil {
 		return "", err
 	}
-	defer closeService()
-	return service.ForkSummary(ctx, id)
+	closed := false
+	defer func() {
+		if !closed {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = runtime.Close(closeCtx)
+		}
+	}()
+	res, forkErr := runtime.Service.ForkSummaryWithResult(ctx, id)
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	closeErr := runtime.Close(closeCtx)
+	cancel()
+	closed = true
+	if closeErr != nil {
+		closeErr = fmt.Errorf("fork runtime cleanup failed: %w", closeErr)
+	}
+	if err := errors.Join(forkErr, closeErr); err != nil {
+		return "", err
+	}
+	return res.RunID, nil
 }
 
 func transcriptPreview(messages []ai.Message) string {
@@ -1215,12 +1332,8 @@ func (s *chatSession) Command(ctx context.Context, text string) (string, error) 
 }
 
 func (s *chatSession) Close(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.runtime != nil {
-		return s.runtime.Close(ctx)
-	}
-	return nil
+	_, err := s.closeCurrentRuntime(ctx, false)
+	return err
 }
 
 func (a App) interactiveChat(ctx context.Context, cfg config.Resolved, opts core.Options, request execution.Request) (code int) {

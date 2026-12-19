@@ -178,3 +178,19 @@ func TestExplicitSkillNamesAndPinnedPackageChanges(t *testing.T) {
 	}
 	manager.ReleaseRun("run-2")
 }
+
+func TestCatalogMatchesPriorBuiltinOperaDigest(t *testing.T) {
+	workspace, home := t.TempDir(), t.TempDir()
+	cat := Discover(workspace, home)
+	if len(cat.LegacyDigests) == 0 {
+		t.Fatal("expected Discover to populate LegacyDigests for prior bundled opera skill")
+	}
+	for _, ld := range cat.LegacyDigests {
+		if !cat.MatchesLegacyDigest(ld) {
+			t.Fatalf("expected MatchesLegacyDigest(%q) == true", ld)
+		}
+	}
+	if cat.MatchesLegacyDigest("0000000000000000000000000000000000000000000000000000000000000000") {
+		t.Fatal("MatchesLegacyDigest accepted unrelated digest")
+	}
+}

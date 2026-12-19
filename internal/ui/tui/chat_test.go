@@ -445,3 +445,68 @@ func TestCompactionWarningStaysInHistory(t *testing.T) {
 		t.Fatal("warning listener survived chat cancellation")
 	}
 }
+
+func TestStructuredContextWarningsInTUI(t *testing.T) {
+	t.Run("plain text without color or motion", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		m := newModel(ctx, terminalExecutor{}, execution.Request{}, true)
+		warnings := make(chan execution.ContextWarning, 4)
+		m.warnings = warnings
+		cmd := m.nextWarning()
+
+		warnings <- execution.ContextWarning{
+			Message:        "\x1b[31mTail reduced\r\nto fit\x1b[0m",
+			Code:           execution.ContextWarningCodeTailReduced,
+			TargetTokens:   20000,
+			RetainedTokens: 12000,
+			InputLimit:     16000,
+			Reason:         "window_constrained",
+			Action:         "switch to a larger model",
+			Estimated:      true,
+		}
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 44, Height: 20})
+		next, cmd = next.Update(cmd())
+		m = next.(model)
+		view := m.View().Content
+		if strings.ContainsRune(view, '\x1b') {
+			t.Fatalf("NO_COLOR leaked ANSI escape:\n%s", view)
+		}
+		flat := strings.ReplaceAll(view, "\n", " ")
+		for _, want := range []string{"Warning: Tail reduced to fit", "code=tail_reduced", "target=20000", "retained=12000", "limit=16000", "reason=window_constrained", "(estimated)", "action=switch"} {
+			if !strings.Contains(flat, want) {
+				t.Fatalf("missing %q in wrapped narrow warning:\n%s", want, view)
+			}
+		}
+
+		// Plain message-only warning must not emit dangling "· =".
+		warnings <- execution.ContextWarning{Message: "mirror unavailable"}
+		next, cmd = m.Update(cmd())
+		m = next.(model)
+		view = m.View().Content
+		if strings.Contains(view, "· =") || !strings.Contains(view, "Warning: mirror unavailable") {
+			t.Fatalf("unexpected plain warning formatting:\n%s", view)
+		}
+
+		// window_blocked with RetainedTokens=0 keeps retained=0 explicitly.
+		warnings <- execution.ContextWarning{
+			Message:        "Request blocked",
+			Code:           execution.ContextWarningCodeWindowBlocked,
+			TargetTokens:   20000,
+			RetainedTokens: 0,
+			InputLimit:     4000,
+			Reason:         "blocked",
+			Action:         "shorten request",
+			Estimated:      true,
+		}
+		next, _ = m.Update(cmd())
+		m = next.(model)
+		flat = strings.ReplaceAll(m.View().Content, "\n", " ")
+		for _, want := range []string{"code=window_blocked", "retained=0", "limit=4000"} {
+			if !strings.Contains(flat, want) {
+				t.Fatalf("missing %q in window_blocked warning:\n%s", want, m.View().Content)
+			}
+		}
+	})
+}

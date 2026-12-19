@@ -14,16 +14,18 @@ import (
 )
 
 type Guard struct {
-	ReadApprovalFile ApprovalFileReader
-	Workspace, Mode  string
-	Queue            *workspace.Queue
-	Work             *Work
-	mu               sync.Mutex
-	expected         map[string]*Approval
-	modes            map[string]RuntimeMode
-	profiles         map[string]AgentProfile
-	legacyContext    map[string]bool
-	delegationModes  map[string]delegationAccess
+	ReadApprovalFile  ApprovalFileReader
+	Workspace, Mode   string
+	Queue             *workspace.Queue
+	Work              *Work
+	mu                sync.Mutex
+	expected          map[string]*Approval
+	modes             map[string]RuntimeMode
+	profiles          map[string]AgentProfile
+	legacyContext     map[string]bool
+	legacyContextRead map[string]bool
+	contextReadGrants map[string]ContextReadRootGrant
+	delegationModes   map[string]delegationAccess
 }
 
 func (g *Guard) SetMode(id string, mode RuntimeMode) {
@@ -57,6 +59,89 @@ func (g *Guard) SetLegacyContext(run string, legacy bool) {
 	} else {
 		delete(g.legacyContext, run)
 	}
+}
+
+// SetLegacyContextRead hides and blocks only session_context_read for runs
+// resumed from a checkpoint generation that already had session_context_note
+// (and optionally delegation tools) but predated session_context_read.
+func (g *Guard) SetLegacyContextRead(run string, legacy bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if legacy {
+		if g.legacyContextRead == nil {
+			g.legacyContextRead = make(map[string]bool)
+		}
+		g.legacyContextRead[run] = true
+	} else {
+		delete(g.legacyContextRead, run)
+	}
+}
+
+// SetContextReadGrant records an explicit, runtime-bound root-context read
+// grant for a child run. Children never inherit root archive access without
+// an explicit grant.
+func (g *Guard) SetContextReadGrant(run string, grant ContextReadRootGrant) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.contextReadGrants == nil {
+		g.contextReadGrants = make(map[string]ContextReadRootGrant)
+	}
+	cp := grant
+	cp.AllowedSegmentIDs = append([]string(nil), grant.AllowedSegmentIDs...)
+	g.contextReadGrants[run] = cp
+}
+
+// ClearContextReadGrant removes any explicit root-context read grant for run.
+func (g *Guard) ClearContextReadGrant(run string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.contextReadGrants, run)
+}
+
+// ContextReadGrant returns the explicit root-context read grant for run, if any.
+func (g *Guard) ContextReadGrant(run string) (ContextReadRootGrant, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	grant, ok := g.contextReadGrants[run]
+	if !ok {
+		return ContextReadRootGrant{}, false
+	}
+	grant.AllowedSegmentIDs = append([]string(nil), grant.AllowedSegmentIDs...)
+	return grant, true
+}
+
+// AuthorizeContextRead verifies whether runID is allowed to advertise and invoke
+// session_context_read under the active checkpoint generation, delegation mode,
+// runtime mode, and agent profile constraints.
+func (g *Guard) AuthorizeContextRead(runID string) error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	mode, configured := g.modes[runID]
+	profile, hasProfile := g.profiles[runID]
+	legacy := g.legacyContext[runID]
+	legacyRead := g.legacyContextRead[runID]
+	delegationMode, hasDelegationMode := g.delegationModes[runID]
+	g.mu.Unlock()
+	if legacy || legacyRead {
+		return fmt.Errorf("tool %q is unavailable in this checkpoint generation", SessionContextReadToolName)
+	}
+	if hasDelegationMode && !delegationToolAllowed(delegationMode, SessionContextReadToolName) {
+		return fmt.Errorf("tool %q is unavailable for this run", SessionContextReadToolName)
+	}
+	if configured && !allowsTool(mode.Tools, SessionContextReadToolName) {
+		return fmt.Errorf("tool %q is not available in runtime mode %s", SessionContextReadToolName, mode.Name)
+	}
+	if hasProfile && !allowsTool(profile.Tools, SessionContextReadToolName) {
+		return fmt.Errorf("tool %q is not available to agent profile %s", SessionContextReadToolName, profile.Name)
+	}
+	return nil
+}
+
+// IsContextReadAllowed reports whether session_context_read is authorized for runID.
+func (g *Guard) IsContextReadAllowed(runID string) bool {
+	return g.AuthorizeContextRead(runID) == nil
 }
 
 func (g *Guard) SetDelegationMode(run string, mode delegationAccess) {
@@ -95,17 +180,21 @@ func (g *Guard) FilterTools(runID string, advertised []ai.Tool) []ai.Tool {
 	mode, hasMode := g.modes[runID]
 	profile, hasProfile := g.profiles[runID]
 	legacy := g.legacyContext[runID]
+	legacyRead := g.legacyContextRead[runID]
 	delegationMode, hasDelegationMode := g.delegationModes[runID]
 	g.mu.Unlock()
-	if !hasMode && !hasProfile && !legacy && !hasDelegationMode {
+	if !hasMode && !hasProfile && !legacy && !legacyRead && !hasDelegationMode {
 		return advertised
 	}
 	filtered := make([]ai.Tool, 0, len(advertised))
 	for _, tool := range advertised {
-		if legacy && tool.Name == SessionContextNote {
+		if (legacy || legacyRead) && tool.Name == SessionContextReadToolName {
 			continue
 		}
-		if legacy && !hasDelegationMode && IsDelegationExtensionTool(tool.Name) {
+		if legacy && !legacyRead && tool.Name == SessionContextNote {
+			continue
+		}
+		if legacy && !legacyRead && !hasDelegationMode && IsDelegationExtensionTool(tool.Name) {
 			continue
 		}
 		if hasDelegationMode && !delegationToolAllowed(delegationMode, tool.Name) {
@@ -125,7 +214,7 @@ func (g *Guard) FilterTools(runID string, advertised []ai.Tool) []ai.Tool {
 func delegationToolAllowed(mode delegationAccess, name string) bool {
 	switch mode {
 	case delegationLegacy:
-		return !IsDelegationExtensionTool(name)
+		return !IsDelegationExtensionTool(name) && name != SessionContextReadToolName
 	case delegationPlanned:
 		return true
 	case delegationBoardOnly:
@@ -144,11 +233,18 @@ func isNewDelegationTool(name string) bool {
 	return name == "subagent_plan" || name == "subagent_review"
 }
 
+func isMutatingTool(name string) bool {
+	if name == SessionContextReadToolName {
+		return false
+	}
+	return mutation(name)
+}
+
 func toolAllowed(access ToolAccess, name string) bool {
 	if len(access.AllowedTools) > 0 && !contains(access.AllowedTools, name) || contains(access.DeniedTools, name) {
 		return false
 	}
-	if !access.AllowMutations && mutation(name) || !access.AllowDelegation && isDelegationTool(name) || !access.AllowTaskManagement && isTaskTool(name) {
+	if !access.AllowMutations && isMutatingTool(name) || !access.AllowDelegation && isDelegationTool(name) || !access.AllowTaskManagement && isTaskTool(name) {
 		return false
 	}
 	return true
@@ -183,12 +279,16 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 	mode, configured := g.modes[request.RunID]
 	profile, hasProfile := g.profiles[request.RunID]
 	legacy := g.legacyContext[request.RunID]
+	legacyRead := g.legacyContextRead[request.RunID]
 	delegationMode, hasDelegationMode := g.delegationModes[request.RunID]
 	g.mu.Unlock()
-	if legacy && request.Name == SessionContextNote {
+	if (legacy || legacyRead) && request.Name == SessionContextReadToolName {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable in this checkpoint generation", request.Name)
 	}
-	if legacy && !hasDelegationMode && IsDelegationExtensionTool(request.Name) {
+	if legacy && !legacyRead && request.Name == SessionContextNote {
+		return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable in this checkpoint generation", request.Name)
+	}
+	if legacy && !legacyRead && !hasDelegationMode && IsDelegationExtensionTool(request.Name) {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable in this checkpoint generation", request.Name)
 	}
 	if hasDelegationMode && !delegationToolAllowed(delegationMode, request.Name) {
@@ -200,10 +300,10 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 	if hasProfile && !allowsTool(profile.Tools, request.Name) {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q is not available to agent profile %s", request.Name, profile.Name)
 	}
-	if configured && !mode.Tools.AllowMutations && mutation(request.Name) {
+	if configured && !mode.Tools.AllowMutations && isMutatingTool(request.Name) {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q cannot run in runtime mode %s", request.Name, mode.Name)
 	}
-	if hasProfile && !profile.Tools.AllowMutations && mutation(request.Name) {
+	if hasProfile && !profile.Tools.AllowMutations && isMutatingTool(request.Name) {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q cannot run in agent profile %s", request.Name, profile.Name)
 	}
 	if configured && !mode.Tools.AllowDelegation && isDelegationTool(request.Name) {
@@ -227,7 +327,7 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 	}
 	// Preserve the existing workspace mutation queue; the path queue below also
 	// orders reads against writes and makes those scopes explicit.
-	if mutation(request.Name) && g.Queue != nil {
+	if isMutatingTool(request.Name) && g.Queue != nil {
 		release, err := g.Queue.Acquire(ctx)
 		if err != nil {
 			return tools.ToolResponse{}, err
@@ -239,7 +339,7 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 		return tools.ToolResponse{}, err
 	}
 	defer releaseEffect()
-	if mutation(request.Name) {
+	if isMutatingTool(request.Name) {
 		g.mu.Lock()
 		expected := g.expected[request.RunID]
 		g.mu.Unlock()
@@ -285,4 +385,4 @@ func ToolRequestFromContext(ctx context.Context) (tools.ToolRequest, bool) {
 	request, ok := ctx.Value(toolRequestKey{}).(tools.ToolRequest)
 	return request, ok
 }
-func IsWorkspaceMutation(name string) bool { return mutation(name) }
+func IsWorkspaceMutation(name string) bool { return isMutatingTool(name) }

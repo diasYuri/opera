@@ -26,7 +26,7 @@ func executionStateDefinition(keys compositionKeys) component.Definition {
 	return componentDefinition("execution-state", "execution-state",
 		[]component.ServiceRef{component.Reference(keys.state)},
 		[]component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.store), component.Reference(keys.records)},
-		func(_ context.Context, scope *component.Scope) error {
+		func(ctx context.Context, scope *component.Scope) error {
 			service, settings, err := baseExecutionService(keys, scope)
 			if err != nil {
 				return err
@@ -36,7 +36,31 @@ func executionStateDefinition(keys compositionKeys) component.Definition {
 				if service.SessionMemory == nil {
 					return errors.New("execution records must support compare-and-swap for session context")
 				}
-				service.Backstage = execution.NewBackstage()
+				if service.ContextArchive != nil {
+					cache, err := contextfiles.NewSegmentCache(cfg.Paths.Data)
+					if err != nil {
+						return err
+					}
+					service.ContextArchive.Cache = cache
+					service.ContextArchive.ReadOnly = false
+					service.ContextArchive.MaxCacheBytes = execution.DefaultContextCacheMaxBytes
+					// Clean orphan temp/cache files on startup without failing activation.
+					_, _, _ = service.ContextArchive.PruneCache(ctx, service.ContextArchive.MaxCacheBytes)
+					// Register cache pruning BEFORE Backstage so LIFO teardown drains
+					// Backstage first and prunes cache while durable storage is still open.
+					archive := service.ContextArchive
+					if err := scope.Track(func(closeCtx context.Context) error {
+						_, _, _ = archive.PruneCache(closeCtx, archive.MaxCacheBytes)
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
+				backstage := execution.NewBackstage()
+				if err := scope.Track(backstage.Close); err != nil {
+					return errors.Join(err, backstage.Close(context.WithoutCancel(ctx)))
+				}
+				service.Backstage = backstage
 			}
 			paths := newContextPathState(settings.opts.ContextPaths)
 			home, _ := os.UserHomeDir()
@@ -71,6 +95,16 @@ func baseExecutionService(keys compositionKeys, scope *component.Scope) (*execut
 	}
 	if store, ok := records.(summarizer.Store); ok && !settings.opts.Management {
 		service.SessionMemory = &summarizer.Memory{Store: store, File: contextfiles.SessionContext{Data: cfg.Paths.Data, Workspace: cfg.Paths.Workspace}}
+	}
+	if archiveStore, ok := records.(execution.ContextArchiveStore); ok {
+		// Passive read-only default preserves offline inspection without writing
+		// cache files or starting Backstage workers.
+		service.ContextArchive = &execution.ContextArchive{
+			Store:         archiveStore,
+			Records:       records,
+			ReadOnly:      true,
+			MaxCacheBytes: execution.DefaultContextCacheMaxBytes,
+		}
 	}
 	service.Work = execution.NewWork(records, cfg.Int("agents.max_concurrent"), cfg.Int("agents.max_depth"))
 	service.Work.MaxBudget = int64(cfg.Int("limits.worker_tokens")) // 0 means unlimited.

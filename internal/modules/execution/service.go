@@ -28,12 +28,17 @@ type Service struct {
 	LegacyToolGenerationSource       func() string
 	WithoutContextGenerationSource   func() string
 	PreDelegationGenerationSource    func() string
+	PreContextReadGenerationSource   func() string
+	cursorKeyOnce                    sync.Once
+	cursorKey                        []byte
+	cursorKeyErr                     error
 	reconfiguring                    bool
 	Records                          Records
 	Work                             *Work
 	QuestionBroker                   *QuestionBroker
 	Summarizer                       compaction.Summarizer
 	SessionMemory                    *summarizer.Memory
+	ContextArchive                   *ContextArchive
 	ModelInfo                        ai.Model
 	SummaryTimeout                   time.Duration
 	WaitForContext                   bool
@@ -57,6 +62,20 @@ type Service struct {
 	LoadContext                      func(context.Context, string, []string, int) (contextdata.Bundle, error)
 	ContextSummary                   []contextdata.Source
 	Skills                           RunSkills
+	headroomMu                       sync.Mutex
+	runHeadroom                      map[string]int64
+}
+
+func (s *Service) contextReadCursorKey() ([]byte, error) {
+	s.cursorKeyOnce.Do(func() {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			s.cursorKeyErr = err
+			return
+		}
+		s.cursorKey = key
+	})
+	return s.cursorKey, s.cursorKeyErr
 }
 
 type ContextPathReader interface{ Current() []string }
@@ -185,6 +204,7 @@ func (s *Service) beginRun(scope context.Context, id string) (context.Context, c
 func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id string, request Request, observation *contextObservation, emit func(Event) error, managed *ManagedRun) (result Result, runErr error) {
 	result = Result{ID: id, SessionID: request.SessionID}
 	defer func() {
+		s.clearRunHeadroom(id)
 		if s.Backstage != nil && (runErr != nil || result.ExitCode != 0 || ctx.Err() != nil) {
 			s.Backstage.cancelRun(id)
 		}
@@ -224,11 +244,18 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		s.Guard.SetDelegationMode(id, delegationMode)
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration))
+			isPreRead := s.preContextRead(metadata.ToolGeneration)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
+			s.Guard.SetLegacyContextRead(id, isPreRead)
+			defer s.Guard.SetLegacyContextRead(id, false)
 		}
 		s.Guard.SetProfile(id, profile)
 		defer s.Guard.ClearProfile(id)
+		if metadata.ParentID != "" && request.ContextReadGrant != nil {
+			s.Guard.SetContextReadGrant(id, *request.ContextReadGrant)
+			defer s.Guard.ClearContextReadGrant(id)
+		}
 	}
 	if request.ID != "" && !request.newRun && request.Prompt != "" && state.Status == agent.RunCompleted {
 		return Result{ID: id, ExitCode: 2}, errors.New("completed execution is immutable; use run --continue to add a new message")
@@ -338,8 +365,16 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		for _, path := range request.ImagePaths {
 			content = append(content, contextdata.ImageReference(path))
 		}
+		msg := ai.Message{Role: ai.RoleUser, Content: content}
+		if metadata.ParentID != "" {
+			msg = summarizer.TagMessageDetails(msg, summarizer.OriginEnvelope{
+				Origin:  summarizer.OriginChildAssignment,
+				Version: 1,
+				Kind:    "child_assignment",
+			})
+		}
 		run.Prompt = ""
-		run.Messages = []ai.Message{{Role: ai.RoleUser, Content: content}}
+		run.Messages = []ai.Message{msg}
 	}
 	if initial {
 		// Older checkpoints carry a global deadline that also expires human input.
@@ -364,6 +399,23 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 				run.Prompt = ""
 			}
 		}
+	}
+	// Tag all child assignment prompts explicitly so downstream hooks (/context
+	// image hydration, memory consent) never mistake them for verifiable human prompts.
+	if metadata.ParentID != "" && len(run.Messages) == 0 && run.Prompt != "" {
+		msg := summarizer.TagMessageDetails(
+			ai.Message{
+				Role:    ai.RoleUser,
+				Content: []ai.ContentBlock{{Type: ai.ContentText, Text: run.Prompt}},
+			},
+			summarizer.OriginEnvelope{
+				Origin:  summarizer.OriginChildAssignment,
+				Version: 1,
+				Kind:    "child_assignment",
+			},
+		)
+		run.Prompt = ""
+		run.Messages = []ai.Message{msg}
 	}
 	return run, 0, nil
 }
@@ -483,4 +535,35 @@ func (s *Service) toolGeneration() string {
 		return ""
 	}
 	return s.ToolGenerationSource()
+}
+
+func (s *Service) setRunHeadroom(runID string, tokens int64) {
+	if s == nil || runID == "" {
+		return
+	}
+	s.headroomMu.Lock()
+	defer s.headroomMu.Unlock()
+	if s.runHeadroom == nil {
+		s.runHeadroom = make(map[string]int64)
+	}
+	s.runHeadroom[runID] = tokens
+}
+
+func (s *Service) runHeadroomValue(runID string) (int64, bool) {
+	if s == nil || runID == "" {
+		return 0, false
+	}
+	s.headroomMu.Lock()
+	defer s.headroomMu.Unlock()
+	v, ok := s.runHeadroom[runID]
+	return v, ok
+}
+
+func (s *Service) clearRunHeadroom(runID string) {
+	if s == nil || runID == "" {
+		return
+	}
+	s.headroomMu.Lock()
+	defer s.headroomMu.Unlock()
+	delete(s.runHeadroom, runID)
 }

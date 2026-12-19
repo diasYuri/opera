@@ -5,11 +5,12 @@
 
 ## Decision
 
-Standard binaries embed the `opera` Agent Skill and its operational,
-development and extension references. The existing skill catalog and tools
-serve its instructions and resources from memory. The reserved name takes
-precedence over workspace and user copies, and appears first in the catalog
-so it survives prompt truncation. The skill loads on demand.
+The built-in collection is named `opera-skills`. Standard binaries embed this
+collection, which currently consists of the `opera` Agent Skill and its
+operational, development and extension references. The existing skill catalog
+and tools serve its instructions and resources from memory. The reserved name
+takes precedence over workspace and user copies, and appears first in the
+catalog so it survives prompt truncation. The skill loads on demand.
 
 The package content participates in the pinned skill generation. To resume
 a checkpoint created before the bundled skill, verify the original disk

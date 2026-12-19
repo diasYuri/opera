@@ -84,6 +84,7 @@ type conversationEntry struct {
 	renderedDark, renderedNoColor                bool
 	kind                                         conversationKind
 	failed                                       bool
+	warning                                      bool
 	intermediate, awaitingClassification         bool
 }
 
@@ -607,6 +608,9 @@ func (m model) renderEntry(entry conversationEntry) string {
 	}
 	if entry.kind == conversationError {
 		labelStyle = t.error.Bold(true)
+	}
+	if entry.warning {
+		labelStyle = t.warning.Bold(true)
 	}
 	return "\n" + lipgloss.NewStyle().PaddingLeft(2).Render(labelStyle.Render(label)) + "\n" + lipgloss.NewStyle().PaddingLeft(4).Render(body)
 }

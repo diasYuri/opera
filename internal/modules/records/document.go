@@ -7,7 +7,13 @@ import (
 	"errors"
 )
 
-var ErrConflict = errors.New("opera record version conflict")
+var (
+	ErrConflict       = errors.New("opera record version conflict")
+	ErrNotFound       = errors.New("opera record not found")
+	ErrDigestMismatch = errors.New("opera record digest mismatch")
+	ErrCacheMiss      = errors.New("opera cache miss")
+	ErrCacheCorrupt   = errors.New("opera cache corrupt")
+)
 
 type Document struct {
 	Key     string          `json:"key"`

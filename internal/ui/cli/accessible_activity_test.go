@@ -2,11 +2,17 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/diasYuri/opera/internal/core"
+	config "github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
+	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
+	"github.com/diasYuri/y/pkg/ai"
+	"github.com/diasYuri/y/pkg/providers"
 )
 
 type accessibleActivityChat struct{ *chatSession }
@@ -50,5 +56,66 @@ func TestAccessibleActivityDisplayUsesConfirmedResponses(t *testing.T) {
 				t.Fatalf("configuration was not saved: %q", text)
 			}
 		})
+	}
+}
+
+type accessibleScriptProvider struct{}
+
+func (accessibleScriptProvider) ID() string { return "accessible-script" }
+func (accessibleScriptProvider) Models(context.Context) ([]ai.Model, error) {
+	return nil, nil
+}
+func (accessibleScriptProvider) Stream(context.Context, providers.StreamRequest) (providers.EventStream, error) {
+	return nil, errors.New("unexpected provider call on window_blocked test")
+}
+func (accessibleScriptProvider) Capabilities(string) providers.Capabilities {
+	return providers.Capabilities{Streaming: true}
+}
+func (accessibleScriptProvider) CountTokens(context.Context, string, ai.Context) (int64, error) {
+	return 0, errors.New("not implemented")
+}
+func (accessibleScriptProvider) Close() error { return nil }
+
+func TestAccessibleStructuredContextWarning(t *testing.T) {
+	cat, err := providercatalog.New(providercatalog.Entry{
+		ID: "accessible-script",
+		Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
+			return accessibleScriptProvider{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := sessionConfig(t)
+	cfg.Values["provider"] = config.Value{Value: "accessible-script", Source: "test"}
+	cfg.Values["model"] = config.Value{Value: "scripted", Source: "test"}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 4000, Source: "test"}
+	var out strings.Builder
+	app := App{
+		In:              strings.NewReader(strings.Repeat("hello ", 1500) + "\n"),
+		Out:             &out,
+		ProviderCatalog: cat,
+	}
+	opts := core.Options{
+		ProviderCatalog: cat,
+		Credential: func(context.Context, string) (string, error) {
+			return "fixture-credential", nil
+		},
+	}
+	chat := newChatSession(app, cfg, opts, nil)
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = chat.Close(cleanup)
+	}()
+	_ = app.accessibleChat(context.Background(), "auto", chat)
+	text := out.String()
+	if strings.ContainsRune(text, '\x1b') {
+		t.Fatalf("accessible warning leaked ANSI escapes: %q", text)
+	}
+	for _, want := range []string{"Warning:", "code=window_blocked", "retained=", "limit=", "reason=", "(estimated)", "action="} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in accessible output:\n%s", want, text)
+		}
 	}
 }

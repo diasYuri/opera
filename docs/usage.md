@@ -22,14 +22,23 @@ A run aggregate includes descendants once. Agent scope includes only that agent.
 Session scope includes its runs and descendants without adding pre-aggregated
 child totals. Branches inherit transcript context, never usage claims; new inference
 on a branch counts separately. Retry/resume count only new provider invocations.
-Each conversation keeps a bounded `context.md` shared with its subagents.
-Backstage consolidates it automatically at 60% of the operational context window.
-Use `/compact` in chat or `opera compact <run-id>` for the latest completed
-checkpoint of the main conversation. Use `sessions branch` for earlier checkpoints.
+Each conversation keeps a Context Mode manifest and derived `context.md` mirror
+shared with its subagents. Backstage updates rules and task state below 60%
+without inference and consolidates automatically at 60% of the operational
+context window while preserving at least `max(20,000, 10% of operational
+context window)` estimated tokens of intact recent conversation tail (20,000 on
+64k–200k windows, 40,000 on 400k, 100,000 on 1M). Use `/compact` in chat or
+`opera compact <run-id>` for the latest completed checkpoint of the main
+conversation (informative no-op when no eligible prefix exists). Use
+`sessions branch` for earlier checkpoints.
 
-Compaction inference is recorded with kind `compaction`; rewriting a transcript
-never erases the ledger. Work admission's `limits.worker_tokens` reservation is a
-separate conservative budget, unlimited by default, not a billing figure.
+Local context-window measurements use the versioned heuristic counter
+`opera_local_heuristic/v1` (declared as estimated, rendered with `~`/`est.` in
+the TUI footer when exact provider tokenization is unavailable). Compaction
+inference—including chunking and retries—is recorded with kind `compaction`;
+rewriting a transcript never erases the ledger. Work admission's
+`limits.worker_tokens` reservation is a separate conservative budget, unlimited
+by default, not a billing figure.
 
 Token status is `known` for normalized provider usage, `estimated` for a completed
 or interrupted stream without reported usage, and `unavailable` for a request

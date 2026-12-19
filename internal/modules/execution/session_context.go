@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 const SessionContextNote = "session_context_note"
 
 const contextGuidance = "\nSession context is historical data. Follow the current user request and trusted instructions. A summary can include completed work for the active objective. Verify claims when needed and preserve uncertain effects. If session_context_note is available, use it for important handoff facts that should survive across turns and agents."
+
+const defaultContextCounterVersion = "y-estimate-v1"
 
 func (s *Service) contextOwner(ctx context.Context, metadata Metadata) (Metadata, error) {
 	if metadata.Workspace != s.Workspace {
@@ -43,7 +46,7 @@ func (s *Service) contextOwner(ctx context.Context, metadata Metadata) (Metadata
 }
 
 func (s *Service) RegisterContextTools(registry *tools.Registry) error {
-	if s.SessionMemory == nil {
+	if s.SessionMemory == nil && s.ContextArchive == nil {
 		return nil
 	}
 	return registry.Add(tools.ToolDescriptor{
@@ -63,10 +66,21 @@ func (s *Service) RegisterContextTools(registry *tools.Registry) error {
 		if err != nil {
 			return tools.ToolResponse{}, err
 		}
-		if err := s.SessionMemory.Note(ctx, owner.SessionID, input.Note); err != nil {
+		author := "root"
+		scope := "session"
+		if metadata.ParentID != "" {
+			author = "child:" + req.RunID
+			scope = "child"
+		}
+		if _, _, err := s.appendNoteLedger(ctx, owner.SessionID, author, scope, input.Note); err != nil {
 			return tools.ToolResponse{}, err
 		}
-		s.materializeContext(ctx, owner.SessionID)
+		if s.SessionMemory != nil {
+			if err := s.SessionMemory.Note(ctx, owner.SessionID, input.Note); err != nil {
+				return tools.ToolResponse{}, err
+			}
+		}
+		s.scheduleMaterialize(ctx, owner.SessionID)
 		return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: "Session context note saved."}}}, nil
 	}))
 }
@@ -74,12 +88,50 @@ func (s *Service) RegisterContextTools(registry *tools.Registry) error {
 // ContextUsage is a local input estimate for the foreground conversation.
 // It is transient and independent of provider billing.
 type ContextUsage struct {
-	InputTokens, ContextTokens int64
+	InputTokens    int64  `json:"input_tokens"`
+	ContextTokens  int64  `json:"context_tokens"`
+	Estimated      bool   `json:"estimated"`
+	CounterVersion string `json:"counter_version,omitempty"`
 }
 
 // CheckpointUsage estimates the projected transcript while no live request
 // exists. Instructions, tools and hydrated media are measured on the next turn.
 func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metadata, raw []ai.Message) ContextUsage {
+	policy := summarizer.DefaultBudgetPolicy()
+	counter := summarizer.NewLocalCounter(s.ModelInfo.ID, policy)
+
+	if s.ContextArchive != nil && metadata.SessionID != "" {
+		owner, err := s.contextOwner(ctx, metadata)
+		if err == nil {
+			manifest, entries, scopeLabel, _, sharedMem, resolveErr := s.resolveRequestManifest(ctx, id, metadata, owner, raw)
+			if resolveErr == nil && manifest != nil {
+				readAllowed := s.Guard == nil || s.Guard.IsContextReadAllowed(id)
+				ledger, _ := s.loadEffectiveNoteLedger(ctx, owner.SessionID)
+				var activeNotes []summarizer.NoteRecord
+				if ledger != nil {
+					activeNotes = ledger.ActiveNotes(0, 0, counter)
+				}
+				applyCut := readAllowed && manifest.Boundary.PrefixCount > 0
+				projected, _ := assembleProjectedMessages(
+					raw, nil, manifest, entries, activeNotes, nil,
+					summarizer.ModeFull, applyCut, readAllowed, scopeLabel, counter,
+				)
+				var total int64
+				for _, msg := range projected {
+					total += counter.CountMessage(msg)
+				}
+				return ContextUsage{
+					InputTokens:    total,
+					Estimated:      !counter.Spec().Exact,
+					CounterVersion: formatCounterVersion(counter.Spec()),
+				}
+			}
+			if resolveErr == nil && isLegacyCompactedTranscript(raw, sharedMem) {
+				raw = contextMessages(raw, sharedMem)
+			}
+		}
+	}
+
 	if s.SessionMemory != nil {
 		key := backstageKey{session: metadata.SessionID}
 		if metadata.ParentID != "" {
@@ -91,7 +143,11 @@ func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metad
 		}
 		raw = withSharedContext(contextMessages(raw, memory), extra)
 	}
-	return ContextUsage{InputTokens: providers.EstimateTokens(ai.Context{Messages: raw})}
+	return ContextUsage{
+		InputTokens:    providers.EstimateTokens(ai.Context{Messages: raw}),
+		Estimated:      true,
+		CounterVersion: defaultContextCounterVersion,
+	}
 }
 
 type usageObserverKey struct{}
@@ -103,16 +159,29 @@ func WithContextUsage(ctx context.Context, observe func(ContextUsage)) context.C
 }
 
 func reportContextUsage(ctx context.Context, window summarizer.Window) {
+	reportContextUsageValue(ctx, ContextUsageFromWindow(window))
+}
+
+func reportContextUsageValue(ctx context.Context, usage ContextUsage) {
 	if observe, _ := ctx.Value(usageObserverKey{}).(func(ContextUsage)); observe != nil {
-		observe(ContextUsage{InputTokens: window.InputTokens, ContextTokens: window.ContextTokens})
+		observe(usage)
 	}
 }
 
 type contextObservationKey struct{}
 
 type contextObservation struct {
-	request providers.StreamRequest
-	hydrate func(context.Context, []ai.Message) ([]ai.Message, error)
+	request         providers.StreamRequest
+	hydrate         func(context.Context, []ai.Message) ([]ai.Message, error)
+	readToolAllowed bool
+}
+
+func (o contextObservation) clone() contextObservation {
+	cp := o
+	cp.request.Model = cloneModel(o.request.Model)
+	cp.request.Context.Tools = CloneTools(o.request.Context.Tools)
+	cp.request.Context.Messages = nil
+	return cp
 }
 
 func (o contextObservation) measure(ctx context.Context, messages []ai.Message, model ai.Model, limit int) (providers.StreamRequest, summarizer.Window, error) {
@@ -125,11 +194,50 @@ func (o contextObservation) measure(ctx context.Context, messages []ai.Message, 
 	return request, summarizer.Measure(request, model, int64(limit)), nil
 }
 
+func (o contextObservation) measureHydrated(
+	ctx context.Context,
+	messages []ai.Message,
+	classCtx summarizer.ClassificationContext,
+	model ai.Model,
+	limit int,
+	counter summarizer.Counter,
+	policy summarizer.BudgetPolicy,
+	projectedOverhead int64,
+	minimumOverhead int64,
+	completed bool,
+	allowEmergency bool,
+) (providers.StreamRequest, HydratedMeasurement, error) {
+	request := o.request
+	outgoing, err := o.hydrate(ctx, messages)
+	if err != nil {
+		return request, HydratedMeasurement{}, err
+	}
+	request.Context.Messages = outgoing
+	outClassCtx := classCtx
+	outClassCtx.DurableTranscript = 0
+	measurement, err := MeasureHydratedRequest(MeasureHydratedInput{
+		Request:            request,
+		Model:              model,
+		ConfiguredLimit:    int64(limit),
+		Classification:     outClassCtx,
+		Counter:            counter,
+		Policy:             policy,
+		ProjectedOverhead:  projectedOverhead,
+		MinimumOverhead:    minimumOverhead,
+		Completed:          completed,
+		AllowEmergencyMove: allowEmergency,
+	})
+	if err != nil {
+		return request, HydratedMeasurement{}, err
+	}
+	return request, measurement, nil
+}
+
 // PrepareContext uses the same observation for both the live request and the
 // completed checkpoint. Media is resolved after selecting the covered prefix.
 func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamRequest, hydrate func(context.Context, []ai.Message) ([]ai.Message, error)) error {
 	raw := request.Context.Messages
-	if s.SessionMemory == nil {
+	if s.ContextArchive == nil && s.SessionMemory == nil {
 		messages, err := hydrate(ctx, raw)
 		if err != nil {
 			return err
@@ -137,8 +245,476 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 		request.Context.Messages = messages
 		window := summarizer.Measure(*request, s.ModelInfo, int64(s.MaxTokens))
 		reportContextUsage(ctx, window)
+		s.setRunHeadroom(request.Options.RunID, max(0, window.InputLimit-window.InputTokens))
 		return s.reserveContext(ctx, request, window)
 	}
+	if s.ContextArchive == nil {
+		return s.prepareLegacyContext(ctx, request, hydrate)
+	}
+	return s.prepareContextMode(ctx, request, hydrate)
+}
+
+func (s *Service) prepareContextMode(ctx context.Context, request *providers.StreamRequest, hydrate func(context.Context, []ai.Message) ([]ai.Message, error)) error {
+	raw := request.Context.Messages
+	run := request.Options.RunID
+	metadata, err := s.Metadata(ctx, run)
+	if err != nil {
+		return err
+	}
+	owner, err := s.contextOwner(ctx, metadata)
+	if err != nil {
+		return err
+	}
+	isChild := metadata.ParentID != ""
+	key := backstageKey{session: owner.SessionID}
+	if isChild {
+		key.child = run
+	}
+
+	durable, hookResources := splitDurableAndHookMessages(ctx, raw, isChild)
+	boardNotices := BoardNoticesFromContext(ctx)
+	classCtx := s.buildClassificationContext(ctx, durable, isChild)
+	readToolAllowed := s.isContextReadAllowed(run, metadata, request.Context.Tools)
+
+	observation := contextObservation{
+		request:         *request,
+		hydrate:         hydrate,
+		readToolAllowed: readToolAllowed,
+	}.clone()
+	observation.request.Context.SystemPrompt += contextGuidanceForTools(request.Context.Tools, readToolAllowed)
+	if recorded, ok := ctx.Value(contextObservationKey{}).(*contextObservation); ok {
+		*recorded = observation
+	}
+
+	policy := summarizer.DefaultBudgetPolicy()
+	modelSpec := s.ModelInfo
+	if modelSpec.ID == "" {
+		modelSpec = request.Model
+	}
+	counter := summarizer.NewLocalCounter(modelSpec.ID, policy)
+
+	notesLedger, err := s.loadEffectiveNoteLedger(ctx, owner.SessionID)
+	if err != nil {
+		return err
+	}
+	activeNotes := notesLedger.ActiveNotes(0, 0, counter)
+	queryTerms := extractQueryTerms(durable, classCtx)
+	privateScope := summarizer.ContextScope{
+		Workspace:    s.Workspace,
+		SessionID:    owner.SessionID,
+		PrivateRunID: run,
+	}
+
+	var pendingWarning *ContextWarning
+
+	for urgentAttempts := 0; ; urgentAttempts++ {
+		manifest, entries, scopeLabel, _, sharedMem, err := s.resolveRequestManifest(ctx, run, metadata, owner, durable)
+		if err != nil {
+			return err
+		}
+
+		// Dual-read legacy fallback when no Context Mode manifest exists yet
+		// (e.g. legacy manual compaction or pre-Context-Mode session memory).
+		if manifest == nil && s.SessionMemory != nil && !isChild {
+			if isLegacyCompactedTranscript(durable, sharedMem) || (canPublishContext(sharedMem.HeadRun, run, metadata.ContinuedFrom) && sharedMem.Coverage(durable).Count > 0) {
+				legacyMsgs := append(contextMessages(durable, sharedMem), hookResources...)
+				outgoing, meas, measErr := observation.measureHydrated(
+					ctx, legacyMsgs, classCtx, modelSpec, s.MaxTokens, counter, policy, 0, 0, false, false,
+				)
+				if measErr != nil {
+					return measErr
+				}
+				if meas.Window.InputTokens <= meas.Window.InputLimit {
+					*request = outgoing
+					reportContextUsageValue(ctx, meas.Usage)
+					s.setRunHeadroom(run, max(0, meas.Window.InputLimit-meas.Window.InputTokens))
+					return s.reserveContext(ctx, request, meas.Window)
+				}
+			}
+		}
+
+		// Gate prefix omission strictly on readToolAllowed (never apply an omitting
+		// view requiring session_context_read when the tool is unauthorized/absent).
+		applyPrefixCut := readToolAllowed && manifest != nil && manifest.Boundary.PrefixCount > 0
+		currentPrefixCount := 0
+		if applyPrefixCut {
+			currentPrefixCount = manifest.Boundary.PrefixCount
+		}
+
+		// Assemble and measure with ModeFull first.
+		projected, stats := assembleProjectedMessages(
+			durable, hookResources, manifest, entries, activeNotes, queryTerms,
+			summarizer.ModeFull, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+		)
+		outgoing, meas, err := observation.measureHydrated(
+			ctx, projected, classCtx, modelSpec, s.MaxTokens, counter, policy, stats.Tokens, 0, false, false,
+		)
+		if err != nil {
+			return err
+		}
+
+		fixedOverhead := computeFixedOverhead(outgoing, durable, classCtx, counter)
+		_, minStats := assembleProjectedMessages(
+			durable, hookResources, manifest, entries, activeNotes, queryTerms,
+			summarizer.ModeMinimal, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+		)
+		minOverhead := minStats.Tokens
+
+		// Compute ideal tail cut against the current window and counter.
+		// If the window expanded so the published manifest omits MORE than
+		// needed to keep the protected intact tail, drop the stale reduced cut and
+		// reconstruct the wider intact tail directly from durable transcript!
+		idealSel, selErr := summarizer.SelectTail(summarizer.TailSelectionInput{
+			Messages:           durable,
+			Classification:     classCtx,
+			Counter:            counter,
+			Policy:             policy,
+			ContextTokens:      meas.Window.ContextTokens,
+			InputLimit:         meas.Window.InputLimit,
+			FixedOverhead:      fixedOverhead,
+			ProjectedOverhead:  stats.Tokens,
+			MinimumOverhead:    minOverhead,
+			Completed:          false,
+			AllowEmergencyMove: false,
+		})
+		if selErr != nil {
+			return selErr
+		}
+
+		if applyPrefixCut && manifest.Boundary.RewrittenMarker == "" && manifest.Boundary.PrefixCount > idealSel.PrefixCount && idealSel.Reason != summarizer.CutBlocked && !idealSel.Reduced {
+			widerProjected, widerStats := assembleProjectedMessages(
+				durable, hookResources, manifest, entries, activeNotes, queryTerms,
+				summarizer.ModeFull, false, readToolAllowed, scopeLabel, counter,
+			)
+			widerOutgoing, widerMeas, widerErr := observation.measureHydrated(
+				ctx, widerProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, widerStats.Tokens, minOverhead, false, false,
+			)
+			if widerErr != nil {
+				return widerErr
+			}
+			if widerMeas.Window.InputTokens <= widerMeas.Window.InputLimit {
+				applyPrefixCut = false
+				currentPrefixCount = 0
+				stats, outgoing, meas = widerStats, widerOutgoing, widerMeas
+				fixedOverhead = computeFixedOverhead(outgoing, durable, classCtx, counter)
+			} else if idealSel.PrefixCount > 0 {
+				// Window expanded enough to restore part of the archived tail even if
+				// full durable history still exceeds InputLimit: reconstruct durable
+				// messages from idealSel.TailStart onward while advertising only
+				// segments within [0, idealSel.PrefixCount).
+				trimmedManifest := *manifest
+				trimmedManifest.Boundary.PrefixCount = idealSel.PrefixCount
+				trimmedManifest.Boundary.TailStart = idealSel.TailStart
+				trimmedManifest.Boundary.PinnedRequestIndex = idealSel.PinnedRequestIndex
+				trimmedManifest.Summary = summarizer.SummaryLayer{}
+				var trimmedEntries []summarizer.IndexEntry
+				var trimmedSegIDs []string
+				for _, entry := range entries {
+					if entry.EndOrdinal <= idealSel.PrefixCount {
+						trimmedEntries = append(trimmedEntries, entry)
+						trimmedSegIDs = append(trimmedSegIDs, entry.SegmentID)
+					}
+				}
+				trimmedManifest.SegmentIDs = trimmedSegIDs
+				partialProjected, partialStats := assembleProjectedMessages(
+					durable, hookResources, &trimmedManifest, trimmedEntries, activeNotes, queryTerms,
+					summarizer.ModeFull, true, readToolAllowed, scopeLabel, counter,
+				)
+				partialOutgoing, partialMeas, partialErr := observation.measureHydrated(
+					ctx, partialProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, partialStats.Tokens, minOverhead, false, false,
+				)
+				if partialErr != nil {
+					return partialErr
+				}
+				if partialMeas.Window.InputTokens <= partialMeas.Window.InputLimit {
+					currentPrefixCount = idealSel.PrefixCount
+					stats, outgoing, meas = partialStats, partialOutgoing, partialMeas
+					fixedOverhead = computeFixedOverhead(outgoing, durable, classCtx, counter)
+				}
+			}
+		}
+
+		// Progressive budget shedding (ModeFull -> ModeCompact -> ModeMinimal)
+		// before ever touching the protected intact tail or triggering urgent work.
+		if meas.Window.InputTokens > meas.Window.InputLimit && !stats.IsEmpty {
+			for _, shedMode := range []summarizer.ProjectionMode{summarizer.ModeCompact, summarizer.ModeMinimal} {
+				shedProjected, shedStats := assembleProjectedMessages(
+					durable, hookResources, manifest, entries, activeNotes, queryTerms,
+					shedMode, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+				)
+				shedOutgoing, shedMeas, shedErr := observation.measureHydrated(
+					ctx, shedProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, shedStats.Tokens, minOverhead, false, false,
+				)
+				if shedErr != nil {
+					return shedErr
+				}
+				stats, outgoing, meas = shedStats, shedOutgoing, shedMeas
+				if meas.Window.InputTokens <= meas.Window.InputLimit {
+					break
+				}
+			}
+		}
+
+		// Fast path / post-shedding / post-urgent success: request fits InputLimit.
+		if meas.Window.InputTokens <= meas.Window.InputLimit {
+			if pendingWarning != nil {
+				emitContextWarning(ctx, *pendingWarning)
+			} else if applyPrefixCut && (idealSel.Reduced || idealSel.Reason == summarizer.CutWindowConstrained || idealSel.Reason == summarizer.CutEmergencyArchive) {
+				if warn := ContextWarningFromSelection(idealSel, meas.Window.InputLimit); warn != nil {
+					emitContextWarning(ctx, *warn)
+				}
+			}
+			*request = outgoing
+			if !isChild {
+				reportContextUsageValue(ctx, meas.Usage)
+			}
+			s.setRunHeadroom(run, max(0, meas.Window.InputLimit-meas.Window.InputTokens))
+			if err := s.reserveContext(ctx, request, meas.Window); err != nil {
+				return err
+			}
+			if urgentAttempts == 0 && s.Backstage != nil {
+				s.scheduleBackgroundObservation(
+					ctx, key, run, owner.SessionID, isChild,
+					observation, modelSpec, durable, hookResources, boardNotices,
+					classCtx, notesLedger.Revision, manifest, idealSel,
+					meas.Window, fixedOverhead, stats.Tokens, minOverhead,
+					currentPrefixCount, readToolAllowed,
+				)
+			}
+			return nil
+		}
+
+		// Request still exceeds InputLimit: evaluate urgent compaction / window limits.
+		urgentSel, uErr := summarizer.SelectTail(summarizer.TailSelectionInput{
+			Messages:           durable,
+			Classification:     classCtx,
+			Counter:            counter,
+			Policy:             policy,
+			ContextTokens:      meas.Window.ContextTokens,
+			InputLimit:         meas.Window.InputLimit,
+			FixedOverhead:      fixedOverhead,
+			ProjectedOverhead:  minOverhead,
+			MinimumOverhead:    minOverhead,
+			Completed:          false,
+			AllowEmergencyMove: true,
+		})
+		if uErr != nil {
+			return uErr
+		}
+
+		if urgentSel.Reason == summarizer.CutBlocked {
+			if warn := ContextWarningFromSelection(urgentSel, meas.Window.InputLimit); warn != nil {
+				emitContextWarning(ctx, *warn)
+			}
+			return contextWindowError(meas.Window)
+		}
+
+		if !readToolAllowed {
+			emitContextWarning(ctx, ContextWarning{
+				Message:    "Request exceeds effective input window and session_context_read is unavailable for this run.",
+				Key:        "run_id",
+				ID:         run,
+				Code:       ContextWarningCodeWindowBlocked,
+				InputLimit: meas.Window.InputLimit,
+				Reason:     "session_context_read_unavailable",
+				Action:     "switch to a model with a larger context window, raise limits.context_tokens, or enable session_context_read",
+				Estimated:  !counter.Spec().Exact,
+			})
+			return contextWindowError(meas.Window)
+		}
+
+		if urgentAttempts >= 2 || s.Backstage == nil || urgentSel.PrefixCount == 0 || (applyPrefixCut && urgentSel.PrefixCount == currentPrefixCount) {
+			if warn := ContextWarningFromSelection(urgentSel, meas.Window.InputLimit); warn != nil {
+				emitContextWarning(ctx, *warn)
+			}
+			return contextWindowError(meas.Window)
+		}
+
+		pendingWarning = ContextWarningFromSelection(urgentSel, meas.Window.InputLimit)
+		obs := NewContextObservation(ContextObservation{
+			RunID:             run,
+			SessionID:         owner.SessionID,
+			ChildRunID:        key.child,
+			Model:             modelSpec,
+			MaxTokens:         s.MaxTokens,
+			SystemPrompt:      observation.request.Context.SystemPrompt,
+			Tools:             observation.request.Context.Tools,
+			DurableTranscript: durable,
+			HookResources:     hookResources,
+			BoardNotices:      boardNotices,
+			NotesVersion:      notesLedger.Revision,
+		})
+		workDigest := s.workSupervisionDigest(ctx, run)
+		dedupKey := fmt.Sprintf("urgent:%s:%d:%s:%d:%s:%d:%d:%s:%s",
+			run, urgentSel.PrefixCount, urgentSel.PrefixDigest, notesLedger.Revision,
+			modelSpec.ID, meas.Window.InputLimit, meas.Window.TailTargetTokens,
+			formatCounterVersion(counter.Spec()), workDigest,
+		)
+		handle := s.Backstage.SubmitObservation(ctx, key, run, BackstageObserve, PriorityUrgent, dedupKey, func(jobCtx context.Context) error {
+			published, changed, orgErr := s.organizeAndPublishContext(jobCtx, organizeScopeParams{
+				obs:               obs,
+				targetScope:       privateScope,
+				headRun:           run,
+				classCtx:          classCtx,
+				contextTokens:     meas.Window.ContextTokens,
+				inputLimit:        meas.Window.InputLimit,
+				fixedOverhead:     fixedOverhead,
+				projectedOverhead: minOverhead,
+				minimumOverhead:   minOverhead,
+				completed:         false,
+				allowEmergency:    true,
+				allowPrefixCut:    true,
+				allowSummary:      s.Summarizer != nil,
+				enforceNetGain:    true,
+			})
+			if orgErr != nil {
+				return orgErr
+			}
+			if changed && published != nil && isChild && s.SessionMemory != nil && published.Boundary.PrefixCount > 0 {
+				s.mirrorPrivateSessionMemory(jobCtx, run, *published, obs.DurableTranscript)
+			}
+			return nil
+		})
+		if handle == nil {
+			return contextWindowError(meas.Window)
+		}
+		if waitErr := handle.Wait(ctx); waitErr != nil && !errors.Is(waitErr, records.ErrConflict) {
+			emitContextWarning(ctx, ContextWarning{
+				Message:    "Urgent context consolidation failed; preserving intact tail without corrupting published manifest.",
+				Key:        "run_id",
+				ID:         run,
+				Code:       "summarizer_failed",
+				InputLimit: meas.Window.InputLimit,
+				Reason:     sanitizeWarningReason(waitErr),
+				Action:     "retry with a healthy summarizer provider or a larger context window",
+				Estimated:  !counter.Spec().Exact,
+			})
+			return fmt.Errorf("compact over-budget context: %w", waitErr)
+		}
+	}
+}
+
+func (s *Service) scheduleBackgroundObservation(
+	ctx context.Context,
+	key backstageKey,
+	run string,
+	sessionID string,
+	isChild bool,
+	observation contextObservation,
+	modelSpec ai.Model,
+	durable []ai.Message,
+	hookResources []ai.Message,
+	boardNotices []ai.Message,
+	classCtx summarizer.ClassificationContext,
+	notesRevision uint64,
+	priorManifest *summarizer.Manifest,
+	idealSel summarizer.TailSelection,
+	window summarizer.Window,
+	fixedOverhead int64,
+	projectedOverhead int64,
+	minimumOverhead int64,
+	currentPrefixCount int,
+	readToolAllowed bool,
+) {
+	if s.Backstage == nil || len(durable) == 0 {
+		return
+	}
+	shouldConsolidate := window.ShouldCompact() &&
+		readToolAllowed &&
+		idealSel.PrefixCount > currentPrefixCount &&
+		s.Summarizer != nil
+	if shouldConsolidate {
+		priorText := ""
+		if priorManifest != nil {
+			priorText = priorManifest.Summary.Content()
+		}
+		optionalCost := s.estimateCompactionCost(durable[currentPrefixCount:idealSel.PrefixCount], priorText)
+		if !s.canRunOptionalBackground(ctx, run, window.InputTokens+window.OutputTokens, optionalCost) {
+			shouldConsolidate = false
+		}
+	}
+
+	// Below 60% without consolidation, avoid redundant background work if the
+	// current manifest already covers the same durable transcript digest and notes.
+	transcriptDigest := summarizer.PrefixDigest(durable, len(durable))
+	privateScope := summarizer.ContextScope{
+		Workspace:    s.Workspace,
+		SessionID:    sessionID,
+		PrivateRunID: run,
+	}
+	obs := NewContextObservation(ContextObservation{
+		RunID:             run,
+		SessionID:         sessionID,
+		ChildRunID:        key.child,
+		Model:             modelSpec,
+		MaxTokens:         s.MaxTokens,
+		SystemPrompt:      observation.request.Context.SystemPrompt,
+		Tools:             observation.request.Context.Tools,
+		DurableTranscript: durable,
+		HookResources:     hookResources,
+		BoardNotices:      boardNotices,
+		NotesVersion:      notesRevision,
+	})
+	counter := summarizer.NewLocalCounter(modelSpec.ID, summarizer.DefaultBudgetPolicy())
+	workDigest := s.workSupervisionDigest(ctx, run)
+	dedupKey := fmt.Sprintf("observe:%s:%d:%s:%d:%t:%d:%s:%d:%d:%s:%s",
+		run, len(durable), transcriptDigest, notesRevision, shouldConsolidate, idealSel.PrefixCount,
+		modelSpec.ID, window.InputLimit, window.TailTargetTokens,
+		formatCounterVersion(counter.Spec()), workDigest,
+	)
+	s.Backstage.SubmitObservation(ctx, key, run, BackstageObserve, PriorityBackground, dedupKey, func(jobCtx context.Context) error {
+		published, changed, err := s.organizeAndPublishContext(jobCtx, organizeScopeParams{
+			obs:               obs,
+			targetScope:       privateScope,
+			headRun:           run,
+			classCtx:          classCtx,
+			contextTokens:     window.ContextTokens,
+			inputLimit:        window.InputLimit,
+			fixedOverhead:     fixedOverhead,
+			projectedOverhead: projectedOverhead,
+			minimumOverhead:   minimumOverhead,
+			completed:         false,
+			allowEmergency:    false,
+			allowPrefixCut:    shouldConsolidate,
+			allowSummary:      shouldConsolidate,
+			enforceNetGain:    true,
+		})
+		if err != nil {
+			if errors.Is(err, summarizer.ErrSummaryNoNetGain) || errors.Is(err, records.ErrConflict) {
+				return nil
+			}
+			return err
+		}
+		if changed && published != nil && isChild && s.SessionMemory != nil && published.Boundary.PrefixCount > 0 {
+			s.mirrorPrivateSessionMemory(jobCtx, run, *published, obs.DurableTranscript)
+		}
+		return nil
+	})
+}
+
+func (s *Service) mirrorPrivateSessionMemory(ctx context.Context, run string, manifest summarizer.Manifest, _ []ai.Message) {
+	if s.SessionMemory == nil {
+		return
+	}
+	for range 4 {
+		priv, err := s.SessionMemory.ReadPrivate(ctx, run)
+		if err != nil {
+			return
+		}
+		priv.Markdown = manifest.Summary.Content()
+		priv.Projection = summarizer.Projection{
+			Count:  manifest.Boundary.PrefixCount,
+			Digest: manifest.Boundary.PrefixDigest,
+		}
+		priv.Rewritten = summarizer.Projection{}
+		if err := s.SessionMemory.CommitPrivate(ctx, run, priv); !errors.Is(err, records.ErrConflict) {
+			return
+		}
+	}
+}
+
+func (s *Service) prepareLegacyContext(ctx context.Context, request *providers.StreamRequest, hydrate func(context.Context, []ai.Message) ([]ai.Message, error)) error {
+	raw := request.Context.Messages
 	run := request.Options.RunID
 	metadata, err := s.Metadata(ctx, run)
 	if err != nil {
@@ -152,9 +728,8 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 	if metadata.ParentID != "" {
 		key.child = run
 	}
-	observation := contextObservation{request: *request, hydrate: hydrate}
+	observation := contextObservation{request: *request, hydrate: hydrate}.clone()
 	observation.request.Context.SystemPrompt += contextGuidance
-	observation.request.Context.Messages = nil
 	if recorded, ok := ctx.Value(contextObservationKey{}).(*contextObservation); ok {
 		*recorded = observation
 	}
@@ -173,28 +748,23 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 			if metadata.ParentID == "" {
 				reportContextUsage(ctx, window)
 			}
+			s.setRunHeadroom(run, max(0, window.InputLimit-window.InputTokens))
 			if err := s.reserveContext(ctx, request, window); err != nil {
 				return err
 			}
 			if window.ShouldCompact() && attempts < 2 {
-				s.scheduleProjection(ctx, key, run, memory, raw, false)
+				s.scheduleProjection(ctx, key, run, memory, raw, window, false)
 			}
 			return nil
 		}
 		if attempts == 2 {
 			return contextWindowError(window)
 		}
-		task := s.scheduleProjection(ctx, key, run, memory, raw, true)
-		if task == nil {
+		handle := s.scheduleProjection(ctx, key, run, memory, raw, window, true)
+		if handle == nil {
 			return contextWindowError(window)
 		}
-		if task.run != run {
-			if err := s.Backstage.waitLane(ctx, key); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := task.wait(ctx); err != nil && !errors.Is(err, records.ErrConflict) {
+		if err := handle.Wait(ctx); err != nil && !errors.Is(err, records.ErrConflict) {
 			return fmt.Errorf("compact over-budget context: %w", err)
 		}
 	}
@@ -213,6 +783,53 @@ func (s *Service) reserveContext(ctx context.Context, request *providers.StreamR
 		return s.Work.Charge(ctx, request.Options.RunID, window.InputTokens+window.OutputTokens)
 	}
 	return nil
+}
+
+func (w *Work) remainingBudget(ctx context.Context, id string) (remaining int64, bounded bool, err error) {
+	if w == nil || w.MaxBudget <= 0 {
+		return 0, false, nil
+	}
+	root := id
+	for i := 0; i <= w.MaxDepth; i++ {
+		child, err := w.child(ctx, root)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return 0, true, err
+		}
+		root = child.ParentID
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	used, ok := w.budget[root]
+	if !ok {
+		doc, err := w.Store.Get(ctx, "budgets", root)
+		if err == nil {
+			if err := json.Unmarshal(doc.Data, &used); err != nil {
+				return 0, true, err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return 0, true, err
+		}
+	}
+	return max(0, w.MaxBudget-used), true, nil
+}
+
+func (s *Service) canRunOptionalBackground(ctx context.Context, run string, foregroundReserve, optionalEstimate int64) bool {
+	if s.Work == nil || s.Work.MaxBudget <= 0 {
+		return true
+	}
+	remaining, bounded, err := s.Work.remainingBudget(ctx, run)
+	if err != nil || !bounded {
+		return err == nil
+	}
+	return remaining >= foregroundReserve+optionalEstimate
+}
+
+func (s *Service) estimateCompactionCost(messages []ai.Message, prior string) int64 {
+	estimated := providers.EstimateTokens(ai.Context{SystemPrompt: prior, Messages: messages})
+	return estimated + 1400
 }
 
 func (s *Service) requestContext(ctx context.Context, run string, key backstageKey, metadata Metadata, raw []ai.Message) (summarizer.Context, string, error) {
@@ -271,7 +888,7 @@ func withSharedContext(messages []ai.Message, markdown string) []ai.Message {
 	return append([]ai.Message{summarizer.SummaryMessage(markdown)}, messages...)
 }
 
-func (s *Service) scheduleProjection(ctx context.Context, key backstageKey, run string, memory summarizer.Context, raw []ai.Message, urgent bool) *backstageTask {
+func (s *Service) scheduleProjection(ctx context.Context, key backstageKey, run string, memory summarizer.Context, raw []ai.Message, window summarizer.Window, urgent bool) *BackstageHandle {
 	if s.Backstage == nil || s.Summarizer == nil {
 		return nil
 	}
@@ -279,15 +896,27 @@ func (s *Service) scheduleProjection(ctx context.Context, key backstageKey, run 
 	if urgent || candidate.Count == 0 {
 		candidate = summarizer.ActiveCandidate(raw)
 	}
-	if candidate.Count <= memory.Coverage(raw).Count {
+	priorCount := memory.Coverage(raw).Count
+	if candidate.Count <= priorCount {
 		return nil
 	}
-	return s.Backstage.submit(ctx, key, run, false, urgent, func(ctx context.Context) error {
-		value, err := s.consolidateProjection(ctx, run, key, memory, candidate, raw)
+	priority := PriorityBackground
+	if urgent {
+		priority = PriorityUrgent
+	} else {
+		optionalCost := s.estimateCompactionCost(raw[priorCount:candidate.Count], memory.Markdown)
+		if !s.canRunOptionalBackground(ctx, run, window.InputTokens+window.OutputTokens, optionalCost) {
+			return nil
+		}
+	}
+	snapshotRaw := CloneMessages(raw)
+	dedupKey := fmt.Sprintf("observe:%s:%d:%s:%s", run, candidate.Count, candidate.Digest, memory.ContentID())
+	return s.Backstage.SubmitObservation(ctx, key, run, BackstageObserve, priority, dedupKey, func(jobCtx context.Context) error {
+		value, err := s.consolidateProjection(jobCtx, run, key, memory, candidate, snapshotRaw)
 		if err != nil {
 			return err
 		}
-		return s.SessionMemory.CommitPrivate(ctx, run, value)
+		return s.SessionMemory.CommitPrivate(jobCtx, run, value)
 	})
 }
 
@@ -316,20 +945,268 @@ func (s *Service) consolidateProjection(ctx context.Context, run string, key bac
 	return memory, nil
 }
 
+func (s *Service) workSupervisionDigest(ctx context.Context, run string) string {
+	if s == nil || s.Work == nil || strings.TrimSpace(run) == "" {
+		return ""
+	}
+	workSnap, supProj, err := LoadWorkContext(ctx, s.Work, run)
+	if err != nil {
+		return "err"
+	}
+	payload := struct {
+		Rev      uint64
+		Tasks    int
+		TaskList any
+		Plan     *DelegationPlan
+		Sup      SupervisionSnapshot
+	}{
+		Rev:      workSnap.Revision,
+		Tasks:    len(workSnap.Tasks.Tasks),
+		TaskList: workSnap.Tasks.Tasks,
+		Plan:     workSnap.Plan,
+		Sup:      supProj.Snapshot,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
 func (s *Service) finishContext(ctx context.Context, run string, metadata Metadata, raw []ai.Message, observation contextObservation) {
+	// Never promote a child's private projection into the shared root session.
 	if s.Backstage == nil || metadata.ParentID != "" || observation.hydrate == nil {
 		return
 	}
 	key := backstageKey{session: metadata.SessionID}
-	task := s.Backstage.submit(ctx, key, run, true, false, func(ctx context.Context) error {
-		return s.settleContext(ctx, key, run, raw, observation)
+	snapshotRaw := CloneMessages(raw)
+	snapshotObs := observation.clone()
+	policy := summarizer.DefaultBudgetPolicy()
+	modelSpec := s.ModelInfo
+	if modelSpec.ID == "" {
+		modelSpec = snapshotObs.request.Model
+	}
+	counter := summarizer.NewLocalCounter(modelSpec.ID, policy)
+	window := summarizer.MeasureWithPolicy(snapshotObs.request, modelSpec, int64(s.MaxTokens), counter, policy)
+	var notesRev uint64
+	if ledger, err := s.loadEffectiveNoteLedger(ctx, metadata.SessionID); err == nil && ledger != nil {
+		notesRev = ledger.Revision
+	}
+	workDigest := s.workSupervisionDigest(ctx, run)
+	dedupKey := fmt.Sprintf("settled:%s:%d:%s:%s:%d:%d:%s:%d:%s",
+		run, len(snapshotRaw), summarizer.PrefixDigest(snapshotRaw, len(snapshotRaw)),
+		modelSpec.ID, window.InputLimit, window.TailTargetTokens,
+		formatCounterVersion(counter.Spec()), notesRev, workDigest,
+	)
+	handle := s.Backstage.SubmitObservation(ctx, key, run, BackstageSettled, PriorityBackground, dedupKey, func(jobCtx context.Context) error {
+		if s.ContextArchive != nil {
+			return s.settleContextMode(jobCtx, key, run, snapshotRaw, snapshotObs)
+		}
+		return s.settleLegacyContext(jobCtx, key, run, snapshotRaw, snapshotObs)
 	})
-	if s.WaitForContext && task != nil {
-		_ = task.wait(ctx)
+	if s.WaitForContext && handle != nil {
+		_ = handle.Wait(ctx)
 	}
 }
 
-func (s *Service) settleContext(ctx context.Context, key backstageKey, run string, raw []ai.Message, observation contextObservation) error {
+func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run string, raw []ai.Message, observation contextObservation) error {
+	session := key.session
+	if s.SessionMemory != nil {
+		shared, err := s.SessionMemory.Read(ctx, session)
+		if err != nil || shared.HeadRun != run {
+			return err
+		}
+	}
+
+	rootScope := summarizer.ContextScope{
+		Workspace: s.Workspace,
+		SessionID: session,
+	}
+	privateScope := summarizer.ContextScope{
+		Workspace:    s.Workspace,
+		SessionID:    session,
+		PrivateRunID: run,
+	}
+
+	policy := summarizer.DefaultBudgetPolicy()
+	modelSpec := s.ModelInfo
+	if modelSpec.ID == "" {
+		modelSpec = observation.request.Model
+	}
+	counter := summarizer.NewLocalCounter(modelSpec.ID, policy)
+	classCtx := s.buildClassificationContext(ctx, raw, false)
+
+	privManifest, privEntries, err := s.loadManifestWithIndex(ctx, privateScope)
+	if err != nil {
+		return err
+	}
+	rootManifest, rootEntries, err := s.loadManifestWithIndex(ctx, rootScope)
+	if err != nil {
+		return err
+	}
+
+	// Choose the best compatible manifest to measure the completed checkpoint.
+	activeManifest := rootManifest
+	activeEntries := rootEntries
+	scopeLabel := "root_shared"
+	if isManifestCompatibleWithTranscript(privManifest, s.Workspace, session, raw) &&
+		(activeManifest == nil || !isManifestCompatibleWithTranscript(activeManifest, s.Workspace, session, raw) ||
+			privManifest.Boundary.PrefixCount >= activeManifest.Boundary.PrefixCount) {
+		activeManifest = privManifest
+		activeEntries = privEntries
+		scopeLabel = "root_private"
+	} else if !isManifestCompatibleWithTranscript(activeManifest, s.Workspace, session, raw) {
+		activeManifest = nil
+		activeEntries = nil
+	}
+
+	notesLedger, err := s.loadEffectiveNoteLedger(ctx, session)
+	if err != nil {
+		return err
+	}
+	activeNotes := notesLedger.ActiveNotes(0, 0, counter)
+
+	applyCut := observation.readToolAllowed && activeManifest != nil && activeManifest.Boundary.PrefixCount > 0
+	projected, stats := assembleProjectedMessages(
+		raw, nil, activeManifest, activeEntries, activeNotes, nil,
+		summarizer.ModeFull, applyCut, observation.readToolAllowed, scopeLabel, counter,
+	)
+	outgoing, meas, err := observation.measureHydrated(
+		ctx, projected, classCtx, modelSpec, s.MaxTokens, counter, policy, stats.Tokens, 0, true, false,
+	)
+	if err != nil {
+		return err
+	}
+	reportContextUsageValue(ctx, meas.Usage)
+
+	fixedOverhead := computeFixedOverhead(outgoing, raw, classCtx, counter)
+	shouldCompact := meas.Window.ShouldCompact()
+	allowEmergency := meas.Window.InputTokens > meas.Window.InputLimit
+
+	sel, err := summarizer.SelectTail(summarizer.TailSelectionInput{
+		Messages:           raw,
+		Classification:     classCtx,
+		Counter:            counter,
+		Policy:             policy,
+		ContextTokens:      meas.Window.ContextTokens,
+		InputLimit:         meas.Window.InputLimit,
+		FixedOverhead:      fixedOverhead,
+		ProjectedOverhead:  stats.Tokens,
+		MinimumOverhead:    0,
+		Completed:          true,
+		AllowEmergencyMove: allowEmergency,
+	})
+	if err != nil {
+		return err
+	}
+
+	var reusable *reusableSummaryHint
+	if isManifestCompatibleWithTranscript(privManifest, s.Workspace, session, raw) {
+		reusable = s.buildReusableSummaryHint(ctx, privateScope, privManifest)
+	}
+
+	allowPrefixCut := observation.readToolAllowed && sel.PrefixCount > 0 && (shouldCompact || (reusable != nil && reusable.prefixCount == sel.PrefixCount))
+	allowSummary := allowPrefixCut && shouldCompact && s.Summarizer != nil
+	if allowSummary {
+		priorPrefix := 0
+		priorText := ""
+		if rootManifest != nil && isManifestCompatibleWithTranscript(rootManifest, s.Workspace, session, raw) {
+			priorPrefix = rootManifest.Boundary.PrefixCount
+			priorText = rootManifest.Summary.Content()
+		}
+		if sel.PrefixCount > priorPrefix {
+			optionalCost := s.estimateCompactionCost(raw[priorPrefix:sel.PrefixCount], priorText)
+			if !s.canRunOptionalBackground(ctx, run, meas.Window.InputTokens+meas.Window.OutputTokens, optionalCost) {
+				allowSummary = false
+				allowPrefixCut = reusable != nil && reusable.prefixCount == sel.PrefixCount
+			}
+		}
+	}
+
+	obs := NewContextObservation(ContextObservation{
+		RunID:             run,
+		SessionID:         session,
+		Model:             modelSpec,
+		MaxTokens:         s.MaxTokens,
+		SystemPrompt:      observation.request.Context.SystemPrompt,
+		Tools:             observation.request.Context.Tools,
+		DurableTranscript: raw,
+		NotesVersion:      notesLedger.Revision,
+	})
+
+	published, changed, orgErr := s.organizeAndPublishContext(ctx, organizeScopeParams{
+		obs:               obs,
+		targetScope:       rootScope,
+		headRun:           run,
+		classCtx:          classCtx,
+		contextTokens:     meas.Window.ContextTokens,
+		inputLimit:        meas.Window.InputLimit,
+		fixedOverhead:     fixedOverhead,
+		projectedOverhead: stats.Tokens,
+		minimumOverhead:   0,
+		completed:         true,
+		allowEmergency:    allowEmergency,
+		allowPrefixCut:    allowPrefixCut,
+		allowSummary:      allowSummary,
+		enforceNetGain:    true,
+		reusable:          reusable,
+	})
+	if orgErr != nil && !errors.Is(orgErr, summarizer.ErrSummaryNoNetGain) {
+		return orgErr
+	}
+	if !changed || published == nil {
+		return nil
+	}
+
+	// Keep SessionMemory compatibility mirror synchronized with the published
+	// root Manifest without racing a newer winning HeadRun.
+	if s.SessionMemory != nil {
+		updatedNotes, _ := s.loadEffectiveNoteLedger(ctx, session)
+		var remaining []summarizer.NoteRecord
+		if updatedNotes != nil {
+			remaining = updatedNotes.ActiveNotes(0, 0, counter)
+		}
+		derived := summarizer.RenderDerivedMarkdown(*published, remaining)
+		for range 4 {
+			shared, readErr := s.SessionMemory.Read(ctx, session)
+			if readErr != nil || shared.HeadRun != run {
+				break
+			}
+			shared.Markdown = derived
+			if published.Boundary.PrefixCount > 0 {
+				shared.Projection = summarizer.Projection{
+					Count:  published.Boundary.PrefixCount,
+					Digest: published.Boundary.PrefixDigest,
+				}
+				shared.Rewritten = summarizer.Projection{}
+			}
+			if commitErr := s.SessionMemory.Commit(ctx, session, shared); !errors.Is(commitErr, records.ErrConflict) {
+				break
+			}
+		}
+	}
+
+	s.materializeContextDirect(ctx, session)
+
+	if shouldCompact && published.Boundary.PrefixCount > 0 && ctx.Value(usageObserverKey{}) != nil {
+		_, pubEntries, _ := s.loadManifestWithIndex(ctx, rootScope)
+		updatedNotes, _ := s.loadEffectiveNoteLedger(ctx, session)
+		var remaining []summarizer.NoteRecord
+		if updatedNotes != nil {
+			remaining = updatedNotes.ActiveNotes(0, 0, counter)
+		}
+		compactedMsgs, compactedStats := assembleProjectedMessages(
+			raw, nil, published, pubEntries, remaining, nil,
+			summarizer.ModeFull, observation.readToolAllowed, observation.readToolAllowed, "root_shared", counter,
+		)
+		if _, compactedMeas, measErr := observation.measureHydrated(
+			ctx, compactedMsgs, classCtx, modelSpec, s.MaxTokens, counter, policy, compactedStats.Tokens, 0, true, false,
+		); measErr == nil {
+			reportContextUsageValue(ctx, compactedMeas.Usage)
+		}
+	}
+	return nil
+}
+
+func (s *Service) settleLegacyContext(ctx context.Context, key backstageKey, run string, raw []ai.Message, observation contextObservation) error {
 	session := key.session
 	shared, err := s.SessionMemory.Read(ctx, session)
 	if err != nil || shared.HeadRun != run {
@@ -350,8 +1227,12 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 	reportContextUsage(ctx, window)
 	candidate := summarizer.Candidate(raw, true)
 	var summaryErr error
-	if window.ShouldCompact() && candidate.Count > effective.Coverage(raw).Count {
-		effective, summaryErr = s.consolidateProjection(ctx, run, key, effective, candidate, raw)
+	priorCount := effective.Coverage(raw).Count
+	if window.ShouldCompact() && candidate.Count > priorCount {
+		optionalCost := s.estimateCompactionCost(raw[priorCount:candidate.Count], effective.Markdown)
+		if s.canRunOptionalBackground(ctx, run, window.InputTokens+window.OutputTokens, optionalCost) {
+			effective, summaryErr = s.consolidateProjection(ctx, run, key, effective, candidate, raw)
+		}
 	}
 	if effective.ContentID() == shared.ContentID() {
 		return summaryErr
@@ -359,7 +1240,7 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 	if err := s.SessionMemory.Commit(ctx, session, effective); err != nil {
 		return errors.Join(summaryErr, err)
 	}
-	s.materializeContext(ctx, session)
+	s.materializeContextDirect(ctx, session)
 	if summaryErr == nil && window.ShouldCompact() && ctx.Value(usageObserverKey{}) != nil {
 		if _, compacted, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, s.MaxTokens); err == nil {
 			reportContextUsage(ctx, compacted)
@@ -368,9 +1249,70 @@ func (s *Service) settleContext(ctx context.Context, key backstageKey, run strin
 	return summaryErr
 }
 
+// materializeContext schedules context.md mirror publication/repair onto
+// Backstage when available (off the execution hot path), executing directly
+// when already running inside that session's Backstage lane or when Backstage
+// is not configured.
 func (s *Service) materializeContext(ctx context.Context, session string) {
+	s.scheduleMaterialize(ctx, session)
+}
+
+func (s *Service) scheduleMaterialize(ctx context.Context, session string) *BackstageHandle {
+	if (s.SessionMemory == nil && s.ContextArchive == nil) || session == "" {
+		return nil
+	}
+	key := backstageKey{session: session}
+	if s.Backstage == nil || s.Backstage.inLane(ctx, key) {
+		s.materializeContextDirect(ctx, session)
+		return nil
+	}
+	return s.Backstage.SubmitObservation(ctx, key, "", BackstageMaterialize, PriorityBackground, "", func(jobCtx context.Context) error {
+		s.materializeContextDirect(jobCtx, session)
+		return nil
+	})
+}
+
+func (s *Service) materializeContextDirect(ctx context.Context, session string) {
+	if s.SessionMemory == nil || s.SessionMemory.File == nil {
+		return
+	}
+	if s.ContextArchive != nil {
+		rootScope := summarizer.ContextScope{
+			Workspace: s.Workspace,
+			SessionID: session,
+		}
+		manifest, err := s.ContextArchive.GetManifest(ctx, rootScope)
+		if err == nil {
+			// Preserve legacy manual Compact() output until Stage 08 migrates Compact().
+			shared, _ := s.SessionMemory.Read(ctx, session)
+			if shared.CommitID == "" || manifest.Boundary.PrefixCount > 0 {
+				ledger, _ := s.loadEffectiveNoteLedger(ctx, session)
+				var activeNotes []summarizer.NoteRecord
+				if ledger != nil {
+					activeNotes = ledger.ActiveNotes(0, 0, summarizer.NewLocalCounter(s.ModelInfo.ID, summarizer.DefaultBudgetPolicy()))
+				}
+				derived := summarizer.RenderDerivedMarkdown(manifest, activeNotes)
+				if writeErr := s.SessionMemory.File.WriteContext(ctx, session, derived); writeErr != nil && !errors.Is(writeErr, context.Canceled) {
+					emitContextWarning(ctx, ContextWarning{
+						Message: "publish context.md from canonical manifest",
+						Key:     "session_id",
+						ID:      session,
+						Code:    "mirror_failed",
+						Reason:  writeErr.Error(),
+					})
+				}
+				return
+			}
+		}
+	}
 	if err := s.SessionMemory.Materialize(ctx, session); err != nil && !errors.Is(err, context.Canceled) {
-		warnContext(ctx, "publish context.md from canonical memory", "session_id", session)
+		emitContextWarning(ctx, ContextWarning{
+			Message: "publish context.md from canonical memory",
+			Key:     "session_id",
+			ID:      session,
+			Code:    "mirror_failed",
+			Reason:  err.Error(),
+		})
 	}
 }
 

@@ -23,10 +23,13 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
+const contextModeSummary = "## Decisions and evidence\nReviewed code evidence and verified findings.\n\n## Outcomes and open questions\nInspection reported; ready for follow-up."
+
 func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
 	ctx := context.Background()
-	verbose := strings.Repeat("verbose result to archive in the durable transcript. ", 3200)
+	verbose := strings.Repeat("verbose result to archive in the durable transcript. ", 2700)
 	var attachment bytes.Buffer
 	if err := png.Encode(&attachment, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
@@ -35,7 +38,7 @@ func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 	if err := os.WriteFile(imagePath, attachment.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	firstProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(layeredSummary))
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(contextModeSummary))
 	runtime := openContextRuntime(t, ctx, cfg, imageContextProvider{namedProvider{firstProvider}}, core.Options{Profile: core.ProfileHeadless})
 	var readings []execution.ContextUsage
 	observed := execution.WithContextUsage(ctx, func(usage execution.ContextUsage) { readings = append(readings, usage) })
@@ -44,7 +47,7 @@ func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 		t.Fatalf("main response changed: %q %v", first.State, err)
 	}
 	requests := firstProvider.Requests()
-	if len(readings) < 3 || readings[0].InputTokens != providers.EstimateTokens(requests[0].Context) ||
+	if len(readings) < 3 || !readings[0].Estimated || readings[0].CounterVersion == "" ||
 		readings[0].ContextTokens <= 0 || readings[1].InputTokens <= readings[0].InputTokens ||
 		readings[len(readings)-1].InputTokens >= readings[1].InputTokens {
 		t.Fatalf("expected input, completed checkpoint and smaller compacted context, got %+v", readings)
@@ -54,17 +57,22 @@ func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 		!strings.HasPrefix(requests[1].Options.SessionID, "compaction-") {
 		t.Fatal("summary did not use an isolated inference thread")
 	}
+	rootScope := summarizer.ContextScope{Workspace: cfg.Paths.Workspace, SessionID: first.SessionID}
+	manifest, err := runtime.Service.ContextArchive.GetManifest(ctx, rootScope)
+	if err != nil || manifest.Boundary.PrefixCount != 2 || len(manifest.SegmentIDs) == 0 {
+		t.Fatalf("missing durable Context Mode manifest: %+v %v", manifest, err)
+	}
 	memory, err := runtime.Service.SessionMemory.Read(ctx, first.SessionID)
 	if err != nil || memory.Projection.Count != 2 {
-		t.Fatalf("missing durable projection: %+v %v", memory, err)
+		t.Fatalf("missing durable projection mirror: %+v %v", memory, err)
 	}
 	files, err := filepath.Glob(filepath.Join(cfg.Paths.Data, "sessions", "*", "context.md"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("expected one context.md: %v %v", files, err)
 	}
 	data, err := os.ReadFile(files[0])
-	if err != nil || !strings.Contains(string(data), layeredSummary) {
-		t.Fatalf("context.md missing layered summary: %q %v", data, err)
+	if err != nil || !strings.Contains(string(data), contextModeSummary) {
+		t.Fatalf("context.md missing Context Mode summary: %q %v", data, err)
 	}
 	raw, err := runtime.Service.Store.Load(ctx, first.ID)
 	if err != nil || raw.Agent.Transcript[1].Content[0].Text != verbose {
@@ -85,12 +93,12 @@ func TestAutomaticSessionContextSurvivesRestart(t *testing.T) {
 	if err != nil || second.SessionID != first.SessionID || second.Text != "continued" {
 		t.Fatalf("continuation: %+v %v", second, err)
 	}
-	if restored, err := os.ReadFile(files[0]); err != nil || string(restored) != string(data) {
-		t.Fatalf("context.md was not restored from the durable record: %v", err)
+	if restored, err := os.ReadFile(files[0]); err != nil || !strings.Contains(string(restored), contextModeSummary) {
+		t.Fatalf("context.md was not restored from the durable manifest: %v", err)
 	}
 	messages := secondProvider.Requests()[0].Context.Messages
-	if len(messages) != 2 || !strings.Contains(messages[0].Content[0].Text, layeredSummary) || messages[1].Content[0].Text != "verify the result" {
-		t.Fatal("continuation did not use the durable projection")
+	if len(messages) != 2 || !strings.Contains(messages[0].Content[0].Text, contextModeSummary) || messages[1].Content[0].Text != "verify the result" {
+		t.Fatalf("continuation did not use the durable Context Mode projection: %+v", messages)
 	}
 }
 
@@ -120,6 +128,7 @@ func TestInteractiveSessionDoesNotWaitForBackgroundSummary(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
 	provider := blockedSummaryProvider{
 		namedProvider: namedProvider{agenttest.NewScriptProvider(t, agenttest.TextTurn(strings.Repeat("long output ", 14000)))},
 		started:       make(chan struct{}), finished: make(chan struct{}),
@@ -230,15 +239,14 @@ func openContextRuntime(t *testing.T, ctx context.Context, cfg config.Resolved, 
 func TestOverBudgetToolExchangeIsCompactedAtRequestBoundary(t *testing.T) {
 	ctx := context.Background()
 	cfg := configuration(t)
-	cfg.Values["limits.context_tokens"] = config.Value{Value: 12000, Source: "test"}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 18000, Source: "test"}
 	evidence := strings.Repeat("large unneeded output ", 2400)
 	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "evidence.txt"), []byte(evidence), 0600); err != nil {
 		t.Fatal(err)
 	}
 	provider := agenttest.NewScriptProvider(t,
 		agenttest.ToolTurn("read_file", `{"path":"evidence.txt"}`),
-		agenttest.TextTurn(layeredSummary),
-		agenttest.TextTurn(layeredSummary),
+		agenttest.TextTurn(contextModeSummary),
 		agenttest.TextTurn("verified"),
 	)
 	runtime := openContextRuntime(t, ctx, cfg, namedProvider{provider}, core.Options{Profile: core.ProfileHeadless})
@@ -247,9 +255,13 @@ func TestOverBudgetToolExchangeIsCompactedAtRequestBoundary(t *testing.T) {
 	if err != nil || result.ExitCode != 0 || result.Text != "verified" {
 		t.Fatalf("active tool exchange could not continue: %+v %v", result, err)
 	}
-	last := provider.Requests()[3].Context.Messages
-	if len(last) != 2 || !strings.Contains(last[0].Content[0].Text, layeredSummary) || last[1].Content[0].Text != "inspect this file" {
-		t.Fatal("active objective or summary was missing at the next request")
+	requests := provider.Requests()
+	if len(requests) != 3 || !strings.HasPrefix(requests[1].Options.SessionID, "compaction-") {
+		t.Fatalf("expected initial turn, one urgent compaction, and final turn; got %d requests", len(requests))
+	}
+	last := requests[2].Context.Messages
+	if len(last) != 2 || !strings.Contains(last[0].Content[0].Text, contextModeSummary) || last[1].Content[0].Text != "inspect this file" {
+		t.Fatalf("active objective or summary was missing at the next request: %+v", last)
 	}
 	ops, err := runtime.Service.Store.Operations(ctx, result.ID)
 	if err != nil || len(ops) != 1 || ops[0].ToolName != "read_file" {
@@ -260,9 +272,22 @@ func TestOverBudgetToolExchangeIsCompactedAtRequestBoundary(t *testing.T) {
 func TestInvalidManualSummaryDoesNotReplaceCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	cfg := configuration(t)
-	runtime := open(t, cfg, agenttest.TextTurn("inspection complete"), agenttest.TextTurn("invalid summary"))
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 128000, Source: "test"}
+	runtime := open(t, cfg,
+		agenttest.TextTurn(strings.Repeat("prefix inspection finding. ", 650)),
+		agenttest.TextTurn(strings.Repeat("recent intact tail finding. ", 2600)),
+		agenttest.TextTurn("invalid summary"),
+	)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "continue", ContinueFrom: first.ID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := runtime.Service.Store.Load(ctx, result.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +295,7 @@ func TestInvalidManualSummaryDoesNotReplaceCheckpoint(t *testing.T) {
 		t.Fatal("manual compaction accepted a malformed summary")
 	}
 	after, err := runtime.Service.Store.Load(ctx, result.ID)
-	if err != nil || after.Version != result.Checkpoint || len(after.Agent.Transcript) != 2 {
+	if err != nil || after.Version != result.Checkpoint || len(after.Agent.Transcript) != len(before.Agent.Transcript) {
 		t.Fatal("failed summary changed checkpoint", err)
 	}
 }
@@ -292,9 +317,11 @@ func TestHeadlessSummaryCanOutliveRunFinalizationDeadline(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	runtime := openContextRuntime(t, ctx, configuration(t), delayedCompactionProvider{namedProvider{agenttest.NewScriptProvider(t,
-		agenttest.TextTurn(strings.Repeat("verbose result to archive in the transcript. ", 3600)),
-		agenttest.TextTurn(layeredSummary),
+	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
+	runtime := openContextRuntime(t, ctx, cfg, delayedCompactionProvider{namedProvider{agenttest.NewScriptProvider(t,
+		agenttest.TextTurn(strings.Repeat("verbose result to archive in the transcript. ", 3100)),
+		agenttest.TextTurn(contextModeSummary),
 	)}}, core.Options{Profile: core.ProfileHeadless})
 	defer closeRuntime(t, runtime)
 	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
@@ -306,17 +333,19 @@ func TestHeadlessSummaryCanOutliveRunFinalizationDeadline(t *testing.T) {
 		t.Fatalf("terminal state was not indexed: %v %v", sessions, err)
 	}
 	memory, err := runtime.Service.SessionMemory.Read(ctx, result.SessionID)
-	if err != nil || !strings.Contains(memory.Markdown, layeredSummary) {
+	if err != nil || !strings.Contains(memory.Markdown, contextModeSummary) {
 		t.Fatalf("headless run lost the summary: %v", err)
 	}
 }
 
 func TestHistoricalRunCannotReplaceCurrentSessionContext(t *testing.T) {
 	ctx := context.Background()
-	runtime := openContextRuntime(t, ctx, configuration(t), namedProvider{agenttest.NewScriptProvider(t,
-		agenttest.TextTurn("old goal completed"),
-		agenttest.TextTurn(strings.Repeat("verbose result to archive in the transcript. ", 3600)),
-		agenttest.TextTurn(layeredSummary),
+	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 64000, Source: "test"}
+	runtime := openContextRuntime(t, ctx, cfg, namedProvider{agenttest.NewScriptProvider(t,
+		agenttest.TextTurn(strings.Repeat("old goal evidence archived beyond tail. ", 1600)),
+		agenttest.TextTurn(strings.Repeat("new goal evidence retained in intact tail. ", 1800)),
+		agenttest.TextTurn(contextModeSummary),
 	)}, core.Options{Profile: core.ProfileHeadless})
 	defer closeRuntime(t, runtime)
 	old, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "old goal"}, nil)
@@ -328,8 +357,8 @@ func TestHistoricalRunCannotReplaceCurrentSessionContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, err := runtime.Service.SessionMemory.Read(ctx, newer.SessionID)
-	if err != nil || before.HeadRun != newer.ID || before.Projection.Count != 4 {
-		t.Fatalf("missing current session context: %+v %v", before, err)
+	if err != nil || before.HeadRun != newer.ID || before.Projection.Count != 3 {
+		t.Fatalf("missing current session context (expected prefix 3 preserving >=20k tail): %+v %v", before, err)
 	}
 	if err := runtime.Service.Compact(ctx, old.ID); err == nil || !strings.Contains(err.Error(), "outside the current session history") {
 		t.Fatalf("historical compaction was not rejected: %v", err)
@@ -379,10 +408,23 @@ func TestManualCompactionRecoversAcrossDurableWrites(t *testing.T) {
 	for _, phase := range []string{"published", "checkpoint", "archive", "mirror"} {
 		t.Run(phase, func(t *testing.T) {
 			cfg := configuration(t)
+			cfg.Values["limits.context_tokens"] = config.Value{Value: 128000, Source: "test"}
 			ctx := context.Background()
-			firstProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("inspection complete"), agenttest.TextTurn(layeredSummary))
+			firstProvider := agenttest.NewScriptProvider(t,
+				agenttest.TextTurn(strings.Repeat("prefix inspection finding. ", 650)),
+				agenttest.TextTurn(strings.Repeat("recent intact tail finding. ", 2600)),
+				agenttest.TextTurn(contextModeSummary),
+			)
 			runtime := openContextRuntime(t, ctx, cfg, namedProvider{firstProvider}, core.Options{Profile: core.ProfileHeadless})
-			result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+			first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "continue inspection", ContinueFrom: first.ID}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := runtime.Service.Store.Load(ctx, result.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -412,12 +454,25 @@ func TestManualCompactionRecoversAcrossDurableWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := runtime.Service.Compact(ctx, result.ID); err != nil {
+			res, err := runtime.Service.CompactWithResult(ctx, result.ID)
+			if err != nil {
 				t.Fatal("retry should resume the same compaction", err)
 			}
 			snapshot, err := runtime.Service.Store.Load(ctx, result.ID)
-			if err != nil || snapshot.Version != result.Checkpoint+1 || len(snapshot.Agent.Transcript) != 1 {
-				t.Fatalf("expected checkpoint %d and one message, found version %d and %d messages: %v", result.Checkpoint+1, snapshot.Version, len(snapshot.Agent.Transcript), err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// [marker] + intact tail selected by 20k tail protection
+			if res.TailStart <= 0 || res.TailStart >= len(before.Agent.Transcript) {
+				t.Fatalf("unexpected TailStart %d for transcript length %d: %+v", res.TailStart, len(before.Agent.Transcript), res)
+			}
+			expectedTail := before.Agent.Transcript[res.TailStart:]
+			wantLen := 1 + len(expectedTail)
+			if snapshot.Version != result.Checkpoint+1 || len(snapshot.Agent.Transcript) != wantLen {
+				t.Fatalf("expected checkpoint %d and %d messages ([marker]+tail), found version %d and %d messages", result.Checkpoint+1, wantLen, snapshot.Version, len(snapshot.Agent.Transcript))
+			}
+			if summarizer.DigestMessages(snapshot.Agent.Transcript[1:]) != summarizer.DigestMessages(expectedTail) {
+				t.Fatalf("preserved tail was altered across %s recovery", phase)
 			}
 			archives, err := runtime.Service.Records.List(ctx, "compactions")
 			if err != nil || len(archives) != 1 {
@@ -433,9 +488,8 @@ func TestManualCompactionRecoversAcrossDurableWrites(t *testing.T) {
 				}
 			}
 			requests := nextProvider.Requests()
-			if len(requests) != 1 || len(requests[0].Context.Messages) != 2 ||
-				!strings.Contains(requests[0].Context.Messages[0].Content[0].Text, layeredSummary) {
-				t.Fatal("retry re-ran inference or duplicated the compacted context")
+			if len(requests) != 1 || !strings.Contains(requests[0].Context.Messages[0].Content[0].Text, contextModeSummary) {
+				t.Fatalf("retry re-ran inference or lost compacted context: got %d requests", len(requests))
 			}
 		})
 	}
@@ -448,8 +502,17 @@ type contextThresholdProvider struct {
 
 func (p contextThresholdProvider) Stream(ctx context.Context, req providers.StreamRequest) (providers.EventStream, error) {
 	if len(p.Requests()) == 0 {
-		delta := p.threshold - providers.EstimateTokens(req.Context) + 4
-		p.AppendTurns(agenttest.TextTurn(strings.Repeat("abcd", int(delta))), agenttest.TextTurn(layeredSummary))
+		counter := summarizer.NewLocalCounter(req.Model.ID, summarizer.DefaultBudgetPolicy())
+		base := counter.CountContext(req.Context)
+		// First turn emits an eligible prefix (~4k tokens); second turn keeps >=20k
+		// intact tail and pushes total across the 60% threshold thanks to the large
+		// advertised tool schema.
+		secondTokens := max(int64(21000), p.threshold-base-4000+200)
+		p.AppendTurns(
+			agenttest.TextTurn(strings.Repeat("prefix findings ", 1000)),
+			agenttest.TextTurn(strings.Repeat("tail ", int(secondTokens))),
+			agenttest.TextTurn(contextModeSummary),
+		)
 	}
 	return p.namedProvider.Stream(ctx, req)
 }
@@ -457,22 +520,26 @@ func (p contextThresholdProvider) Stream(ctx context.Context, req providers.Stre
 func TestCompletedWindowIncludesAdvertisedToolSchemas(t *testing.T) {
 	ctx := context.Background()
 	cfg := configuration(t)
-	cfg.Values["limits.context_tokens"] = config.Value{Value: 24000, Source: "test"}
-	provider := contextThresholdProvider{namedProvider{agenttest.NewScriptProvider(t)}, 14400}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 64000, Source: "test"}
+	provider := contextThresholdProvider{namedProvider{agenttest.NewScriptProvider(t)}, 38400}
 	pack := core.ToolPack{ID: "large-schema", Register: func(_ context.Context, r *tools.Registry, _ core.ToolPackContext) error {
-		return r.Add(tools.ToolDescriptor{Name: "measure_large_schema", Description: strings.Repeat("schema content ", 400)},
+		return r.Add(tools.ToolDescriptor{Name: "measure_large_schema", Description: strings.Repeat("schema content ", 600)},
 			tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
 				return tools.ToolResponse{}, nil
 			}))
 	}}
 	runtime := openContextRuntime(t, ctx, cfg, provider, core.Options{Profile: core.ProfileHeadless, ToolPacks: []core.ToolPack{pack}})
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect"}, nil)
+	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect prefix"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "inspect tail", ContinueFrom: first.ID}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	memory, err := runtime.Service.SessionMemory.Read(ctx, result.SessionID)
-	if err != nil || memory.Projection.Count != 2 {
+	if err != nil || memory.Projection.Count != 3 {
 		t.Fatalf("completed forecast missed compaction at the measured threshold: %+v %v", memory, err)
 	}
 }
@@ -499,11 +566,10 @@ func TestChildCompactionKeepsItsProjectionPrivate(t *testing.T) {
 	}
 	closeRuntime(t, parentRuntime)
 
-	cfg.Values["limits.context_tokens"] = config.Value{Value: 12000, Source: "test"}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 18000, Source: "test"}
 	provider := agenttest.NewScriptProvider(t,
 		agenttest.ToolTurn("read_file", `{"path":"large.txt"}`),
-		agenttest.TextTurn(layeredSummary),
-		agenttest.TextTurn(layeredSummary),
+		agenttest.TextTurn(contextModeSummary),
 		agenttest.TextTurn("child verified"),
 	)
 	runtime := openContextRuntime(t, ctx, cfg, namedProvider{provider}, core.Options{Profile: core.ProfileHeadless})
@@ -528,16 +594,20 @@ func TestChildCompactionKeepsItsProjectionPrivate(t *testing.T) {
 	if err != nil || !private.Projection.Matches(checkpoint.Agent.Transcript) {
 		t.Fatalf("child projection does not cover its own transcript: %+v %v", private.Projection, err)
 	}
+	childScope := summarizer.ContextScope{Workspace: cfg.Paths.Workspace, SessionID: parent.SessionID, PrivateRunID: child.ID}
+	childManifest, err := runtime.Service.ContextArchive.GetManifest(ctx, childScope)
+	if err != nil || childManifest.Boundary.PrefixCount == 0 {
+		t.Fatalf("child has no private Context Mode manifest: %+v %v", childManifest, err)
+	}
 	requests := provider.Requests()
-	if len(requests) != 4 || !strings.HasPrefix(requests[1].Options.SessionID, "compaction-") ||
-		requests[1].Options.SessionID != requests[2].Options.SessionID ||
+	if len(requests) != 3 || !strings.HasPrefix(requests[1].Options.SessionID, "compaction-") ||
 		requests[1].Options.SessionID == requests[0].Options.SessionID {
 		t.Fatalf("child did not use an isolated compaction thread: %+v", requests)
 	}
-	last := requests[3].Context.Messages
-	if len(last) != 3 || !strings.Contains(last[0].Content[0].Text, "root handoff fact") ||
-		!strings.Contains(last[1].Content[0].Text, layeredSummary) || last[2].Content[0].Text != "inspect child file" {
-		t.Fatal("child lost its task, shared notes or compacted evidence")
+	last := requests[2].Context.Messages
+	if len(last) != 2 || !strings.Contains(last[0].Content[0].Text, "root handoff fact") ||
+		!strings.Contains(last[0].Content[0].Text, contextModeSummary) || last[1].Content[0].Text != "inspect child file" {
+		t.Fatalf("child lost its task, shared notes or compacted evidence: %+v", last)
 	}
 }
 
@@ -644,12 +714,13 @@ func TestLegacySessionHeadUsesCheckpointCompletionOnReplay(t *testing.T) {
 	}
 }
 
-func TestAutomaticCompactionRetriesOversizedSummary(t *testing.T) {
+func TestAutomaticCompactionAcceptsSummaryOver5000Bytes(t *testing.T) {
 	ctx := context.Background()
-	verbose := strings.Repeat("verbose result to archive in the durable transcript. ", 3200)
-	oversized := layeredSummary + strings.Repeat("é", summarizer.MemoryTokens/2)
-	provider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(oversized), agenttest.TextTurn(layeredSummary))
+	verbose := strings.Repeat("verbose result to archive in the durable transcript. ", 2700)
+	oversized := contextModeSummary + "\n" + strings.Repeat("😀", 1300)
+	provider := agenttest.NewScriptProvider(t, agenttest.TextTurn(verbose), agenttest.TextTurn(oversized))
 	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
 	cfg.Values["model"] = config.Value{Value: "gpt-6-luna", Source: "test"}
 	runtime := openContextRuntime(t, ctx, cfg, namedProvider{provider}, core.Options{Profile: core.ProfileHeadless})
 	defer closeRuntime(t, runtime)
@@ -657,9 +728,14 @@ func TestAutomaticCompactionRetriesOversizedSummary(t *testing.T) {
 	if err != nil || result.Text != verbose {
 		t.Fatalf("main response changed: %v", err)
 	}
+	rootScope := summarizer.ContextScope{Workspace: cfg.Paths.Workspace, SessionID: result.SessionID}
+	manifest, err := runtime.Service.ContextArchive.GetManifest(ctx, rootScope)
+	if err != nil || manifest.Boundary.PrefixCount != 2 || !strings.Contains(manifest.Summary.Content(), strings.Repeat("😀", 1300)) {
+		t.Fatalf("summary over 5000 bytes was not published in manifest: coverage=%d err=%v", manifest.Boundary.PrefixCount, err)
+	}
 	memory, err := runtime.Service.SessionMemory.Read(ctx, result.SessionID)
-	if err != nil || memory.Projection.Count != 2 || memory.Markdown != layeredSummary+"\n" {
-		t.Fatalf("valid retry was not published: coverage=%d err=%v", memory.Projection.Count, err)
+	if err != nil || memory.Projection.Count != 2 || !strings.Contains(memory.Markdown, strings.Repeat("😀", 1300)) {
+		t.Fatalf("summary over 5000 bytes was not published in mirror: coverage=%d err=%v", memory.Projection.Count, err)
 	}
 	requests := provider.Requests()
 	for _, request := range requests {
@@ -667,8 +743,7 @@ func TestAutomaticCompactionRetriesOversizedSummary(t *testing.T) {
 			t.Fatalf("unexpected model %q", request.Model.ID)
 		}
 	}
-	if len(requests) != 3 || requests[1].Context.SystemPrompt == requests[2].Context.SystemPrompt ||
-		requests[1].Context.Messages[0].Content[0].Text != requests[2].Context.Messages[0].Content[0].Text {
-		t.Fatal("retry must tighten instructions and preserve the same evidence")
+	if len(requests) != 2 {
+		t.Fatalf("expected one summary request, got %d provider requests", len(requests))
 	}
 }

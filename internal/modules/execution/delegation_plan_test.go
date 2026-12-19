@@ -71,3 +71,23 @@ func TestDelegationScopesSerializeOverlappingWritesAndAllowReadPairs(t *testing.
 		t.Fatal("ready nodes were not emitted in stable, conflict-free order")
 	}
 }
+
+func TestValidateDelegationPlanRejectsContextReadGrant(t *testing.T) {
+	plan := DelegationPlan{
+		Decision: "delegate",
+		Reason:   "attempt privilege escalation",
+		Nodes: []DelegationNode{
+			{
+				ID:               "child-1",
+				Objective:        "Inspect root archive",
+				Deliverable:      "Summary",
+				Owner:            "child",
+				ReadScope:        []string{"internal"},
+				ContextReadGrant: &ContextReadRootGrant{MaxOrdinal: 10},
+			},
+		},
+	}
+	if err := ValidateDelegationPlan(plan, "/workspace"); err == nil {
+		t.Fatal("expected ValidateDelegationPlan to reject non-nil ContextReadGrant")
+	}
+}

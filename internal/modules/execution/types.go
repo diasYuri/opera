@@ -59,21 +59,22 @@ type Request struct {
 	// InteractiveQuestions is enabled only for a live chat with an answer channel.
 	InteractiveQuestions bool `json:"-"`
 
-	Management   bool
-	newRun       bool
-	Worker       bool
-	RuntimeMode  string
-	AgentProfile string
-	ParentID     string
-	ID           string
-	Prompt       string
-	ImagePaths   []string
-	ContinueFrom string
-	SessionID    string
-	Approve      string
-	Deny         string
-	childAttempt uint64
-	childOwner   string
+	Management       bool
+	newRun           bool
+	Worker           bool
+	RuntimeMode      string
+	AgentProfile     string
+	ParentID         string
+	ID               string
+	Prompt           string
+	ImagePaths       []string
+	ContinueFrom     string
+	SessionID        string
+	Approve          string
+	Deny             string
+	ContextReadGrant *ContextReadRootGrant `json:"-"`
+	childAttempt     uint64
+	childOwner       string
 }
 type Result struct {
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`

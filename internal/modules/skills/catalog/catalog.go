@@ -32,9 +32,25 @@ type Catalog struct {
 	// LegacyDigest is the digest before the built-in skill was included.
 	// It is set only for catalogs that can migrate earlier checkpoints.
 	LegacyDigest *string `json:"-"`
+
+	// LegacyDigests lists historical compatible catalog digests (for example
+	// pre-builtin catalogs and catalogs built with a previous bundled skill digest).
+	LegacyDigests []string `json:"-"`
 }
 
 func (c Catalog) JSON() ([]byte, error) { return json.Marshal(c) }
+
+func (c Catalog) MatchesLegacyDigest(generation string) bool {
+	if c.LegacyDigest != nil && generation == *c.LegacyDigest {
+		return true
+	}
+	for _, digest := range c.LegacyDigests {
+		if generation == digest {
+			return true
+		}
+	}
+	return false
+}
 
 func (c Catalog) Find(name string) (Skill, bool) {
 	for _, skill := range c.Skills {
