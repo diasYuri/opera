@@ -413,7 +413,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	var needsReview, pending bool
-	var rejected []string
+	var rejected, failed []string
 	allAccepted := true
 	for _, node := range plan.Nodes {
 		switch node.State {
@@ -433,7 +433,19 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			rejected = append(rejected, node.ID)
 			allAccepted = false
 		case "blocked":
-			return agent.CompletionAllow, fmt.Errorf("delegation assignment %q is %s; inspect its evidence before replanning", node.ID, node.State)
+			child, childErr := w.child(ctx, node.ChildID)
+			if childErr != nil {
+				return agent.CompletionAllow, fmt.Errorf("inspect blocked delegation child %q: %w", node.ID, childErr)
+			}
+			if child.Status != ChildFailed || child.ExplicitCancel {
+				return agent.CompletionAllow, fmt.Errorf("delegation assignment %q is %s; inspect its evidence before replanning", node.ID, node.State)
+			}
+			reason := strings.TrimSpace(node.Rejected)
+			if reason == "" {
+				reason = "child did not complete successfully"
+			}
+			failed = append(failed, node.ID+" ("+reason+")")
+			allAccepted = false
 		default:
 			if node.Owner == "parent" {
 				allAccepted = false
@@ -457,6 +469,18 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
 				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require replacement via subagent_plan", strings.Join(rejected, ", "))
+			}
+		}
+	}
+	if len(failed) > 0 {
+		text = fmt.Sprintf("Failed child assignments: %s. Inspect the terminal results with subagent_list or subagent_wait. Submit a complete revised subagent_plan with fresh node IDs, or take over with owner parent. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		if len(rejected) > 0 {
+			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
+		}
+		snapshot := a.Snapshot()
+		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
+			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
+				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and replanning", strings.Join(failed, ", "))
 			}
 		}
 	}
