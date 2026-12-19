@@ -5,7 +5,7 @@ typography:
   label:
     fontWeight: 700
 spacing:
-  content-inset: "4ch"
+  content-inset: "2ch"
 components:
   composer:
     width: "100%"
@@ -53,7 +53,7 @@ Authored messages use the available terminal width, reduced by the content inset
 
 ## Layout
 
-Use one column with a four-column content inset where space permits. The live content width is terminal width minus eight columns, clamped to at least one. The user message and composer span the terminal. Their prompts occupy the first two columns. Align response text, continuation lines, timing and footer text with the input text. Keep one blank row between authored blocks. At 16 rows or more, add one row of inner padding above and below user messages and the composer.
+Use one column with a two-column content inset where space permits. The live content width is terminal width minus four columns, clamped to at least one. The user message and composer span the terminal. Their prompts occupy the first two columns. Align response text, continuation lines, timing and footer text with the input text. Keep one blank row between authored blocks. At 16 rows or more, add one row of inner padding above and below user messages and the composer.
 
 Use the alternate screen for interactive chat and restore the prior terminal surface on exit. A compact header identifies Opera. The message viewport fills all rows between the header and the fixed composer region, including during streaming. Mouse wheel over history and PageUp/PageDown scroll only that viewport. Ctrl+End follows the latest output; new output preserves a reader’s position when scrolled up. Resize preserves the draft and navigation. On very small terminals, reduce history and auxiliary rows before hiding editable input.
 

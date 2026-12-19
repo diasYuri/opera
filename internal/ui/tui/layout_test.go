@@ -488,11 +488,11 @@ func TestQuietChatLayout(t *testing.T) {
 			t.Fatalf("row %d: got %q, want %q", row, got, want)
 		}
 	}
-	if !strings.HasPrefix(lines[22], "    gpt-6-luna medium ") || !strings.HasSuffix(strings.TrimSpace(lines[22]), "~12.4k / 128k tokens") ||
-		!strings.HasPrefix(lines[23], "    "+filepath.Join("~", "git", "opera")+" (main)") || !strings.HasSuffix(strings.TrimSpace(lines[23]), "/help shortcuts") || ansi.StringWidth(lines[22]) != ansi.StringWidth(lines[23]) {
+	if !strings.HasPrefix(lines[22], "  gpt-6-luna medium ") || !strings.HasSuffix(strings.TrimSpace(lines[22]), "~12.4k / 128k tokens") ||
+		!strings.HasPrefix(lines[23], "  "+filepath.Join("~", "git", "opera")+" (main)") || !strings.HasSuffix(strings.TrimSpace(lines[23]), "/help shortcuts") || ansi.StringWidth(lines[22]) != ansi.StringWidth(lines[23]) {
 		t.Fatalf("unexpected footer: %q", lines[22:])
 	}
-	if !strings.HasPrefix(lines[0], "    ◯ Opera") || strings.Contains(lines[0], "git") || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
+	if !strings.HasPrefix(lines[0], "  ◯ Opera") || strings.Contains(lines[0], "git") || !strings.Contains(lines[0], "v1.2.3") || !strings.HasPrefix(lines[8], "  Worked for ") || strings.Contains(view, "Completed") || strings.ContainsAny(view, "─\x1b") {
 		t.Fatalf("unexpected idle view: %q", view)
 	}
 	next, _ = m.terminalUpdate(result)
@@ -509,7 +509,7 @@ func TestChatReadingWidthAndCompactLayout(t *testing.T) {
 	m.appendUser(strings.Repeat("界", 51), "You")
 	m.resize()
 	rows := strings.Split(m.renderConversation(), "\n")
-	if m.readingWidth() != 152 || len(rows) != 4 || ansi.StringWidth(rows[2]) != 160 {
+	if m.readingWidth() != 156 || len(rows) != 4 || ansi.StringWidth(rows[2]) != 160 {
 		t.Fatalf("wide user message: %q", rows)
 	}
 	m.composer.editor.SetValue("draft")
@@ -573,6 +573,10 @@ func TestFooterEstimatedAndExactUsage(t *testing.T) {
 		t.Fatalf("wide estimated footer: %q", got)
 	}
 	m.width = 42
+	if got := m.sessionLine(); !strings.Contains(got, "~12.4k tokens est.") || ansi.StringWidth(got) > m.contentWidth() {
+		t.Fatalf("medium estimated footer: %q", got)
+	}
+	m.width = 38
 	if got := m.sessionLine(); !strings.Contains(got, "~12.4k est.") || ansi.StringWidth(got) > m.contentWidth() {
 		t.Fatalf("narrow estimated footer: %q", got)
 	}

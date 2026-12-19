@@ -27,7 +27,7 @@ func TestSupervisionRendersBelowComposer(t *testing.T) {
 	m.resize()
 	view := ansi.Strip(m.View().Content)
 	want := "Subagents · 2 open"
-	todos, draft, agents := strings.Index(view, "● Todos (0/1)\n    └─ ○ Review"), strings.Index(view, "draft"), strings.Index(view, want)
+	todos, draft, agents := strings.Index(view, "● Todos (0/1)\n  └─ ○ Review"), strings.Index(view, "draft"), strings.Index(view, want)
 	if todos < 0 || draft <= todos || agents <= draft || strings.Index(view, "Esc") <= agents || !strings.Contains(view, "Awaiting review") || strings.Contains(view, "Evidence:") || strings.Contains(view, "finished") {
 		t.Fatalf("unexpected activity layout:\n%s", view)
 	}

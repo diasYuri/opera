@@ -77,7 +77,7 @@ func (m *model) refreshContext() {
 	m.applyThemePreference()
 }
 
-const contentInset = 4
+const contentInset = 2
 
 func (m model) contentWidth() int { return max(1, m.width-2*contentInset) }
 
