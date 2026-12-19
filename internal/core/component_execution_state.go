@@ -91,7 +91,8 @@ func baseExecutionService(keys compositionKeys, scope *component.Scope) (*execut
 	service := &execution.Service{
 		ReadApprovalFile: approvalfiles.Read, ResponseFormat: settings.opts.ResponseFormat,
 		Store: store, Records: records, Workspace: cfg.Paths.Workspace, MaxTokens: cfg.Int("limits.context_tokens"),
-		Provider: cfg.String("provider"), Model: cfg.String("model"), Mode: cfg.String("policy"),
+		ContextLimitDefault: cfg.Values["limits.context_tokens"].Source == "default",
+		Provider:            cfg.String("provider"), Model: cfg.String("model"), Mode: cfg.String("policy"),
 	}
 	if store, ok := records.(summarizer.Store); ok && !settings.opts.Management {
 		service.SessionMemory = &summarizer.Memory{Store: store, File: contextfiles.SessionContext{Data: cfg.Paths.Data, Workspace: cfg.Paths.Workspace}}

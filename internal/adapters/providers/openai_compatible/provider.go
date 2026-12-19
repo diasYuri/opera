@@ -55,7 +55,16 @@ func (p compatibleProvider) Models(ctx context.Context) ([]ai.Model, error) {
 	}
 	var body struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID                  string `json:"id"`
+			ContextLength       int64  `json:"context_length"`
+			ContextWindow       int64  `json:"context_window"`
+			MaxContextLength    int64  `json:"max_context_length"`
+			MaxCompletionTokens int64  `json:"max_completion_tokens"`
+			MaxOutputTokens     int64  `json:"max_output_tokens"`
+			TopProvider         *struct {
+				ContextLength       int64 `json:"context_length"`
+				MaxCompletionTokens int64 `json:"max_completion_tokens"`
+			} `json:"top_provider"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&body); err != nil {
@@ -70,9 +79,54 @@ func (p compatibleProvider) Models(ctx context.Context) ([]ai.Model, error) {
 		if id == "" || len(id) > 256 || strings.ContainsAny(id, "\x00\r\n\x1b") {
 			continue
 		}
-		models = append(models, ai.Model{ID: id, API: "openai-completions", Provider: ai.ProviderID(p.id), BaseURL: p.baseURL, Input: []ai.InputKind{ai.InputText}})
+		ctxWindow := firstPositiveInt64(item.ContextWindow, item.ContextLength, item.MaxContextLength)
+		maxOut := firstPositiveInt64(item.MaxCompletionTokens, item.MaxOutputTokens)
+		if item.TopProvider != nil {
+			if ctxWindow <= 0 {
+				ctxWindow = item.TopProvider.ContextLength
+			}
+			if maxOut <= 0 {
+				maxOut = item.TopProvider.MaxCompletionTokens
+			}
+		}
+		if ctxWindow <= 0 || maxOut <= 0 {
+			if known := providercatalog.LookupKnownModel(p.id, id); known.ContextWindow > 0 {
+				if ctxWindow <= 0 {
+					ctxWindow = known.ContextWindow
+				}
+				if maxOut <= 0 {
+					maxOut = known.MaxTokens
+				}
+			}
+		}
+		models = append(models, ai.Model{
+			ID:            id,
+			API:           "openai-completions",
+			Provider:      ai.ProviderID(p.id),
+			BaseURL:       p.baseURL,
+			Input:         []ai.InputKind{ai.InputText},
+			ContextWindow: ctxWindow,
+			MaxTokens:     maxOut,
+		})
 	}
 	return models, nil
+}
+
+func (p compatibleProvider) DiscoverModelMetadata(ctx context.Context, modelID string) (ai.Model, bool) {
+	listed, err := p.Models(ctx)
+	if err != nil {
+		return ai.Model{}, false
+	}
+	return providercatalog.MatchDiscoveredModel(listed, modelID)
+}
+
+func firstPositiveInt64(values ...int64) int64 {
+	for _, v := range values {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 // NamedEntry creates a vendor-specific catalog entry backed by Y's public

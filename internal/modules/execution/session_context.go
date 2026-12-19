@@ -184,14 +184,14 @@ func (o contextObservation) clone() contextObservation {
 	return cp
 }
 
-func (o contextObservation) measure(ctx context.Context, messages []ai.Message, model ai.Model, limit int) (providers.StreamRequest, summarizer.Window, error) {
+func (o contextObservation) measure(ctx context.Context, messages []ai.Message, model ai.Model, limit int64) (providers.StreamRequest, summarizer.Window, error) {
 	request := o.request
 	outgoing, err := o.hydrate(ctx, messages)
 	if err != nil {
 		return request, summarizer.Window{}, err
 	}
 	request.Context.Messages = outgoing
-	return request, summarizer.Measure(request, model, int64(limit)), nil
+	return request, summarizer.Measure(request, model, limit), nil
 }
 
 func (o contextObservation) measureHydrated(
@@ -199,7 +199,7 @@ func (o contextObservation) measureHydrated(
 	messages []ai.Message,
 	classCtx summarizer.ClassificationContext,
 	model ai.Model,
-	limit int,
+	limit int64,
 	counter summarizer.Counter,
 	policy summarizer.BudgetPolicy,
 	projectedOverhead int64,
@@ -218,7 +218,7 @@ func (o contextObservation) measureHydrated(
 	measurement, err := MeasureHydratedRequest(MeasureHydratedInput{
 		Request:            request,
 		Model:              model,
-		ConfiguredLimit:    int64(limit),
+		ConfiguredLimit:    limit,
 		Classification:     outClassCtx,
 		Counter:            counter,
 		Policy:             policy,
@@ -243,7 +243,7 @@ func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamR
 			return err
 		}
 		request.Context.Messages = messages
-		window := summarizer.Measure(*request, s.ModelInfo, int64(s.MaxTokens))
+		window := summarizer.Measure(*request, s.ModelInfo, s.effectiveConfiguredLimit(s.ModelInfo))
 		reportContextUsage(ctx, window)
 		s.setRunHeadroom(request.Options.RunID, max(0, window.InputLimit-window.InputTokens))
 		return s.reserveContext(ctx, request, window)
@@ -291,6 +291,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 	if modelSpec.ID == "" {
 		modelSpec = request.Model
 	}
+	configuredLimit := s.effectiveConfiguredLimit(modelSpec)
 	counter := summarizer.NewLocalCounter(modelSpec.ID, policy)
 
 	notesLedger, err := s.loadEffectiveNoteLedger(ctx, owner.SessionID)
@@ -319,7 +320,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			if isLegacyCompactedTranscript(durable, sharedMem) || (canPublishContext(sharedMem.HeadRun, run, metadata.ContinuedFrom) && sharedMem.Coverage(durable).Count > 0) {
 				legacyMsgs := append(contextMessages(durable, sharedMem), hookResources...)
 				outgoing, meas, measErr := observation.measureHydrated(
-					ctx, legacyMsgs, classCtx, modelSpec, s.MaxTokens, counter, policy, 0, 0, false, false,
+					ctx, legacyMsgs, classCtx, modelSpec, configuredLimit, counter, policy, 0, 0, false, false,
 				)
 				if measErr != nil {
 					return measErr
@@ -347,7 +348,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			summarizer.ModeFull, applyPrefixCut, readToolAllowed, scopeLabel, counter,
 		)
 		outgoing, meas, err := observation.measureHydrated(
-			ctx, projected, classCtx, modelSpec, s.MaxTokens, counter, policy, stats.Tokens, 0, false, false,
+			ctx, projected, classCtx, modelSpec, configuredLimit, counter, policy, stats.Tokens, 0, false, false,
 		)
 		if err != nil {
 			return err
@@ -369,7 +370,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			Classification:     classCtx,
 			Counter:            counter,
 			Policy:             policy,
-			ContextTokens:      meas.Window.ContextTokens,
+			ContextTokens:      meas.Window.OperationalContextTokens(),
 			InputLimit:         meas.Window.InputLimit,
 			FixedOverhead:      fixedOverhead,
 			ProjectedOverhead:  stats.Tokens,
@@ -387,7 +388,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				summarizer.ModeFull, false, readToolAllowed, scopeLabel, counter,
 			)
 			widerOutgoing, widerMeas, widerErr := observation.measureHydrated(
-				ctx, widerProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, widerStats.Tokens, minOverhead, false, false,
+				ctx, widerProjected, classCtx, modelSpec, configuredLimit, counter, policy, widerStats.Tokens, minOverhead, false, false,
 			)
 			if widerErr != nil {
 				return widerErr
@@ -421,7 +422,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 					summarizer.ModeFull, true, readToolAllowed, scopeLabel, counter,
 				)
 				partialOutgoing, partialMeas, partialErr := observation.measureHydrated(
-					ctx, partialProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, partialStats.Tokens, minOverhead, false, false,
+					ctx, partialProjected, classCtx, modelSpec, configuredLimit, counter, policy, partialStats.Tokens, minOverhead, false, false,
 				)
 				if partialErr != nil {
 					return partialErr
@@ -443,7 +444,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 					shedMode, applyPrefixCut, readToolAllowed, scopeLabel, counter,
 				)
 				shedOutgoing, shedMeas, shedErr := observation.measureHydrated(
-					ctx, shedProjected, classCtx, modelSpec, s.MaxTokens, counter, policy, shedStats.Tokens, minOverhead, false, false,
+					ctx, shedProjected, classCtx, modelSpec, configuredLimit, counter, policy, shedStats.Tokens, minOverhead, false, false,
 				)
 				if shedErr != nil {
 					return shedErr
@@ -490,7 +491,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			Classification:     classCtx,
 			Counter:            counter,
 			Policy:             policy,
-			ContextTokens:      meas.Window.ContextTokens,
+			ContextTokens:      meas.Window.OperationalContextTokens(),
 			InputLimit:         meas.Window.InputLimit,
 			FixedOverhead:      fixedOverhead,
 			ProjectedOverhead:  minOverhead,
@@ -556,7 +557,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				targetScope:       privateScope,
 				headRun:           run,
 				classCtx:          classCtx,
-				contextTokens:     meas.Window.ContextTokens,
+				contextTokens:     meas.Window.OperationalContextTokens(),
 				inputLimit:        meas.Window.InputLimit,
 				fixedOverhead:     fixedOverhead,
 				projectedOverhead: minOverhead,
@@ -668,7 +669,7 @@ func (s *Service) scheduleBackgroundObservation(
 			targetScope:       privateScope,
 			headRun:           run,
 			classCtx:          classCtx,
-			contextTokens:     window.ContextTokens,
+			contextTokens:     window.OperationalContextTokens(),
 			inputLimit:        window.InputLimit,
 			fixedOverhead:     fixedOverhead,
 			projectedOverhead: projectedOverhead,
@@ -739,7 +740,7 @@ func (s *Service) prepareLegacyContext(ctx context.Context, request *providers.S
 			return err
 		}
 		messages := withSharedContext(contextMessages(raw, memory), extra)
-		outgoing, window, err := observation.measure(ctx, messages, s.ModelInfo, s.MaxTokens)
+		outgoing, window, err := observation.measure(ctx, messages, s.ModelInfo, s.effectiveConfiguredLimit(s.ModelInfo))
 		if err != nil {
 			return err
 		}
@@ -985,7 +986,7 @@ func (s *Service) finishContext(ctx context.Context, run string, metadata Metada
 		modelSpec = snapshotObs.request.Model
 	}
 	counter := summarizer.NewLocalCounter(modelSpec.ID, policy)
-	window := summarizer.MeasureWithPolicy(snapshotObs.request, modelSpec, int64(s.MaxTokens), counter, policy)
+	window := summarizer.MeasureWithPolicy(snapshotObs.request, modelSpec, s.effectiveConfiguredLimit(modelSpec), counter, policy)
 	var notesRev uint64
 	if ledger, err := s.loadEffectiveNoteLedger(ctx, metadata.SessionID); err == nil && ledger != nil {
 		notesRev = ledger.Revision
@@ -1064,13 +1065,14 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 	}
 	activeNotes := notesLedger.ActiveNotes(0, 0, counter)
 
+	configuredLimit := s.effectiveConfiguredLimit(modelSpec)
 	applyCut := observation.readToolAllowed && activeManifest != nil && activeManifest.Boundary.PrefixCount > 0
 	projected, stats := assembleProjectedMessages(
 		raw, nil, activeManifest, activeEntries, activeNotes, nil,
 		summarizer.ModeFull, applyCut, observation.readToolAllowed, scopeLabel, counter,
 	)
 	outgoing, meas, err := observation.measureHydrated(
-		ctx, projected, classCtx, modelSpec, s.MaxTokens, counter, policy, stats.Tokens, 0, true, false,
+		ctx, projected, classCtx, modelSpec, configuredLimit, counter, policy, stats.Tokens, 0, true, false,
 	)
 	if err != nil {
 		return err
@@ -1086,7 +1088,7 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 		Classification:     classCtx,
 		Counter:            counter,
 		Policy:             policy,
-		ContextTokens:      meas.Window.ContextTokens,
+		ContextTokens:      meas.Window.OperationalContextTokens(),
 		InputLimit:         meas.Window.InputLimit,
 		FixedOverhead:      fixedOverhead,
 		ProjectedOverhead:  stats.Tokens,
@@ -1137,7 +1139,7 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 		targetScope:       rootScope,
 		headRun:           run,
 		classCtx:          classCtx,
-		contextTokens:     meas.Window.ContextTokens,
+		contextTokens:     meas.Window.OperationalContextTokens(),
 		inputLimit:        meas.Window.InputLimit,
 		fixedOverhead:     fixedOverhead,
 		projectedOverhead: stats.Tokens,
@@ -1198,7 +1200,7 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 			summarizer.ModeFull, observation.readToolAllowed, observation.readToolAllowed, "root_shared", counter,
 		)
 		if _, compactedMeas, measErr := observation.measureHydrated(
-			ctx, compactedMsgs, classCtx, modelSpec, s.MaxTokens, counter, policy, compactedStats.Tokens, 0, true, false,
+			ctx, compactedMsgs, classCtx, modelSpec, configuredLimit, counter, policy, compactedStats.Tokens, 0, true, false,
 		); measErr == nil {
 			reportContextUsageValue(ctx, compactedMeas.Usage)
 		}
@@ -1220,7 +1222,8 @@ func (s *Service) settleLegacyContext(ctx context.Context, key backstageKey, run
 	if local.Base == shared.ContentID() && local.Coverage(raw).Count > shared.Coverage(raw).Count {
 		effective.Markdown, effective.Projection, effective.Rewritten = local.Markdown, local.Projection, local.Rewritten
 	}
-	_, window, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, s.MaxTokens)
+	configuredLimit := s.effectiveConfiguredLimit(s.ModelInfo)
+	_, window, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, configuredLimit)
 	if err != nil {
 		return err
 	}
@@ -1242,7 +1245,7 @@ func (s *Service) settleLegacyContext(ctx context.Context, key backstageKey, run
 	}
 	s.materializeContextDirect(ctx, session)
 	if summaryErr == nil && window.ShouldCompact() && ctx.Value(usageObserverKey{}) != nil {
-		if _, compacted, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, s.MaxTokens); err == nil {
+		if _, compacted, err := observation.measure(ctx, contextMessages(raw, effective), s.ModelInfo, configuredLimit); err == nil {
 			reportContextUsage(ctx, compacted)
 		}
 	}
@@ -1327,7 +1330,7 @@ func (s *Service) summarize(ctx context.Context, run, session, prior string, mes
 	request := providers.StreamRequest{Model: model, Options: providers.StreamOptions{
 		RunID: run, SessionID: fmt.Sprintf("compaction-%x", sha256.Sum256([]byte(s.Workspace+"\x00"+session))), TurnID: "compaction", MaxTokens: 4096,
 	}}
-	window := summarizer.Measure(request, spec, int64(s.MaxTokens))
+	window := summarizer.Measure(request, spec, s.effectiveConfiguredLimit(spec))
 	request.Options.MaxTokens = min(window.OutputTokens, 1400, max(64, window.InputLimit/4))
 	return summarizer.Consolidate(ctx, limitedSummarizer{service: s, id: run, base: s.Summarizer}, request, window.InputLimit, strings.TrimSpace(prior), messages)
 }

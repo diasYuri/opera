@@ -3,13 +3,52 @@ package core
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
+	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/component"
 	"github.com/diasYuri/y/pkg/providers"
 	yruntime "github.com/diasYuri/y/pkg/runtime"
 )
+
+const modelDiscoveryTimeout = 2 * time.Second
+
+func unwrapProvider(provider providers.Provider) providers.Provider {
+	for provider != nil {
+		unwrapper, ok := provider.(interface{ Unwrap() providers.Provider })
+		if !ok {
+			break
+		}
+		next := unwrapper.Unwrap()
+		if next == nil || next == provider {
+			break
+		}
+		provider = next
+	}
+	return provider
+}
+
+func resolveModelInfo(ctx context.Context, catalog *providercatalog.Catalog, provider providers.Provider, providerID, modelID string) ai.Model {
+	model := catalog.KnownModel(providerID, modelID)
+	if model.ContextWindow <= 0 && provider != nil && modelID != "" {
+		if discoverer, ok := unwrapProvider(provider).(providercatalog.ModelMetadataDiscoverer); ok {
+			discoverCtx, cancel := context.WithTimeout(ctx, modelDiscoveryTimeout)
+			defer cancel()
+			if discovered, found := discoverer.DiscoverModelMetadata(discoverCtx, modelID); found {
+				model = discovered
+			}
+		}
+	}
+	if model.ID == "" && modelID != "" {
+		model.ID = modelID
+	}
+	if model.Provider == "" && providerID != "" {
+		model.Provider = ai.ProviderID(providerID)
+	}
+	return model
+}
 
 func applicationDefinition(keys compositionKeys) component.Definition {
 	return componentDefinition("application", "execute", []component.ServiceRef{component.Reference(keys.service)}, []component.ServiceRef{component.Reference(keys.settings), component.Reference(keys.state), component.Reference(keys.runner), component.Reference(yruntime.ProviderKey), component.Reference(keys.extensions)}, func(ctx context.Context, scope *component.Scope) error {
@@ -56,7 +95,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
 		service.PreContextReadGenerationSource = extensions.PreContextReadGeneration
 		if !opts.Management {
-			service.ModelInfo = opts.ProviderCatalog.KnownModel(cfg.String("provider"), cfg.String("model"))
+			service.ModelInfo = resolveModelInfo(ctx, opts.ProviderCatalog, visionProvider, cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}
 		}
 		if err := scope.Track(service.Close); err != nil {

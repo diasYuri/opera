@@ -815,11 +815,7 @@ func (s *Service) buildCompactionRequest(obs ContextObservation) (providers.Stre
 			MaxTokens: 4096,
 		},
 	}
-	maxTokens := obs.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = s.MaxTokens
-	}
-	window := summarizer.Measure(request, spec, int64(maxTokens))
+	window := summarizer.Measure(request, spec, s.configuredLimitFor(spec, obs.MaxTokens))
 	return request, window
 }
 

@@ -96,6 +96,14 @@ type Provider struct {
 	Prices   []Price
 }
 
+// Unwrap returns the underlying provider wrapped for usage accounting.
+func (p *Provider) Unwrap() providers.Provider {
+	if p == nil {
+		return nil
+	}
+	return p.Provider
+}
+
 func (p *Provider) Stream(ctx context.Context, req providers.StreamRequest) (providers.EventStream, error) {
 	identity, err := p.Identity(ctx, req.Options.RunID)
 	if err != nil {

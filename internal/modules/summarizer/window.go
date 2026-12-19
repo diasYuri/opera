@@ -8,16 +8,27 @@ import (
 // Window measures the outgoing input, including instructions, tools, and media.
 // InputTokens is estimated unless Counter.Exact is true.
 type Window struct {
-	InputTokens      int64
-	ContextTokens    int64
-	InputLimit       int64
-	OutputTokens     int64
-	ThresholdTokens  int64
-	TailTargetTokens int64
-	OverheadTokens   int64 // SystemPrompt + Tools + notices + pinned request
-	Counter          CounterSpec
-	Estimated        bool
-	UnknownWindow    bool
+	InputTokens       int64
+	ContextTokens     int64
+	OperationalTokens int64
+	InputLimit        int64
+	OutputTokens      int64
+	ThresholdTokens   int64
+	TailTargetTokens  int64
+	OverheadTokens    int64 // SystemPrompt + Tools + notices + pinned request
+	Counter           CounterSpec
+	Estimated         bool
+	UnknownWindow     bool
+}
+
+// OperationalContextTokens returns the operational context window used for
+// preventive compaction and dynamic tail sizing (min(configured, model window)
+// when explicitly capped, or ContextTokens otherwise).
+func (w Window) OperationalContextTokens() int64 {
+	if w.OperationalTokens > 0 {
+		return w.OperationalTokens
+	}
+	return w.ContextTokens
 }
 
 const legacyEstimateMethod = "y_providers_estimate"
@@ -27,30 +38,49 @@ const legacyEstimateMethod = "y_providers_estimate"
 func Measure(request providers.StreamRequest, model ai.Model, configured int64) Window {
 	output := request.Options.MaxTokens
 	if model.MaxTokens > 0 {
-		output = min(output, model.MaxTokens)
+		if output <= 0 {
+			output = model.MaxTokens
+		} else {
+			output = min(output, model.MaxTokens)
+		}
+	}
+	if output < 0 {
+		output = 0
 	}
 	unknownWindow := model.ContextWindow <= 0
 	window := model.ContextWindow
 	limit := configured
 	if window > 0 {
 		// Keep an output allowance even for models with small windows.
-		output = min(output, max(1, window/4))
-		limit = min(limit, window-output)
+		if output > 0 {
+			output = min(output, max(1, window/4))
+		}
+		modelLimit := max(1, window-output)
+		if limit > 0 {
+			limit = min(limit, modelLimit)
+		} else {
+			limit = modelLimit
+		}
 	} else {
 		window = configured
+	}
+	effectiveWindow := window
+	if configured > 0 && window > 0 {
+		effectiveWindow = min(configured, window)
 	}
 	overhead := providers.EstimateTokens(ai.Context{
 		SystemPrompt: request.Context.SystemPrompt,
 		Tools:        request.Context.Tools,
 	})
 	return Window{
-		InputTokens:      providers.EstimateTokens(request.Context),
-		ContextTokens:    window,
-		InputLimit:       limit,
-		OutputTokens:     output,
-		ThresholdTokens:  (3*min(configured, window) + 4) / 5,
-		TailTargetTokens: DefaultBudgetPolicy().EffectiveTailTarget(window),
-		OverheadTokens:   overhead,
+		InputTokens:       providers.EstimateTokens(request.Context),
+		ContextTokens:     window,
+		OperationalTokens: effectiveWindow,
+		InputLimit:        limit,
+		OutputTokens:      output,
+		ThresholdTokens:   (3*effectiveWindow + 4) / 5,
+		TailTargetTokens:  DefaultBudgetPolicy().EffectiveTailTarget(effectiveWindow),
+		OverheadTokens:    overhead,
 		Counter: CounterSpec{
 			Method:  legacyEstimateMethod,
 			Version: "v1",
@@ -143,16 +173,17 @@ func measureDetailed(request providers.StreamRequest, model ai.Model, configured
 	}
 
 	return Window{
-		InputTokens:      baseOverhead + msgTokens,
-		ContextTokens:    window,
-		InputLimit:       limit,
-		OutputTokens:     output,
-		ThresholdTokens:  threshold,
-		TailTargetTokens: policy.EffectiveTailTarget(window),
-		OverheadTokens:   overhead,
-		Counter:          spec,
-		Estimated:        !spec.Exact || unknownWindow,
-		UnknownWindow:    unknownWindow,
+		InputTokens:       baseOverhead + msgTokens,
+		ContextTokens:     window,
+		OperationalTokens: effectiveWindow,
+		InputLimit:        limit,
+		OutputTokens:      output,
+		ThresholdTokens:   threshold,
+		TailTargetTokens:  policy.EffectiveTailTarget(effectiveWindow),
+		OverheadTokens:    overhead,
+		Counter:           spec,
+		Estimated:         !spec.Exact || unknownWindow,
+		UnknownWindow:     unknownWindow,
 	}
 }
 

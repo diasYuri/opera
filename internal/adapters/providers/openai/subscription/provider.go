@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync"
 
+	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/openai"
@@ -56,9 +57,12 @@ func (p *Provider) Models(ctx context.Context) ([]ai.Model, error) {
 	}
 	var catalog struct {
 		Models *[]struct {
-			Slug        string `json:"slug"`
-			DisplayName string `json:"display_name"`
-			Visibility  string `json:"visibility"`
+			Slug             string `json:"slug"`
+			DisplayName      string `json:"display_name"`
+			Visibility       string `json:"visibility"`
+			ContextWindow    int64  `json:"context_window"`
+			MaxContextLength int64  `json:"max_context_length"`
+			MaxOutputTokens  int64  `json:"max_output_tokens"`
 		} `json:"models"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&catalog) != nil || catalog.Models == nil {
@@ -67,10 +71,44 @@ func (p *Provider) Models(ctx context.Context) ([]ai.Model, error) {
 	models := []ai.Model{}
 	for _, m := range *catalog.Models {
 		if m.Visibility == "list" && m.Slug != "" {
-			models = append(models, ai.Model{ID: m.Slug, Name: m.DisplayName, Provider: ProviderID, API: "openai-responses", BaseURL: resource, Reasoning: p.Capabilities(m.Slug).Reasoning, Input: []ai.InputKind{ai.InputText, ai.InputImage}, Capabilities: ai.ModelCapabilities{StructuredOutput: p.Capabilities(m.Slug).StructuredOutput}})
+			ctxWindow := m.ContextWindow
+			if ctxWindow <= 0 {
+				ctxWindow = m.MaxContextLength
+			}
+			maxOut := m.MaxOutputTokens
+			if ctxWindow <= 0 || maxOut <= 0 {
+				if known := providercatalog.LookupKnownModel(ProviderID, m.Slug); known.ContextWindow > 0 {
+					if ctxWindow <= 0 {
+						ctxWindow = known.ContextWindow
+					}
+					if maxOut <= 0 {
+						maxOut = known.MaxTokens
+					}
+				}
+			}
+			models = append(models, ai.Model{
+				ID:            m.Slug,
+				Name:          m.DisplayName,
+				Provider:      ProviderID,
+				API:           "openai-responses",
+				BaseURL:       resource,
+				ContextWindow: ctxWindow,
+				MaxTokens:     maxOut,
+				Reasoning:     p.Capabilities(m.Slug).Reasoning,
+				Input:         []ai.InputKind{ai.InputText, ai.InputImage},
+				Capabilities:  ai.ModelCapabilities{StructuredOutput: p.Capabilities(m.Slug).StructuredOutput},
+			})
 		}
 	}
 	return models, nil
+}
+
+func (p *Provider) DiscoverModelMetadata(ctx context.Context, modelID string) (ai.Model, bool) {
+	listed, err := p.Models(ctx)
+	if err != nil {
+		return ai.Model{}, false
+	}
+	return providercatalog.MatchDiscoveredModel(listed, modelID)
 }
 
 func (p *Provider) Stream(ctx context.Context, req providers.StreamRequest) (providers.EventStream, error) {

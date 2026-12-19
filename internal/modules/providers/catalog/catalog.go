@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/diasYuri/opera/internal/modules/configuration"
@@ -85,18 +86,49 @@ type Entry struct {
 
 type Catalog struct{ entries map[string]Entry }
 
-// KnownModel returns build-time or configured metadata without discovery I/O.
+// ModelMetadataDiscoverer is an optional interface implemented by providers
+// whose live API exposes model metadata (such as context window limits) for
+// models not covered by static or curated tables.
+type ModelMetadataDiscoverer interface {
+	DiscoverModelMetadata(ctx context.Context, modelID string) (ai.Model, bool)
+}
+
+// MatchDiscoveredModel finds modelID in a provider-listed slice when the entry
+// carries a positive ContextWindow.
+func MatchDiscoveredModel(listed []ai.Model, modelID string) (ai.Model, bool) {
+	want := strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if want == "" {
+		return ai.Model{}, false
+	}
+	for _, candidate := range listed {
+		candID := strings.TrimPrefix(strings.TrimSpace(candidate.ID), "models/")
+		if candID == want && candidate.ContextWindow > 0 {
+			return candidate, true
+		}
+	}
+	return ai.Model{}, false
+}
+
+// KnownModel returns build-time, configured, or curated metadata without discovery I/O.
 func (c *Catalog) KnownModel(provider, id string) ai.Model {
 	if c != nil {
 		if list := c.entries[provider].KnownModels; list != nil {
 			for _, model := range list() {
 				if model.ID == id {
+					if model.ContextWindow <= 0 {
+						if fallback := LookupKnownModel(provider, id); fallback.ContextWindow > 0 {
+							model.ContextWindow = fallback.ContextWindow
+							if model.MaxTokens <= 0 {
+								model.MaxTokens = fallback.MaxTokens
+							}
+						}
+					}
 					return model
 				}
 			}
 		}
 	}
-	return ai.Model{}
+	return LookupKnownModel(provider, id)
 }
 
 func (c *Catalog) Authenticator(provider string) Authenticator {

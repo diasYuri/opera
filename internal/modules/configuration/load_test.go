@@ -35,6 +35,7 @@ func TestPrecedenceAndProvenance(t *testing.T) {
 		"provider": {Value: "openai", Source: "user"}, "model": {Value: "flag", Source: "flag"},
 		"policy": {Value: "read-only", Source: "project"}, "ui.no_motion": {Value: false, Source: "environment"},
 		"agents.max_concurrent": {Value: 4, Source: "default"},
+		"limits.context_tokens": {Value: 256000, Source: "default"},
 	} {
 		if got := cfg.Values[key]; got != want {
 			t.Errorf("%s: got %#v, want %#v", key, got, want)

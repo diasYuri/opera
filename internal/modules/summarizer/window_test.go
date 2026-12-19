@@ -115,3 +115,43 @@ func TestMeasureHydratedCountsEveryLayerOnce(t *testing.T) {
 		t.Fatalf("expected hydrated request to fit within limit: %+v", w)
 	}
 }
+
+func TestOperationalWindowAndTailTargetClamping(t *testing.T) {
+	policy := DefaultBudgetPolicy()
+	req := providers.StreamRequest{
+		Options: providers.StreamOptions{MaxTokens: 4096},
+		Context: ai.Context{
+			Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "hello"}}}},
+		},
+	}
+
+	// 400k model explicitly capped at 64k -> operational window is 64k, tail target is 20k (not 40k).
+	capped := MeasureWithPolicy(req, ai.Model{ID: "gpt-5", ContextWindow: 400_000, MaxTokens: 128_000}, 64_000, nil, policy)
+	if capped.ContextTokens != 400_000 {
+		t.Fatalf("ContextTokens = %d, want 400000", capped.ContextTokens)
+	}
+	if capped.OperationalContextTokens() != 64_000 {
+		t.Fatalf("OperationalContextTokens() = %d, want 64000", capped.OperationalContextTokens())
+	}
+	if capped.TailTargetTokens != 20_000 {
+		t.Fatalf("TailTargetTokens = %d, want 20000 for 64k operational cap", capped.TailTargetTokens)
+	}
+
+	// 400k model with configured=0 (default limit delegates to real model window) -> operational window is 400k.
+	uncapped := MeasureWithPolicy(req, ai.Model{ID: "gpt-5", ContextWindow: 400_000, MaxTokens: 128_000}, 0, nil, policy)
+	if uncapped.ContextTokens != 400_000 || uncapped.OperationalContextTokens() != 400_000 {
+		t.Fatalf("expected 400k uncapped model window, got %+v", uncapped)
+	}
+	if uncapped.ThresholdTokens != 240_000 || uncapped.TailTargetTokens != 40_000 {
+		t.Fatalf("unexpected 400k policy targets: %+v", uncapped)
+	}
+	if uncapped.UnknownWindow {
+		t.Fatalf("known 400k model should not be marked UnknownWindow: %+v", uncapped)
+	}
+
+	// Unknown model with 256k fallback -> operational window is 256k, UnknownWindow=true.
+	unknown := MeasureWithPolicy(req, ai.Model{ID: "custom-unknown"}, 256_000, nil, policy)
+	if unknown.ContextTokens != 256_000 || unknown.OperationalContextTokens() != 256_000 || !unknown.UnknownWindow {
+		t.Fatalf("unexpected 256k fallback measurement: %+v", unknown)
+	}
+}

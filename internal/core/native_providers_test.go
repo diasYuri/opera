@@ -28,6 +28,10 @@ func TestNativeProviderFixturesUseOperaToolsAndAccounting(t *testing.T) {
 				if provider == "google" && r.Header.Get("X-Goog-Api-Key") != "fixture-key" {
 					t.Error("credential injection missing")
 				}
+				if r.Method == http.MethodGet {
+					http.NotFound(w, r)
+					return
+				}
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)

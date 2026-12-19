@@ -159,7 +159,7 @@ only. The `thinking` setting controls the model's reasoning level.
 | --- | --- | --- |
 | `agents.max_concurrent` | 4 | 1–32 children at once; bounded shared capacity |
 | `agents.max_depth` | 1 | 0–8; zero disables delegation |
-| `limits.context_tokens` | 64000 | 1024–2000000; application budget, capped by model context minus reserved output |
+| `limits.context_tokens` | 256000 | 1024–2000000; fallback budget when a model's context window is unknown, or explicit cap when configured by the user |
 | `limits.output_bytes` | 1048576 | 1024–67108864; per-tool stdout/stderr/result budget |
 | `limits.attachment_bytes` | 10485760 | 1024–104857600; per-attachment size, also subject to provider limits |
 | `limits.process_timeout` | `2m` | Positive Go duration, at most 24 hours |
@@ -167,7 +167,25 @@ only. The `thinking` setting controls the model's reasoning level.
 
 In interactive chat, `user_question` waits for your answer until you cancel or the run ends. The process timeout still applies to other tools and to questions without an interactive chat. Resuming an aborted question records the missing answer as a failure. Other uncertain effects still require reconciliation.
 
-For Context Mode, the preventive compaction trigger is 60% of the smaller of `limits.context_tokens` and the known model context window (38,400 on the default 64,000 budget). It is distinct from both the input limit (window minus reserved output) and the estimated protected tail target of `max(20,000, 10% of operational context window)` (for example, 20,000 on 64k–200k windows, 40,000 on 400k, and 100,000 on 1M). Disposable digest-verified segment cache files live separately under `$OPERA_DATA_DIR/cache/context-segments` (`0700` dirs, `0600` files) and are reconstructed from durable storage on demand.
+For Context Mode, Opera resolves the model's real context window from provider metadata/discovery or its built-in model registry and falls back to the default `limits.context_tokens` (256,000) when the model window is unknown. Setting `limits.context_tokens` explicitly caps the operational window to `min(limits.context_tokens, model context window)`. The preventive compaction trigger is 60% of the operational window, distinct from both the input limit (operational window minus reserved output) and the estimated protected tail target of `max(20,000, 10% of operational context window)` (for example, 20,000 on 64k–200k windows, 25,600 on 256k, 40,000 on 400k, and 100,000 on 1M). Disposable digest-verified segment cache files live separately under `$OPERA_DATA_DIR/cache/context-segments` (`0700` dirs, `0600` files) and are reconstructed from durable storage on demand.
+
+The built-in registry was refreshed for releases from September 19 through
+December 19, 2026. It records limits by model ID and hosting service where those
+limits differ. For example, GPT-6.3 Astra has a 1,050,000-token API window and a
+272,000-token default Codex window. The Google API entries use the synchronous
+output limit. [OpenAI API](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+[Codex](https://learn.chatgpt.com/docs/models),
+[Gemini API](https://aistudio.google.com/docs/models).
+
+The registry uses the published API limits for
+[Anthropic](https://platform.claude.com/docs/en/models/overview),
+[DeepSeek](https://api-docs.deepseek.com/api/list-models/),
+[Mistral](https://docs.mistral.ai/resources/release-notes/2026-12-17-mistral-5-nano-and-flash-public-preview),
+[Qwen](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/text-generation-model),
+[xAI](https://docs.grok.com/developers/grok-4-7), and
+[Z.ai](https://docs.z.ai/guides/llm/glm-5.4). Hosted entries use the
+[Groq model list](https://console.groq.com/docs/models) and the
+[OpenRouter models API](https://openrouter.ai/api/v1/models).
 
 Limits are validated when loading configuration. F1 enforces process/tool timeout, filesystem output bounds, bounded run turns and an estimated context budget before provider calls. Responses default to at most 4096 output tokens. Attachment and child-agent limits become active with their later-phase capabilities. A requested context budget does not assert that a model
 supports that many tokens. Output truncation must be visible; tool metadata and

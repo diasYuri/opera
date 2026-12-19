@@ -59,6 +59,7 @@ type Service struct {
 	Guard                            *Guard
 	Workspace, Provider, Model, Mode string
 	MaxTokens                        int
+	ContextLimitDefault              bool
 	ContextPaths                     []string
 	ContextPathSource                ContextPathReader
 	LoadImages                       func(context.Context, []string) ([]ai.ContentBlock, error)
@@ -569,4 +570,28 @@ func (s *Service) clearRunHeadroom(runID string) {
 	s.headroomMu.Lock()
 	defer s.headroomMu.Unlock()
 	delete(s.runHeadroom, runID)
+}
+
+// effectiveConfiguredLimit returns the user-configured context cap, or 0 when
+// limits.context_tokens is still at its default and the model's real context
+// window is known (allowing the model's real window to govern without being
+// artificially capped by the fallback default).
+func (s *Service) effectiveConfiguredLimit(model ai.Model) int64 {
+	if s == nil {
+		return 0
+	}
+	return s.configuredLimitFor(model, s.MaxTokens)
+}
+
+func (s *Service) configuredLimitFor(model ai.Model, configured int) int64 {
+	if s != nil && s.ContextLimitDefault && model.ContextWindow > 0 && (configured <= 0 || configured == s.MaxTokens) {
+		return 0
+	}
+	if configured > 0 {
+		return int64(configured)
+	}
+	if s != nil {
+		return int64(s.MaxTokens)
+	}
+	return 0
 }

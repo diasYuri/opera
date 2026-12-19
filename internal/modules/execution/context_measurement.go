@@ -92,7 +92,7 @@ func MeasureHydratedRequest(input MeasureHydratedInput) (HydratedMeasurement, er
 		Classification:     input.Classification,
 		Counter:            counter,
 		Policy:             policy,
-		ContextTokens:      window.ContextTokens,
+		ContextTokens:      window.OperationalContextTokens(),
 		InputLimit:         window.InputLimit,
 		FixedOverhead:      fixedOverhead,
 		ProjectedOverhead:  input.ProjectedOverhead,
