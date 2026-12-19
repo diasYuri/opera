@@ -237,9 +237,11 @@ cartões ou navegação móvel que prejudiquem o terminal.
    Prefira composição explícita, funções/tipos pequenos, responsabilidades coesas e
    dependências acíclicas. Módulos internos podem colaborar diretamente; use SOLID/
    DRY sem abstração antecipada ou interfaces só para atravessar packages.
-3. Implemente uma etapa completa, preservando comportamento público. Adicione testes
-   de contrato/regressão para mudança relevante, limites e falhas; não testes que
-   apenas espelham código. Evite novos pacotes/camadas sem consumidor concreto.
+3. Implemente uma etapa completa, preservando comportamento público. Não escreva
+   comentários no código; prefira nomes claros e código autoexplicativo. Adicione
+   testes de contrato/regressão para mudança relevante, limites e falhas; não
+   testes que apenas espelham código. Evite novos pacotes/camadas sem consumidor
+   concreto.
 4. Rode checks relevantes e depois os gates de aceitação. Revise diff e documentação;
    registre decisões duradouras em docs/adr e atualize índice.
 5. Quando a tarefa autorizar commits, faça commits coesos após validação, stage apenas
