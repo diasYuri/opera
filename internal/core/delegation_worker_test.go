@@ -209,6 +209,170 @@ func TestDelegationProviderCycleIsRejectedWithoutPartialChildren(t *testing.T) {
 	}
 }
 
+func TestFailedChildReturnsControlToParentForSupervisionAndReplan(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	provider := &failedChildProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "delegate a check and finish the task"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("parent did not recover from a failed child: result=%+v err=%v", result, err)
+	}
+
+	provider.mu.Lock()
+	sawFailureSteering := provider.sawFailureSteering
+	sawFailedChildInList := provider.sawFailedChildInList
+	sawFailedChildWait := provider.sawFailedChildWait
+	turns := provider.rootTurn
+	provider.mu.Unlock()
+	if !sawFailureSteering {
+		t.Fatal("parent did not receive a new turn identifying the failed assignment and reason")
+	}
+	if !sawFailedChildInList {
+		t.Fatal("parent did not inspect the terminal child through subagent_list")
+	}
+	if !sawFailedChildWait {
+		t.Fatal("subagent_wait did not return the terminal child state and failure reason")
+	}
+	if turns < 7 {
+		t.Fatalf("parent received %d turns, want enough to inspect, reject the failed child, replan, and review", turns)
+	}
+
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acceptedTakeover bool
+	var failedChildArchived bool
+	for _, node := range plan.Nodes {
+		if node.ID == "parent-takeover" && node.Owner == "parent" && node.State == "accepted" && node.Evidence == "completed the assigned check locally" {
+			acceptedTakeover = true
+		}
+		if node.ID == "failed-assignment" && node.State == "accepted" {
+			t.Fatal("failed child was accepted as evidence")
+		}
+	}
+	for _, node := range plan.RejectedHistory {
+		if node.ID == "failed-assignment" && node.State == "rejected" {
+			failedChildArchived = true
+		}
+	}
+	if !acceptedTakeover {
+		t.Fatalf("parent did not complete the replacement assignment: %+v", plan.Nodes)
+	}
+	if !failedChildArchived {
+		t.Fatalf("failed child was not preserved as rejected history: %+v", plan.RejectedHistory)
+	}
+}
+
+type failedChildProvider struct {
+	*providertest.FakeProvider
+	mu                   sync.Mutex
+	rootID               string
+	rootTurn             int
+	sawFailureSteering   bool
+	sawFailedChildInList bool
+	sawFailedChildWait   bool
+}
+
+func (p *failedChildProvider) ID() string { return "openai" }
+
+func (p *failedChildProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.rootID == "" {
+		p.rootID = request.Options.RunID
+	}
+	if request.Options.RunID != p.rootID {
+		p.mu.Unlock()
+		return nil, errors.New("scripted child provider failure")
+	}
+	turn := p.rootTurn
+	p.rootTurn++
+	p.mu.Unlock()
+
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan-child", "subagent_plan", `{"decision":"delegate","reason":"inspect one assignment","nodes":[{"id":"failed-assignment","objective":"Inspect the configured fixture","deliverable":"A verified finding","owner":"child","read_scope":["docs"]}]}`))
+	case 1:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The task is complete."})
+	case 2:
+		p.mu.Lock()
+		p.sawFailureSteering = requestContainsText(request, "failed-assignment") && requestContainsText(request, "child did not complete successfully")
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("list-failed-child", "subagent_list", `{}`))
+	case 3:
+		p.mu.Lock()
+		p.sawFailedChildInList = toolResultContains(request, "subagent_list", "failed") && toolResultContains(request, "subagent_list", "scripted child provider failure")
+		p.mu.Unlock()
+		childID := toolResultChildID(request, "subagent_list")
+		if childID == "" {
+			return nil, errors.New("subagent_list did not return the failed child's ID")
+		}
+		return fakeEvents(ctx, request, toolCall("wait-failed-child", "subagent_wait", mustJSON(map[string]string{"id": childID})))
+	case 4:
+		p.mu.Lock()
+		p.sawFailedChildWait = toolResultContains(request, "subagent_wait", "failed") && toolResultContains(request, "subagent_wait", "scripted child provider failure")
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("reject-failed-child", "subagent_review", `{"node_id":"failed-assignment","decision":"reject","evidence":"child execution failed; do not use it as evidence"}`))
+	case 5:
+		return fakeEvents(ctx, request, toolCall("take-over", "subagent_plan", `{"decision":"delegate","reason":"the parent takes over the failed assignment","nodes":[{"id":"parent-takeover","objective":"Inspect the configured fixture","deliverable":"A verified finding","owner":"parent"}]}`))
+	case 6:
+		return fakeEvents(ctx, request, toolCall("accept-takeover", "subagent_review", `{"node_id":"parent-takeover","decision":"accept","evidence":"completed the assigned check locally"}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parent completed the assignment after inspecting and re-planning the failed child."})
+	}
+}
+
+func requestContainsText(request providers.StreamRequest, text string) bool {
+	for _, message := range request.Context.Messages {
+		for _, block := range message.Content {
+			if strings.Contains(block.Text, text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toolResultContains(request providers.StreamRequest, tool, text string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != tool {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			if strings.Contains(block.Text, text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toolResultChildID(request providers.StreamRequest, tool string) string {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != tool {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			var children []struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal([]byte(block.Text), &children) == nil && len(children) > 0 {
+				return children[0].ID
+			}
+		}
+	}
+	return ""
+}
+
 func runToolErrors(ctx context.Context, runtime *core.Runtime, runID string) string {
 	snapshot, err := runtime.Service.Store.Load(ctx, runID)
 	if err != nil {
