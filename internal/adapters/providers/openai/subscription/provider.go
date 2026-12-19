@@ -142,19 +142,34 @@ type completedStream struct {
 	state    *streamState
 }
 
+// ErrStructuredRefusal marks a provider refusal event separately from an
+// ordinary text response. The provider's refusal text is intentionally not
+// copied into the error.
+var ErrStructuredRefusal = errors.New("ChatGPT provider returned a structured refusal")
+
 func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	event, err := s.EventStream.Next(ctx)
 	if errors.Is(err, io.EOF) && !s.terminal {
+		if s.state.hasStructuredRefusal() {
+			s.terminal = true
+			return nil, ErrStructuredRefusal
+		}
 		return nil, errors.New("ChatGPT stream interrupted before response.completed")
 	}
 	if stop, ok := event.(ai.StopEvent); ok {
 		s.terminal = true
+		if s.state.hasStructuredRefusal() {
+			return nil, ErrStructuredRefusal
+		}
 		if stop.Reason == ai.StopReasonLength {
 			return nil, errors.New("ChatGPT response.incomplete: generation did not complete")
 		}
 	}
 	if _, ok := event.(ai.ErrorEvent); ok {
 		s.terminal = true
+		if s.state.hasStructuredRefusal() {
+			return nil, ErrStructuredRefusal
+		}
 		return nil, s.state.streamError()
 	}
 	return event, err
@@ -162,10 +177,11 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 
 type streamStateKey struct{}
 type streamState struct {
-	mu        sync.Mutex
-	failure   apiFailure
-	status    int
-	requestID string
+	mu                sync.Mutex
+	failure           apiFailure
+	status            int
+	requestID         string
+	structuredRefusal bool
 }
 
 func (s *streamState) setHTTP(failure apiFailure, status int, id string) {
@@ -197,10 +213,65 @@ func (s *streamState) setFailure(failure apiFailure) {
 	s.failure = failure
 }
 
+func (s *streamState) markStructuredRefusal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.structuredRefusal = true
+}
+
+func (s *streamState) hasStructuredRefusal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.structuredRefusal
+}
+
 type observedBody struct {
 	io.ReadCloser
 	state   *streamState
 	pending []byte
+}
+
+type observedEvent struct {
+	Type  string     `json:"type"`
+	Code  string     `json:"code"`
+	Param string     `json:"param"`
+	Error apiFailure `json:"error"`
+	Part  struct {
+		Type string `json:"type"`
+	} `json:"part"`
+	Item struct {
+		Type    string `json:"type"`
+		Content []struct {
+			Type string `json:"type"`
+		} `json:"content"`
+	} `json:"item"`
+	Response struct {
+		Error  apiFailure `json:"error"`
+		Output []struct {
+			Content []struct {
+				Type string `json:"type"`
+			} `json:"content"`
+		} `json:"output"`
+	} `json:"response"`
+}
+
+func (e observedEvent) hasStructuredRefusal() bool {
+	if e.Type == "response.refusal.delta" || e.Type == "response.refusal.done" || e.Part.Type == "refusal" || e.Item.Type == "refusal" {
+		return true
+	}
+	for _, content := range e.Item.Content {
+		if content.Type == "refusal" {
+			return true
+		}
+	}
+	for _, item := range e.Response.Output {
+		for _, content := range item.Content {
+			if content.Type == "refusal" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *observedBody) Read(p []byte) (int, error) {
@@ -212,24 +283,22 @@ func (b *observedBody) Read(p []byte) (int, error) {
 			break
 		}
 		if bytes.HasPrefix(line, []byte("data: ")) {
-			var event struct {
-				Type     string     `json:"type"`
-				Code     string     `json:"code"`
-				Param    string     `json:"param"`
-				Error    apiFailure `json:"error"`
-				Response struct {
-					Error apiFailure `json:"error"`
-				} `json:"response"`
-			}
-			if json.Unmarshal(bytes.TrimPrefix(line, []byte("data: ")), &event) == nil && (event.Type == "response.failed" || event.Type == "error") {
-				failure := event.Response.Error
-				if failure.Code == "" {
-					failure = event.Error
+			var event observedEvent
+			if json.Unmarshal(bytes.TrimPrefix(line, []byte("data: ")), &event) == nil {
+				if event.hasStructuredRefusal() {
+					b.state.markStructuredRefusal()
 				}
-				if failure.Code == "" {
-					failure = apiFailure{Code: event.Code, Param: event.Param}
+				switch event.Type {
+				case "response.failed", "error":
+					failure := event.Response.Error
+					if failure.Code == "" {
+						failure = event.Error
+					}
+					if failure.Code == "" {
+						failure = apiFailure{Code: event.Code, Param: event.Param}
+					}
+					b.state.setFailure(failure)
 				}
-				b.state.setFailure(failure)
 			}
 		}
 		b.pending = rest
