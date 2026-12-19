@@ -88,7 +88,7 @@ func TestLegacyDelegationFixtureCanBeInspected(t *testing.T) {
 	}
 }
 
-func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
+func TestLegacyDelegationFixtureRejectsChangedToolGeneration(t *testing.T) {
 	// This legacy checkpoint predates the built-in skill catalog. Keep the
 	// user's installed skills out of the fixture so its catalog digest is stable.
 	t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
@@ -96,13 +96,8 @@ func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
 	runtime := seedLegacyDelegationFixture(t, cfg)
 	closeRuntime(t, runtime)
 
-	streamed := false
-	provider := namedProvider{agenttest.NewScriptProvider(t,
-		agenttest.TextTurn("resumed from legacy checkpoint"),
-		agenttest.TextTurn("resumed from legacy checkpoint"),
-	)}
+	provider := namedProvider{agenttest.NewScriptProvider(t)}
 	runtime, err := core.Open(context.Background(), cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
-		streamed = true
 		return provider, nil
 	}})
 	if err != nil {
@@ -110,12 +105,9 @@ func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
 	}
 	defer closeRuntime(t, runtime)
 
-	result, err := runtime.Service.Execute(context.Background(), execmod.Request{ID: legacyDelegationRunID}, nil)
-	if err != nil || result.ExitCode != 0 || result.Text != "resumed from legacy checkpoint" {
-		t.Fatalf("offline legacy resume = %#v, %v", result, err)
-	}
-	if !streamed {
-		t.Fatal("offline scripted provider was not used for the resume")
+	_, err = runtime.Service.Execute(context.Background(), execmod.Request{ID: legacyDelegationRunID}, nil)
+	if err == nil || !strings.Contains(err.Error(), "tool generation differs from checkpoint") {
+		t.Fatalf("legacy resume with a changed tool generation = %v", err)
 	}
 }
 

@@ -100,9 +100,6 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 			}
 		}
 		if !inside {
-			if relative == "." && strings.HasPrefix(request.Name, "git_") {
-				return fmt.Errorf("%s needs repository-wide read_scope [\".\"]; for a narrower review use git_diff with literal paths inside your scope", request.Name)
-			}
 			return fmt.Errorf("tool %q path is outside the declared assignment scope", request.Name)
 		}
 	}
@@ -112,7 +109,6 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 func isWorkspaceScopeTool(name string) bool {
 	switch name {
 	case "read_file", "write_file", "edit", "patch", "list_directory", "list_files", "search", "search_text", "search_ast", "outline", "find_files",
-		"git_status", "git_diff", "git_log", "git_history", "git_show", "git_blame", "git_search_history",
 		"definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition":
 		return true
 	default:
@@ -193,9 +189,6 @@ func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 	if !isWorkspaceScopeTool(name) {
 		return nil, false, nil
 	}
-	if name == "git_status" || name == "git_diff" || name == "git_log" {
-		return gitReadPaths(name, raw)
-	}
 	var values map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &values); err != nil {
 		return nil, true, err
@@ -232,27 +225,4 @@ func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 		}
 	}
 	return paths, true, nil
-}
-
-// cwd selects the repository. Only literal path arguments narrow a Git read.
-func gitReadPaths(name string, raw json.RawMessage) ([]string, bool, error) {
-	var input struct {
-		CWD   string   `json:"cwd"`
-		Paths []string `json:"paths"`
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &input); err != nil {
-			return nil, true, err
-		}
-	}
-	if name == "git_status" || len(input.Paths) == 0 {
-		return []string{"."}, true, nil
-	}
-	for i, value := range input.Paths {
-		if value == "" || filepath.IsAbs(value) || strings.ContainsAny(value, `:*?[\`) {
-			return []string{"."}, true, nil
-		}
-		input.Paths[i] = filepath.Join(input.CWD, value)
-	}
-	return input.Paths, true, nil
 }

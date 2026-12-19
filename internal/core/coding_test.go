@@ -31,12 +31,12 @@ func TestCodingEditApprovalAndShell(t *testing.T) {
 		t.Fatal(string(data), err)
 	}
 }
-func TestCodingShellRequiresApproval(t *testing.T) {
+func TestCodingBashRequiresApproval(t *testing.T) {
 	cfg := configuration(t)
-	r := open(t, cfg, agenttest.ToolTurn("run_command", `{"command":"go","args":["version"]}`), agenttest.TextTurn("checked"))
+	r := open(t, cfg, agenttest.ToolTurn("bash", `{"command":"go","args":["version"]}`), agenttest.TextTurn("checked"))
 	defer closeRuntime(t, r)
 	result, err := r.Service.Execute(context.Background(), execution.Request{Prompt: "check"}, nil)
-	if err != nil || result.Approval == nil || result.Approval.Tool != "run_command" {
+	if err != nil || result.Approval == nil || result.Approval.Tool != "bash" {
 		t.Fatalf("%+v %v", result, err)
 	}
 	result, err = r.Service.Execute(context.Background(), execution.Request{ID: result.ID, Approve: result.Approval.ID}, nil)
@@ -63,14 +63,14 @@ func TestContextCommandsAndSafeModelSwitch(t *testing.T) {
 	}
 }
 
-func TestSemanticFallbackAndGitInspection(t *testing.T) {
+func TestSemanticFallbackAndBashInspection(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	cfg := configuration(t)
 	cfg.Values["policy"] = config.Value{Value: "trusted", Source: "test"}
 	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "sample.go"), []byte("package sample\nfunc Run() {}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	r := open(t, cfg, agenttest.ToolTurn("definition", `{"path":"sample.go","line":2,"column":6}`), agenttest.ToolTurn("search", `{"query":"Run"}`), agenttest.ToolTurn("read_file", `{"path":"sample.go"}`), agenttest.ToolTurn("git_diff", `{}`), agenttest.TextTurn("inspected with fallback"))
+	r := open(t, cfg, agenttest.ToolTurn("definition", `{"path":"sample.go","line":2,"column":6}`), agenttest.ToolTurn("search", `{"query":"Run"}`), agenttest.ToolTurn("read_file", `{"path":"sample.go"}`), agenttest.ToolTurn("bash", `{"command":"git","args":["diff"]}`), agenttest.TextTurn("inspected with fallback"))
 	defer closeRuntime(t, r)
 	result, err := r.Service.Execute(context.Background(), execution.Request{Prompt: "Inspect the symbol; use file search if semantic navigation is unavailable"}, nil)
 	if err != nil || result.ExitCode != 0 {
@@ -84,17 +84,17 @@ func TestSemanticFallbackAndGitInspection(t *testing.T) {
 	for _, operation := range operations {
 		seen[operation.ToolName] = true
 	}
-	for _, name := range []string{"definition", "search", "read_file", "git_diff"} {
+	for _, name := range []string{"definition", "search", "read_file", "bash"} {
 		if !seen[name] {
 			t.Fatal("tool did not pass durable operation store", name)
 		}
 	}
 }
 
-func TestReadOnlyRejectsShellWithoutEffect(t *testing.T) {
+func TestReadOnlyRejectsBashWithoutEffect(t *testing.T) {
 	cfg := configuration(t)
 	cfg.Values["policy"] = config.Value{Value: "read-only", Source: "test"}
-	r := open(t, cfg, agenttest.ToolTurn("run_command", `{"command":"echo unsafe > effect.txt","shell":true}`), agenttest.TextTurn("denied"))
+	r := open(t, cfg, agenttest.ToolTurn("bash", `{"command":"echo unsafe > effect.txt","shell":true}`), agenttest.TextTurn("denied"))
 	defer closeRuntime(t, r)
 	result, err := r.Service.Execute(context.Background(), execution.Request{Prompt: "run"}, nil)
 	if err != nil || result.ExitCode != 0 {

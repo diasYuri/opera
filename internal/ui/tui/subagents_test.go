@@ -150,7 +150,7 @@ func TestSubagentActivityFollowsChildEventsAcrossSnapshots(t *testing.T) {
 	}
 	send("a", 2, "tool_started", `{"tool_call":{"name":"read_file","arguments":{"path":"private/stream.go"}}}`)
 	send("a", 1, "thinking_delta", `{"thinking_delta":"private"}`)
-	send("b", 1, "tool_started", `{"tool_call":{"name":"run_command","arguments":{"command":"private"}}}`)
+	send("b", 1, "tool_started", `{"tool_call":{"name":"bash","arguments":{"command":"private"}}}`)
 	short, long := 10*time.Second, 80*time.Second
 	items := []SubagentItem{{ID: "a", Name: "実行", Status: "running", Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
 	next, _ := m.Update(subagentSnapshotMsg{runID: "root", generation: m.subagentGeneration, items: items})

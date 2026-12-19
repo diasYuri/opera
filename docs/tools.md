@@ -16,8 +16,7 @@ without invoking them. `/tools` inspects the live registry. `tools call <name>
 | Family | Examples | Limits |
 | --- | --- | --- |
 | Filesystem | read_file, write_file, edit, patch, list_directory, search | Canonical workspace checks, bounded results, operation-bound file previews |
-| Process | run_command | Tool timeout, cancellation/tree cleanup, conservative mutation policy |
-| Git | git_status, git_diff, git_log, git_show, git_blame | Requires Git; workspace-shared effects still need policy |
+| Process | bash | Tool timeout, cancellation/tree cleanup, conservative mutation policy; use it for Git commands |
 | Search | search_text, search_ast, outline, find_files | rg fallback; ast-grep optional and never auto-installed |
 | Semantic navigation | definition, references, hover, symbols, callers/callees | Scoped lazy LSP; external server/capabilities required |
 | Tasks/children | task_create/refine/start/complete/list, subagent_spawn/list/wait/cancel/plan/review/post/read | Persisted IDs, process-owned children and shared reservation/write limits |
@@ -57,9 +56,9 @@ available for inspection in the session. Use `subagent_list` to inspect the curr
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`
 covers the directory and its descendants. File patterns such as
-`docs/validation-*.md` match individual `read_file` requests. For a narrower
-Git review use `git_diff` or `git_log` with literal `paths` relative to `cwd`.
-Unfiltered reads and `git_status` require root access even from a subdirectory.
+`docs/validation-*.md` match individual `read_file` requests. Use file and search
+tools for narrow scoped reviews. `bash` has no path-level scope and is rejected
+for scoped child assignments.
 
 `subagent_post` publishes a finding, decision, blocker or question.
 Omit `to` for a tree-wide post or specify a member run ID for private delivery.

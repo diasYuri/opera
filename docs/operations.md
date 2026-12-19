@@ -6,6 +6,10 @@ When using `--policy ask` for a single command, pass it again on resume.
 None is an OS sandbox. Project configuration cannot raise the user's trust,
 redirect credentialed providers or activate external modules silently.
 
+Checkpoints pin the tool generation, including advertised names and schemas.
+After a tool is renamed or removed, resume with the earlier runtime or start a
+new run; the prior session records remain available for inspection.
+
 Approvals show tool/agent IDs, relevant arguments, local file path/precondition
 and a diff when available. A decision applies to one operation. Changed file
 content or tool generation invalidates the old review. A deny does not authorize

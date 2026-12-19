@@ -37,12 +37,7 @@ func defaultToolPacks() []ToolPack {
 		{ID: "filesystem", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
 			return tools.RegisterFilesystem(r, tools.FilesystemOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
 		}},
-		{ID: "shell", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
-			return tools.RegisterShell(r, tools.ShellOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
-		}},
-		{ID: "git", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
-			return tools.RegisterGit(r, tools.GitOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
-		}},
+		{ID: "shell", Register: registerBash},
 		{ID: "code-search", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
 			return tools.RegisterCodeSearch(r, tools.CodeSearchOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
 		}},
@@ -72,6 +67,31 @@ func defaultToolPacks() []ToolPack {
 			return err
 		}},
 	}
+}
+
+func registerBash(ctx context.Context, registry *tools.Registry, c ToolPackContext) error {
+	shellRegistry := tools.NewRegistry()
+	policy := c.Policy
+	if policy != nil {
+		policy = tools.PolicyFunc(func(ctx context.Context, request tools.PolicyRequest) (tools.PolicyDecision, error) {
+			if request.ToolName == "run_command" {
+				request.ToolName = "bash"
+			}
+			return c.Policy.Decide(ctx, request)
+		})
+	}
+	if err := tools.RegisterShell(shellRegistry, tools.ShellOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: policy, Limits: c.Limits}); err != nil {
+		return errors.Join(err, shellRegistry.Close(context.WithoutCancel(ctx)))
+	}
+	descriptor, handler, ok := shellRegistry.Get("run_command")
+	if !ok {
+		return errors.Join(errors.New("Y shell registration omitted run_command"), shellRegistry.Close(context.WithoutCancel(ctx)))
+	}
+	if err := registry.AddCloser(shellRegistry.Close); err != nil {
+		return errors.Join(err, shellRegistry.Close(context.WithoutCancel(ctx)))
+	}
+	descriptor.Name = "bash"
+	return registry.Add(descriptor, handler)
 }
 
 func selectToolPacks(custom []ToolPack, disabled []string) ([]ToolPack, error) {

@@ -152,17 +152,17 @@ persistence, queue and evidence requirements:
 | T04 | tools.RegisterFilesystem → search | none | yes: coding read | tools inspect; agent tool search | A | harness/tools / F2–F3 | search descriptor/schema/behavior fixture + policy/queue/cancel assertion | built-in text fallback | verified coding/worker fixtures |
 | T05 | tools.RegisterFilesystem → edit | none | yes: coding mutate | tools inspect; agent tool edit | A | harness/tools / F2–F3 | edit descriptor/schema/behavior fixture + policy/queue/cancel assertion | exact replacement and approved diff | verified coding/worker fixtures |
 | T06 | tools.RegisterFilesystem → patch | none | yes: coding mutate | tools inspect; agent tool patch | A | harness/tools / F2–F3 | patch descriptor/schema/behavior fixture + policy/queue/cancel assertion | validated patch and atomic failure | verified coding/worker fixtures |
-| T07 | tools.RegisterShell → run_command | none | yes: coding mutate | tools inspect; agent tool run_command | A | harness/tools / F2–F3 | run_command descriptor/schema/behavior fixture + policy/queue/cancel assertion | process tree, timeout and bounded stdout/stderr | implemented; shared F3 policy/store/queue |
-| T08 | tools.RegisterGit → git_status | none | yes: coding read | tools inspect; agent tool git_status | A | harness/tools / F2–F3 | git_status descriptor/schema/behavior fixture + policy/queue/cancel assertion | requires Git | implemented; shared F3 policy/store/queue |
-| T09 | tools.RegisterGit → git_diff | none | yes: coding read | tools inspect; agent tool git_diff | A | harness/tools / F2–F3 | git_diff descriptor/schema/behavior fixture + policy/queue/cancel assertion | requires Git | implemented; shared F3 policy/store/queue |
-| T10 | tools.RegisterGit → git_log | none | yes: coding read | tools inspect; agent tool git_log | A | harness/tools / F2–F3 | git_log descriptor/schema/behavior fixture + policy/queue/cancel assertion | requires Git | implemented; shared F3 policy/store/queue |
-| T11 | tools.RegisterGit → git_branch | none | yes: coding mutate | tools inspect; agent tool git_branch | A | harness/tools / F2–F3 | git_branch descriptor/schema/behavior fixture + policy/queue/cancel assertion | conservative classification; inspect arguments | implemented; shared F3 policy/store/queue |
-| T12 | tools.RegisterGit → git_checkout | none | yes: coding mutate | tools inspect; agent tool git_checkout | A | harness/tools / F2–F3 | git_checkout descriptor/schema/behavior fixture + policy/queue/cancel assertion | approval and workspace serialization | implemented; shared F3 policy/store/queue |
-| T13 | tools.RegisterGit → git_commit | none | yes: coding mutate | tools inspect; agent tool git_commit | A | harness/tools / F2–F3 | git_commit descriptor/schema/behavior fixture + policy/queue/cancel assertion | explicit paths and approved diff | implemented; shared F3 policy/store/queue |
-| T14 | tools.RegisterGit → git_show | none | yes: coding read | tools inspect; agent tool git_show | A | harness/tools / F2–F3 | git_show descriptor/schema/behavior fixture + policy/queue/cancel assertion | bounded optional patch | implemented; shared F3 policy/store/queue |
-| T15 | tools.RegisterGit → git_history | none | yes: coding read | tools inspect; agent tool git_history | A | harness/tools / F2–F3 | git_history descriptor/schema/behavior fixture + policy/queue/cancel assertion | commit and line provenance | implemented; shared F3 policy/store/queue |
-| T16 | tools.RegisterGit → git_blame | none | yes: coding read | tools inspect; agent tool git_blame | A | harness/tools / F2–F3 | git_blame descriptor/schema/behavior fixture + policy/queue/cancel assertion | line provenance | implemented; shared F3 policy/store/queue |
-| T17 | tools.RegisterGit → git_search_history | none | yes: coding read | tools inspect; agent tool git_search_history | A | harness/tools / F2–F3 | git_search_history descriptor/schema/behavior fixture + policy/queue/cancel assertion | string/regex history query | implemented; shared F3 policy/store/queue |
+| T07 | tools.RegisterShell → bash (Opera renames the public Y descriptor) | none | yes: coding mutate | tools inspect; agent tool bash | A | harness/tools / F2–F3 | bounded command, timeout, cancellation and process-tree cleanup | explicit shell mode; output capped | registered by Opera; SDK descriptor remains run_command |
+| T08 | tools.RegisterGit → git_status | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T09 | tools.RegisterGit → git_diff | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T10 | tools.RegisterGit → git_log | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T11 | tools.RegisterGit → git_branch | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T12 | tools.RegisterGit → git_checkout | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T13 | tools.RegisterGit → git_commit | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T14 | tools.RegisterGit → git_show | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T15 | tools.RegisterGit → git_history | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T16 | tools.RegisterGit → git_blame | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T17 | tools.RegisterGit → git_search_history | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
 | T18 | tools.RegisterCodeSearch → search_text | none | yes: coding mutate | tools inspect; agent tool search_text | A | harness/tools / F2–F3 | search_text descriptor/schema/behavior fixture + policy/queue/cancel assertion | external rg process conservatively queued; explicit built-in fallback | implemented; shared F3 policy/store/queue |
 | T19 | tools.RegisterCodeSearch → search_ast | none | yes: coding mutate | tools inspect; agent tool search_ast | A | harness/tools / F2–F3 | search_ast descriptor/schema/behavior fixture + policy/queue/cancel assertion | external ast-grep required; no silent text-equivalence claim | implemented; shared F3 policy/store/queue |
 | T20 | tools.RegisterCodeSearch → outline | none | yes: coding mutate | tools inspect; agent tool outline | A | harness/tools / F2–F3 | outline descriptor/schema/behavior fixture + policy/queue/cancel assertion | external AST tooling; inspect actual parser support | implemented; shared F3 policy/store/queue |
@@ -177,12 +177,13 @@ persistence, queue and evidence requirements:
 | T29 | tools.RegisterLSP → document_symbols | feature_lsp | yes: coding read | tools inspect; agent tool document_symbols | A | harness/tools / F2–F3 | document_symbols descriptor/schema/behavior fixture + policy/queue/cancel assertion | nested symbols | implemented; shared F3 policy/store/queue |
 | T30 | tools.RegisterLSP → workspace_symbols | feature_lsp | yes: coding read | tools inspect; agent tool workspace_symbols | A | harness/tools / F2–F3 | workspace_symbols descriptor/schema/behavior fixture + policy/queue/cancel assertion | language-specific server | implemented; shared F3 policy/store/queue |
 
-The descriptor inventory lists 30 built-in coding tools. `RegisterGit` may use
-argument-sensitive capabilities; the product's conservative classification must
-be verified against actual descriptors/requests before changing a mutation into
-a parallel read. External shell/search processes are conservatively serialized
-until their classification is established. F0 `TestPublicToolCatalog` verifies all 30 descriptors without invoking a tool or
-starting a language server. Extension-provided task/subagent/
+The published SDK exposes 30 built-in coding tools. Opera mounts 20: T01–T07 and
+T18–T30, with the shell descriptor exposed as `bash`; T08–T17 remain public Y
+capabilities but are not registered in the standard Opera tool registry. The
+`bash` process tool is conservatively treated as mutating and cannot be used in
+scoped child assignments. F0 `TestPublicToolCatalog` verifies the SDK's 30
+descriptors without invoking a tool or starting a language server; it does not
+describe the active Opera registry. Extension-provided task/subagent/
 memory/MCP/WASM tools are represented by their registration families and expanded
 into concrete descriptors when the F1/F4 composition is built.
 

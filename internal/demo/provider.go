@@ -67,7 +67,7 @@ func (p Provider) Stream(_ context.Context, req providers.StreamRequest) (provid
 		{"write_file", `{"path":"denied.txt","content":"must not exist"}`},
 	}
 	command, _ := json.Marshal(map[string]any{"command": p.Command, "args": p.Args})
-	stages = append(stages, step{"run_command", string(command)}, step{"read_file", `{"path":"approved.txt"}`}, step{"task_complete", `{"id":"task-3"}`}, step{"task_complete", `{"id":"task-1"}`})
+	stages = append(stages, step{"bash", string(command)}, step{"read_file", `{"path":"approved.txt"}`}, step{"task_complete", `{"id":"task-3"}`}, step{"task_complete", `{"id":"task-1"}`})
 	if child {
 		stages = []step{{"read_file", `{"path":"AGENTS.md"}`}}
 	}

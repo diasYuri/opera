@@ -118,7 +118,7 @@ func TestGuardRevalidatesDeclaredWorkspaceScopes(t *testing.T) {
 	if err := guard.validateDelegationScope(context.Background(), read); err != nil {
 		t.Fatalf("declared read path was rejected: %v", err)
 	}
-	shell := tools.ToolRequest{RunID: "root", Name: "run_command", Arguments: json.RawMessage(`{"command":"touch unknown"}`)}
+	shell := tools.ToolRequest{RunID: "root", Name: "bash", Arguments: json.RawMessage(`{"command":"touch unknown"}`)}
 	if err := guard.validateDelegationScope(context.Background(), shell); err == nil {
 		t.Fatal("uncertain shell scope was accepted inside a constrained assignment")
 	}
@@ -143,7 +143,6 @@ func TestDelegationWorktreeScopes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cwd, _ := json.Marshal(work.Service.Workspace)
 	for _, tc := range []struct {
 		id, name, args string
 		ok             bool
@@ -151,15 +150,7 @@ func TestDelegationWorktreeScopes(t *testing.T) {
 		{"part", "find_files", `{"path":".scratch/subagents"}`, true},
 		{"part", "read_file", `{"path":"docs/validation-05.md"}`, true},
 		{"part", "read_file", `{"path":"docs/other.md"}`, false},
-		{"part", "git_diff", `{"cwd":"internal","paths":["main.go"]}`, true},
-		{"part", "git_diff", `{"cwd":"elsewhere","paths":["internal"]}`, false},
-		{"part", "git_diff", `{"paths":["internal","private"]}`, false},
-		{"part", "git_diff", `{"paths":["internal/../:(top)private"]}`, false},
-		{"part", "git_status", `{"cwd":"internal","path":"internal"}`, false},
-		{"part", "git_diff", `{"cwd":"internal"}`, false},
-		{"all", "git_status", `{"cwd":` + string(cwd) + `}`, true},
-		{"all", "git_diff", `{"cwd":` + string(cwd) + `,"max_output_bytes":20000}`, true},
-		{"all", "git_log", `{}`, true},
+		{"part", "bash", `{"command":"git","args":["diff","--","internal/main.go"]}`, false},
 		{"all", "write_file", `{"path":"internal/main.go"}`, false},
 	} {
 		err := guard.validateDelegationScope(ctx, tools.ToolRequest{RunID: tc.id, Name: tc.name, Arguments: json.RawMessage(tc.args)})
@@ -169,20 +160,18 @@ func TestDelegationWorktreeScopes(t *testing.T) {
 	}
 }
 
-func TestGitAuthorizationRequiresExplicitReadCapability(t *testing.T) {
+func TestUnknownToolsCannotClaimGitReadCapability(t *testing.T) {
 	for _, tc := range []struct {
-		mode, capability string
-		sensitive        bool
-		want             policy.DecisionKind
+		mode, name, capability string
+		sensitive              bool
+		want                   policy.DecisionKind
 	}{
-		{"ask", "git.read", false, policy.DecisionAllow},
-		{"read-only", "git.read", false, policy.DecisionAllow},
-		{"ask", "git.read", true, policy.DecisionRequireApproval},
-		{"ask", "git.write", false, policy.DecisionRequireApproval},
-		{"ask", "", false, policy.DecisionRequireApproval},
-		{"read-only", "git.write", false, policy.DecisionDeny},
+		{"ask", "git", "git.read", false, policy.DecisionRequireApproval},
+		{"read-only", "git", "git.read", false, policy.DecisionDeny},
+		{"ask", "bash", "process.exec", false, policy.DecisionRequireApproval},
+		{"read-only", "bash", "process.exec", false, policy.DecisionDeny},
 	} {
-		result, err := Policy(tc.mode).Decide(context.Background(), policy.Request{ToolName: "git", Capability: tc.capability, Sensitive: tc.sensitive})
+		result, err := Policy(tc.mode).Decide(context.Background(), policy.Request{ToolName: tc.name, Capability: tc.capability, Sensitive: tc.sensitive})
 		if err != nil || result.Kind != tc.want {
 			t.Errorf("%+v got %v %v", tc, result.Kind, err)
 		}

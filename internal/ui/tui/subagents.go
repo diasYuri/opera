@@ -139,7 +139,7 @@ func childToolLabel(payload eventPayload) string {
 		}
 	case "search", "search_text", "search_ast", "find_files":
 		return "Searching workspace"
-	case "run_command":
+	case "bash", "run_command":
 		return "Running command"
 	case "list_directory":
 		return "Listing directory"

@@ -34,7 +34,7 @@ func Collect(cfg config.Resolved, lookup func(string) (string, error)) Report {
 	}
 	r.Checks = append(r.Checks, Check{"toolchain", status, "required: " + GoVersion, ""})
 	for _, tool := range []struct{ name, fallback string }{
-		{"git", "Git tools will be unavailable; filesystem inspection remains available ."},
+		{"git", "Git commands and worktree operations will be unavailable; filesystem inspection remains available."},
 		{"rg", "Use the filesystem search tool as a text-search fallback."},
 		{"ast-grep", "AST search will be unavailable; use text search ."},
 		{"rust-analyzer", "Use file/text search when Rust navigation is unavailable."},

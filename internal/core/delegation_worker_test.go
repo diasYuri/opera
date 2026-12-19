@@ -512,13 +512,10 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 		for _, m := range r.Context.Messages {
 			for _, b := range m.Content {
 				if strings.Contains(b.Text, "Assignment: retry\n") {
-					if !hasToolResult(r, "git_status") {
-						return fakeEvents(ctx, r, toolCall("status", "git_status", `{"cwd":"."}`))
+					if !hasToolResult(r, "read_file") {
+						return fakeEvents(ctx, r, toolCall("file", "read_file", `{"path":"review.txt"}`))
 					}
-					if !hasToolResult(r, "git_diff") {
-						return fakeEvents(ctx, r, toolCall("diff", "git_diff", `{"cwd":".","max_output_bytes":20000}`))
-					}
-					return fakeEvents(ctx, r, ai.TextDelta{Text: "Checked git status and diff."})
+					return fakeEvents(ctx, r, ai.TextDelta{Text: "Read the assigned review file."})
 				}
 			}
 		}
@@ -535,7 +532,7 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 			}
 			id = "retry"
 		}
-		return fakeEvents(ctx, r, toolCall("plan-"+id, "subagent_plan", fmt.Sprintf(`{"decision":"delegate","reason":"review worktree","nodes":[{"id":"%s","owner":"child","objective":"Review worktree","deliverable":"Git status","read_scope":["."]}]}`, id)))
+		return fakeEvents(ctx, r, toolCall("plan-"+id, "subagent_plan", fmt.Sprintf(`{"decision":"delegate","reason":"review worktree","nodes":[{"id":"%s","owner":"child","objective":"Review worktree","deliverable":"Review file contents","read_scope":["."]}]}`, id)))
 	case 3:
 		return fakeEvents(ctx, r, toolCall("reject", "subagent_review", `{"node_id":"standards","decision":"reject","evidence":"unrelated response"}`))
 	case 7:
@@ -579,7 +576,7 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].Rejected != "unrelated response" || plan.RejectedHistory[0].ChildID == plan.Nodes[0].ChildID {
 		t.Fatalf("rejection history: %+v", plan.RejectedHistory)
 	}
-	if got := runToolErrors(ctx, runtime, plan.Nodes[0].ChildID); !strings.Contains(got, "git_status: error=false") || !strings.Contains(got, "git_diff: error=false") || !strings.Contains(got, "+review-evidence") {
+	if got := runToolErrors(ctx, runtime, plan.Nodes[0].ChildID); !strings.Contains(got, "read_file: error=false") || !strings.Contains(got, "review-evidence") {
 		t.Fatalf("child status: %s", got)
 	}
 }

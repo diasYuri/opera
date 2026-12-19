@@ -59,16 +59,16 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456" {
+			if got := r.Extensions.ToolGeneration(); got != "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b" {
 				t.Errorf("default tool generation = %s", got)
 			}
-			if got := r.Extensions.PreContextReadGeneration(); got != "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f" {
+			if got := r.Extensions.PreContextReadGeneration(); got != "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a" {
 				t.Errorf("pre-context-read tool generation = %s", got)
 			}
-			if got := r.Extensions.PreDelegationGeneration(); got != "859131014811df03f3c1a4ebd1d385785aea9296cbe83e2e0488da899ab4ce63" {
+			if got := r.Extensions.PreDelegationGeneration(); got != "398165de3f2d4bfd53bd5746e44eb145257ca1adb85bb504a91d8e481b459ab0" {
 				t.Errorf("pre-delegation tool generation = %s", got)
 			}
-			if got := r.Extensions.LegacyToolGeneration(); got != "678178519c46c92649d70a40b4610e4649a6aeb101391790bd7ad132d9cf8393" {
+			if got := r.Extensions.LegacyToolGeneration(); got != "6923cf05042eda457d056710190191f2863bbf701bffbc9d92c9e7b7ec65526c" {
 				t.Errorf("legacy tool generation = %s", got)
 			}
 		})

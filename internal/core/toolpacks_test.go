@@ -39,7 +39,7 @@ func TestToolPackSelectionAllowsCustomPackAndRejectsInvalidSelection(t *testing.
 	})
 	var registered int
 	custom := ToolPack{ID: "custom", Register: func(context.Context, *tools.Registry, ToolPackContext) error { registered++; return nil }}
-	disabled := []string{"filesystem", "shell", "git", "code-search", "lsp", "skills", "work", "user-question", "web-search"}
+	disabled := []string{"filesystem", "shell", "code-search", "lsp", "skills", "work", "user-question", "web-search"}
 	if err := registerToolPacks(context.Background(), registry, ToolPackContext{}, []ToolPack{custom}, disabled); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestWebSearchToolPackRegistersAuditedCitationTool(t *testing.T) {
 		}
 	})
 	provider := &fakeSearchProvider{}
-	disabled := []string{"filesystem", "shell", "git", "code-search", "lsp", "skills", "work", "user-question"}
+	disabled := []string{"filesystem", "shell", "code-search", "lsp", "skills", "work", "user-question"}
 	if err := registerToolPacks(context.Background(), registry, ToolPackContext{Search: provider}, nil, disabled); err != nil {
 		t.Fatal(err)
 	}
