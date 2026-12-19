@@ -72,11 +72,26 @@ func emitContextWarning(ctx context.Context, warning ContextWarning) {
 		}
 		return
 	}
-	if warning.Code != "" || warning.Reason != "" {
-		slog.Warn(warning.Message, warning.Key, warning.ID, "code", warning.Code, "reason", warning.Reason)
-		return
+	args := make([]any, 0, 12)
+	if warning.Key != "" {
+		args = append(args, warning.Key, warning.ID)
 	}
-	slog.Warn(warning.Message, warning.Key, warning.ID)
+	if warning.Code != "" {
+		args = append(args, "code", warning.Code)
+	}
+	if warning.TargetTokens > 0 {
+		args = append(args, "target", warning.TargetTokens)
+	}
+	if warning.RetainedTokens > 0 {
+		args = append(args, "retained", warning.RetainedTokens)
+	}
+	if warning.InputLimit > 0 {
+		args = append(args, "limit", warning.InputLimit)
+	}
+	if warning.Reason != "" {
+		args = append(args, "reason", warning.Reason)
+	}
+	slog.Warn(warning.Message, args...)
 }
 
 func warnContext(ctx context.Context, message, key, id string) {

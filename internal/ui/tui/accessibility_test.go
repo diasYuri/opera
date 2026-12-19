@@ -8,6 +8,7 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 )
 
 type commandExecutor struct {
@@ -77,6 +78,28 @@ func TestNoColorAndNoMotionShowEstimatedUsageAndContextWarning(t *testing.T) {
 	for _, want := range []string{"~12.4k / 128k tokens est.", "code=tail_reduced", "(estimated)", "action=switch"} {
 		if !strings.Contains(flat, want) {
 			t.Fatalf("missing %q in accessible TUI view:\n%s", want, content)
+		}
+	}
+}
+
+func TestFormatContextWarningFromSelectionDoesNotDuplicateMetadata(t *testing.T) {
+	warn := execution.ContextWarningFromSelection(summarizer.TailSelection{
+		PrefixCount:    4,
+		TailStart:      4,
+		TargetTokens:   20000,
+		RetainedTokens: 19764,
+		Reason:         summarizer.CutWindowConstrained,
+		Reduced:        true,
+		Warning:        "Context tail reduced to fit effective input window: target=20000 estimated tokens, retained=19764 estimated tokens, limit=64000, reason=window_constrained. Action: switch to a model with a larger context window, raise limits.context_tokens, or reduce fixed instructions/tools/attachments.",
+		Counter:        summarizer.CounterSpec{Exact: false},
+	}, 64000)
+	if warn == nil {
+		t.Fatal("expected ContextWarning")
+	}
+	got := formatContextWarning(*warn)
+	for _, token := range []string{"target=20000", "retained=19764", "limit=64000", "reason=window_constrained", "action="} {
+		if count := strings.Count(got, token); count != 1 {
+			t.Fatalf("expected %q once in formatted TUI warning, got %d in:\n%s", token, count, got)
 		}
 	}
 }

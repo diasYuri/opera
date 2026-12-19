@@ -68,6 +68,7 @@ type Service struct {
 	Skills                           RunSkills
 	headroomMu                       sync.Mutex
 	runHeadroom                      map[string]int64
+	runWarningKey                    map[string]string
 }
 
 func (s *Service) contextReadCursorKey() ([]byte, error) {
@@ -570,6 +571,16 @@ func (s *Service) clearRunHeadroom(runID string) {
 	s.headroomMu.Lock()
 	defer s.headroomMu.Unlock()
 	delete(s.runHeadroom, runID)
+	delete(s.runWarningKey, runID)
+}
+
+func (s *Service) clearRunContextWarning(runID string) {
+	if s == nil || runID == "" {
+		return
+	}
+	s.headroomMu.Lock()
+	defer s.headroomMu.Unlock()
+	delete(s.runWarningKey, runID)
 }
 
 // effectiveConfiguredLimit returns the user-configured context cap, or 0 when
@@ -594,4 +605,64 @@ func (s *Service) configuredLimitFor(model ai.Model, configured int) int64 {
 		return int64(s.MaxTokens)
 	}
 	return 0
+}
+
+func isNonBlockingDegradationWarning(code string) bool {
+	return code == ContextWarningCodeTailReduced || code == ContextWarningCodeEmergencyArchive
+}
+
+// emitRunContextWarning enforces child-run visibility policy and per-run
+// deduplication before delivering a ContextWarning to the interactive owner:
+//   - Non-blocking child degradations (tail_reduced / emergency_archive) are
+//     suppressed so parallel subagents do not pollute the foreground status.
+//   - Blocking/failure child warnings (window_blocked / summarizer_failed / etc.)
+//     are emitted with explicit child_run_id attribution.
+//   - Identical repeated warnings for the same run and prefix boundary are
+//     suppressed until the boundary, limit, or code changes.
+func (s *Service) emitRunContextWarning(ctx context.Context, runID string, isChild bool, warn ContextWarning, prefixCount int) {
+	if isChild {
+		if isNonBlockingDegradationWarning(warn.Code) {
+			return
+		}
+		if runID != "" {
+			warn.Key = "child_run_id"
+			warn.ID = runID
+		}
+	}
+	if s != nil && runID != "" {
+		dedupKey := warn.Code + "|" + warn.Reason + "|" + int64Key(warn.InputLimit) + "|" + int64Key(int64(prefixCount))
+		s.headroomMu.Lock()
+		if s.runWarningKey == nil {
+			s.runWarningKey = make(map[string]string)
+		}
+		if s.runWarningKey[runID] == dedupKey {
+			s.headroomMu.Unlock()
+			return
+		}
+		s.runWarningKey[runID] = dedupKey
+		s.headroomMu.Unlock()
+	}
+	emitContextWarning(ctx, warn)
+}
+
+func int64Key(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [24]byte
+	i := len(buf)
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }

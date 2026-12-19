@@ -338,8 +338,15 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		// view requiring session_context_read when the tool is unauthorized/absent).
 		applyPrefixCut := readToolAllowed && manifest != nil && manifest.Boundary.PrefixCount > 0
 		currentPrefixCount := 0
+		actualTailStart := 0
+		actualPinnedIdx := -1
 		if applyPrefixCut {
 			currentPrefixCount = manifest.Boundary.PrefixCount
+			actualTailStart = max(manifest.Boundary.TailStart, currentPrefixCount)
+			if actualTailStart > len(durable) {
+				actualTailStart = len(durable)
+			}
+			actualPinnedIdx = manifest.Boundary.PinnedRequestIndex
 		}
 
 		// Assemble and measure with ModeFull first.
@@ -396,6 +403,8 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			if widerMeas.Window.InputTokens <= widerMeas.Window.InputLimit {
 				applyPrefixCut = false
 				currentPrefixCount = 0
+				actualTailStart = 0
+				actualPinnedIdx = -1
 				stats, outgoing, meas = widerStats, widerOutgoing, widerMeas
 				fixedOverhead = computeFixedOverhead(outgoing, durable, classCtx, counter)
 			} else if idealSel.PrefixCount > 0 {
@@ -429,6 +438,11 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				}
 				if partialMeas.Window.InputTokens <= partialMeas.Window.InputLimit {
 					currentPrefixCount = idealSel.PrefixCount
+					actualTailStart = max(idealSel.TailStart, currentPrefixCount)
+					if actualTailStart > len(durable) {
+						actualTailStart = len(durable)
+					}
+					actualPinnedIdx = idealSel.PinnedRequestIndex
 					stats, outgoing, meas = partialStats, partialOutgoing, partialMeas
 					fixedOverhead = computeFixedOverhead(outgoing, durable, classCtx, counter)
 				}
@@ -459,11 +473,18 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		// Fast path / post-shedding / post-urgent success: request fits InputLimit.
 		if meas.Window.InputTokens <= meas.Window.InputLimit {
 			if pendingWarning != nil {
-				emitContextWarning(ctx, *pendingWarning)
-			} else if applyPrefixCut && (idealSel.Reduced || idealSel.Reason == summarizer.CutWindowConstrained || idealSel.Reason == summarizer.CutEmergencyArchive) {
-				if warn := ContextWarningFromSelection(idealSel, meas.Window.InputLimit); warn != nil {
-					emitContextWarning(ctx, *warn)
+				s.emitRunContextWarning(ctx, run, isChild, *pendingWarning, currentPrefixCount)
+			} else if applyPrefixCut {
+				if warn := actualProjectionWarning(
+					durable, classCtx, counter, meas.Window.TailTargetTokens,
+					currentPrefixCount, actualTailStart, actualPinnedIdx, meas.Window.InputLimit,
+				); warn != nil {
+					s.emitRunContextWarning(ctx, run, isChild, *warn, currentPrefixCount)
+				} else {
+					s.clearRunContextWarning(run)
 				}
+			} else {
+				s.clearRunContextWarning(run)
 			}
 			*request = outgoing
 			if !isChild {
@@ -505,13 +526,13 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 
 		if urgentSel.Reason == summarizer.CutBlocked {
 			if warn := ContextWarningFromSelection(urgentSel, meas.Window.InputLimit); warn != nil {
-				emitContextWarning(ctx, *warn)
+				s.emitRunContextWarning(ctx, run, isChild, *warn, currentPrefixCount)
 			}
 			return contextWindowError(meas.Window)
 		}
 
 		if !readToolAllowed {
-			emitContextWarning(ctx, ContextWarning{
+			s.emitRunContextWarning(ctx, run, isChild, ContextWarning{
 				Message:    "Request exceeds effective input window and session_context_read is unavailable for this run.",
 				Key:        "run_id",
 				ID:         run,
@@ -520,13 +541,13 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				Reason:     "session_context_read_unavailable",
 				Action:     "switch to a model with a larger context window, raise limits.context_tokens, or enable session_context_read",
 				Estimated:  !counter.Spec().Exact,
-			})
+			}, currentPrefixCount)
 			return contextWindowError(meas.Window)
 		}
 
 		if urgentAttempts >= 2 || s.Backstage == nil || urgentSel.PrefixCount == 0 || (applyPrefixCut && urgentSel.PrefixCount == currentPrefixCount) {
 			if warn := ContextWarningFromSelection(urgentSel, meas.Window.InputLimit); warn != nil {
-				emitContextWarning(ctx, *warn)
+				s.emitRunContextWarning(ctx, run, isChild, *warn, currentPrefixCount)
 			}
 			return contextWindowError(meas.Window)
 		}
@@ -580,7 +601,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			return contextWindowError(meas.Window)
 		}
 		if waitErr := handle.Wait(ctx); waitErr != nil && !errors.Is(waitErr, records.ErrConflict) {
-			emitContextWarning(ctx, ContextWarning{
+			s.emitRunContextWarning(ctx, run, isChild, ContextWarning{
 				Message:    "Urgent context consolidation failed; preserving intact tail without corrupting published manifest.",
 				Key:        "run_id",
 				ID:         run,
@@ -589,10 +610,64 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				Reason:     sanitizeWarningReason(waitErr),
 				Action:     "retry with a healthy summarizer provider or a larger context window",
 				Estimated:  !counter.Spec().Exact,
-			})
+			}, currentPrefixCount)
 			return fmt.Errorf("compact over-budget context: %w", waitErr)
 		}
 	}
+}
+
+// actualProjectionWarning reports a ContextWarning only when the active
+// outgoing projection genuinely omitted prefix messages AND kept fewer
+// eligible tail tokens than min(totalEligible, target).
+func actualProjectionWarning(
+	durable []ai.Message,
+	classCtx summarizer.ClassificationContext,
+	counter summarizer.Counter,
+	target int64,
+	prefixCount int,
+	tailStart int,
+	pinnedIdx int,
+	inputLimit int64,
+) *ContextWarning {
+	if prefixCount <= 0 || target <= 0 {
+		return nil
+	}
+	if tailStart < prefixCount {
+		tailStart = prefixCount
+	}
+	if tailStart > len(durable) {
+		tailStart = len(durable)
+	}
+	var totalEligible, retainedEligible int64
+	for i, msg := range durable {
+		origin := summarizer.ClassifyMessage(i, msg, classCtx)
+		if !summarizer.IsEligibleOrigin(origin) {
+			continue
+		}
+		toks := counter.CountMessage(msg)
+		totalEligible += toks
+		if i >= tailStart {
+			retainedEligible += toks
+		}
+	}
+	if retainedEligible >= min(totalEligible, target) {
+		return nil
+	}
+	reason := summarizer.CutWindowConstrained
+	if retainedEligible == 0 && pinnedIdx >= 0 {
+		reason = summarizer.CutEmergencyArchive
+	}
+	return ContextWarningFromSelection(summarizer.TailSelection{
+		PrefixCount:        prefixCount,
+		TailStart:          tailStart,
+		PinnedRequestIndex: pinnedIdx,
+		TailTokens:         retainedEligible,
+		TargetTokens:       target,
+		RetainedTokens:     retainedEligible,
+		Reason:             reason,
+		Reduced:            true,
+		Counter:            counter.Spec(),
+	}, inputLimit)
 }
 
 func (s *Service) scheduleBackgroundObservation(
