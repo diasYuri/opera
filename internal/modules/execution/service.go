@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 )
 
 const HarnessVersion = "opera-f1-y1.3.1"
+
+const UnlimitedMaxTurns = math.MaxInt32
 
 type Service struct {
 	ReadApprovalFile                 ApprovalFileReader
@@ -377,8 +380,8 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		run.Messages = []ai.Message{msg}
 	}
 	if initial {
-		// Older checkpoints carry a global deadline that also expires human input.
 		state.Agent.ToolTimeout = 0
+		state.Agent.MaxTurns = UnlimitedMaxTurns
 		run.InitialState = &state
 	}
 	// An explicit retry already has its unanswered user message in the

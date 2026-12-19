@@ -119,7 +119,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 		}
 		agentOptions := append(extensions.AgentOptions(),
 			work.AgentOption(),
-			agent.WithMaxTurns(64),
+			agent.WithMaxTurns(execution.UnlimitedMaxTurns),
 			agent.WithMaxRetries(0),
 			agent.WithStreamDefaults(providers.StreamOptions{
 				Timeout: timeout, MaxTokens: 4096, Reasoning: ai.ThinkingLevel(opts.Thinking),
