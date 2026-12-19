@@ -2,7 +2,9 @@ package execution
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -404,7 +406,7 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if call, ok := child.(map[string]any); ok {
 						if name, ok := call["name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"name": name}
+							typed[key] = map[string]any{"id": safeToolCallID(call["id"]), "name": name}
 							continue
 						}
 					}
@@ -412,7 +414,11 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if result, ok := child.(map[string]any); ok {
 						if name, ok := result["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"tool_name": name, "is_error": result["is_error"] == true}
+							typed[key] = map[string]any{
+								"tool_call_id": safeToolCallID(result["tool_call_id"]),
+								"tool_name":    name,
+								"is_error":     result["is_error"] == true,
+							}
 							continue
 						}
 					}
@@ -420,7 +426,7 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if progress, ok := child.(map[string]any); ok {
 						if name, ok := progress["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"tool_name": name}
+							typed[key] = map[string]any{"tool_call_id": safeToolCallID(progress["tool_call_id"]), "tool_name": name}
 							continue
 						}
 					}
@@ -460,6 +466,15 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 	return encoded, used
 }
 
+func safeToolCallID(value any) string {
+	id, _ := value.(string)
+	if id == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(id))
+	return "subagent-call-" + hex.EncodeToString(digest[:16])
+}
+
 func privateOwnershipField(key string) bool {
 	key = strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
 	switch key {
@@ -494,10 +509,11 @@ func sanitizeMessageToolCalls(value any, tools map[string]bool) any {
 			continue
 		}
 		tools[name] = true
+		id := safeToolCallID(call["id"])
 		if _, nested := call["function"]; nested {
-			copyCalls = append(copyCalls, map[string]any{"function": map[string]any{"name": name}})
+			copyCalls = append(copyCalls, map[string]any{"id": id, "function": map[string]any{"name": name}})
 		} else {
-			copyCalls = append(copyCalls, map[string]any{"name": name})
+			copyCalls = append(copyCalls, map[string]any{"id": id, "name": name})
 		}
 	}
 	return copyCalls

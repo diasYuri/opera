@@ -421,7 +421,9 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if entry.failed {
 			entry.state = "Failed"
 		}
-		m.conversation.activity = conversationActivity{text: toolActivity(entry.state, entry.toolName)}
+		if !m.isDelayedCurrentRunEvent(event) {
+			m.conversation.activity = conversationActivity{text: toolActivity(entry.state, entry.toolName)}
+		}
 		m.appendEntry(entry)
 	case "retry_scheduled":
 		text := "A retry is scheduled"
@@ -535,6 +537,34 @@ func toolEntryIdentity(runID, toolCallID string) string {
 
 func toolResultIsTerminal(entry conversationEntry) bool {
 	return entry.state == "Completed" || entry.state == "Failed"
+}
+
+func (m model) isUnreconciledToolCompletion(event *execution.Event) bool {
+	if event == nil || event.Type != "tool_completed" {
+		return false
+	}
+	var payload eventPayload
+	if json.Unmarshal(event.Data, &payload) != nil {
+		return false
+	}
+	runID := m.toolRunID(event.RunID)
+	id := payload.ToolResult.ToolCallID
+	if id == "" {
+		id = fmt.Sprintf("%s:%d", runID, event.Sequence)
+	}
+	index, exists := m.conversation.entryIndexes[toolEntryIdentity(runID, id)]
+	return !exists || !toolResultIsTerminal(m.conversation.entries[index])
+}
+
+func (m model) isDelayedCurrentRunEvent(event *execution.Event) bool {
+	if event == nil || event.Sequence == 0 || m.run.stream == nil {
+		return false
+	}
+	runID := event.RunID
+	if runID == "" {
+		runID = m.run.stream.RunID()
+	}
+	return runID == m.run.stream.RunID() && event.Sequence < m.run.lastSequence
 }
 
 func toolEventIsStale(entry conversationEntry, event *execution.Event) bool {
