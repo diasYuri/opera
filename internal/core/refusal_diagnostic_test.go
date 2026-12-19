@@ -83,7 +83,7 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 				t.Fatalf("captured message count = %d, want user brief, tool call, and tool result", len(captured.Messages))
 			}
 			brief := captured.Messages[0]
-			if brief.Role != ai.RoleUser || !strings.Contains(capturedMessageText(brief), "Assignment: review\n") || !strings.Contains(capturedMessageText(brief), "Objective: Use $opera to review a harmless Go fixture") || !strings.Contains(capturedMessageText(brief), "Deliverable: Return concise findings") {
+			if brief.Role != ai.RoleUser || !strings.Contains(capturedMessageText(brief), "Assignment: review\n") || !strings.Contains(capturedMessageText(brief), "Objective: Use $opera to review a harmless Go fixture") || !strings.Contains(capturedMessageText(brief), "Acceptance criteria: Return concise findings") {
 				t.Fatalf("captured user brief = %+v", brief)
 			}
 			call := captured.Messages[1]

@@ -174,6 +174,205 @@ func TestDelegationProviderCanChooseLocalForTrivialWork(t *testing.T) {
 	}
 }
 
+func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	script := &briefScript{childRequests: make(map[string]providers.StreamRequest), childNodes: make(map[string]string)}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return briefProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	parentObjective := "Review the parser contract and keep the existing blank-line behavior." + strings.Repeat(" Preserve relevant API compatibility.", 700)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: parentObjective}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("delegation result = %+v, %v", result, err)
+	}
+
+	script.mu.Lock()
+	brief := script.childRequests[childIDForNode(script.childNodes, "dependent")]
+	dependentID := childIDForNode(script.childNodes, "dependent")
+	parentSession := script.parentSession
+	dependentNode := script.childNodes[dependentID]
+	boardShared := script.boardShared
+	script.mu.Unlock()
+	if dependentID == "" || dependentNode != "dependent" {
+		t.Fatalf("dependent child request was not observed: id=%q node=%q", dependentID, dependentNode)
+	}
+	if !boardShared {
+		t.Fatal("dependent child did not receive the prerequisite's authorized board message")
+	}
+	briefText := providerUserText(brief)
+	for _, want := range []string{
+		"Review the parser contract and keep the existing blank-line behavior.",
+		"Verify parser compatibility against the accepted finding",
+		"Confirm blank-line compatibility with a regression check",
+		"Declared read scope: internal/parser",
+		"Accepted dependency evidence",
+		"Parent accepted: docs/parser-contract.md confirms blank lines are ignored.",
+		"Dependency result: The parser ignores blank lines under the current contract.",
+		"Available tools are listed with this request",
+	} {
+		if !strings.Contains(briefText, want) {
+			t.Errorf("dependent child brief missing %q:\n%s", want, briefText)
+		}
+	}
+	if len(briefText) > 16*1024 {
+		t.Errorf("delegation brief has %d bytes, exceeds the 16 KiB cap", len(briefText))
+	}
+	if !strings.Contains(briefText, "… [truncated]") {
+		t.Error("large parent objective and accepted result were not visibly bounded in the child brief")
+	}
+	if !hasContextTool(brief.Context.Tools, "read_file") {
+		t.Error("child did not receive the runtime-advertised read_file tool")
+	}
+	if brief.Options.SessionID == "" || brief.Options.SessionID == parentSession || brief.Options.SessionID != dependentID {
+		t.Errorf("child session identity = %q, parent session = %q, child run = %q", brief.Options.SessionID, parentSession, dependentID)
+	}
+
+	parentMetadata, err := runtime.Service.Metadata(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childMetadata, err := runtime.Service.Metadata(ctx, dependentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childMetadata.ParentID != result.ID || childMetadata.ToolGeneration != parentMetadata.ToolGeneration || childMetadata.SkillGeneration != parentMetadata.SkillGeneration {
+		t.Errorf("child checkpoint identity/generations = parent %q, tools %q, skills %q; want parent %q, tools %q, skills %q",
+			childMetadata.ParentID, childMetadata.ToolGeneration, childMetadata.SkillGeneration,
+			result.ID, parentMetadata.ToolGeneration, parentMetadata.SkillGeneration)
+	}
+}
+
+type briefScript struct {
+	mu            sync.Mutex
+	rootID        string
+	rootTurn      int
+	parentSession string
+	boardShared   bool
+	childRequests map[string]providers.StreamRequest
+	childNodes    map[string]string
+}
+
+type briefProvider struct {
+	*providertest.FakeProvider
+	script *briefScript
+}
+
+func (briefProvider) ID() string { return "openai" }
+
+func (p briefProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+		p.script.parentSession = request.Options.SessionID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID != rootID {
+		node := ""
+		for _, candidate := range []string{"prerequisite", "dependent"} {
+			if strings.Contains(providerUserText(request), "Assignment: "+candidate+"\n") {
+				node = candidate
+			}
+		}
+		p.script.childRequests[request.Options.RunID] = request
+		p.script.childNodes[request.Options.RunID] = node
+		p.script.mu.Unlock()
+		if node == "prerequisite" && !hasToolResult(request, "subagent_post") {
+			return fakeEvents(ctx, request, toolCall("brief-board-post", "subagent_post", `{"kind":"finding","body":"The blank-line contract is accepted; preserve it."}`))
+		}
+		if node == "dependent" && !hasToolResult(request, "subagent_read") {
+			return fakeEvents(ctx, request, toolCall("brief-board-read", "subagent_read", `{}`))
+		}
+		if node == "dependent" {
+			if !strings.Contains(providerToolResult(request, "subagent_read"), "The blank-line contract is accepted; preserve it.") {
+				return nil, errors.New("dependent child could not read the prerequisite's board finding")
+			}
+			p.script.mu.Lock()
+			p.script.boardShared = true
+			p.script.mu.Unlock()
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parser ignores blank lines under the current contract. " + strings.Repeat("Additional accepted detail. ", 220)})
+	}
+	turn := p.script.rootTurn
+	p.script.rootTurn++
+	p.script.mu.Unlock()
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("brief-plan", "subagent_plan", `{"decision":"delegate","reason":"verify accepted parser evidence before compatibility review","nodes":[{"id":"prerequisite","objective":"Inspect the parser contract","deliverable":"Identify the blank-line behavior","owner":"child","read_scope":["docs"]},{"id":"dependent","objective":"Verify parser compatibility against the accepted finding","deliverable":"Confirm blank-line compatibility with a regression check","owner":"child","depends_on":["prerequisite"],"read_scope":["internal/parser"]}]}`))
+	case 1, 3:
+		plan, err := scriptPlan(request)
+		if err != nil {
+			return nil, err
+		}
+		node := "prerequisite"
+		if turn == 3 {
+			node = "dependent"
+		}
+		return fakeEvents(ctx, request, toolCall("brief-wait-"+node, "subagent_wait", mustJSON(map[string]string{"id": childID(plan, node)})))
+	case 2:
+		return fakeEvents(ctx, request, toolCall("brief-accept-prerequisite", "subagent_review", `{"node_id":"prerequisite","decision":"accept","evidence":"docs/parser-contract.md confirms blank lines are ignored."}`))
+	case 4:
+		return fakeEvents(ctx, request, toolCall("brief-accept-dependent", "subagent_review", `{"node_id":"dependent","decision":"accept","evidence":"the compatibility regression preserves the accepted behavior."}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The delegated parser review is complete."})
+	}
+}
+
+func providerUserText(request providers.StreamRequest) string {
+	var text strings.Builder
+	for _, message := range request.Context.Messages {
+		if message.Role != ai.RoleUser {
+			continue
+		}
+		for _, block := range message.Content {
+			if block.Type == ai.ContentText {
+				text.WriteString(block.Text)
+				text.WriteByte('\n')
+			}
+		}
+	}
+	return text.String()
+}
+
+func providerToolResult(request providers.StreamRequest, name string) string {
+	var text strings.Builder
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != name {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			if block.Type == "text" {
+				text.WriteString(block.Text)
+			}
+		}
+	}
+	return text.String()
+}
+
+func childIDForNode(nodes map[string]string, node string) string {
+	for id, candidate := range nodes {
+		if candidate == node {
+			return id
+		}
+	}
+	return ""
+}
+
+func hasContextTool(tools []ai.Tool, name string) bool {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 func TestDelegationProviderCycleIsRejectedWithoutPartialChildren(t *testing.T) {
 	cfg := configuration(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
