@@ -48,10 +48,21 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 	report := execution.SupervisionSnapshot{
 		RunID: "root-run",
 		Plan:  &execution.SupervisionPlan{Decision: "delegate", Reason: "delegation_selected", Revision: 2, State: "review", NextAction: "inspect_evidence_and_review"},
-		Assignments: []execution.SupervisionAssignment{{
-			NodeID: "review-cli", RunID: "child-run", State: "review", Reason: "awaiting_parent_review", Attempt: 2,
-			Evidence: execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
-		}},
+		Assignments: []execution.SupervisionAssignment{
+			{
+				NodeID: "old-review", RunID: "old-run", State: "rejected", RunState: "completed", DeliveryState: "rejected", Archived: true,
+				CurrentNodeID: "retry-review", CurrentAttempt: 2, Reason: "rejected_archived", Attempt: 1,
+				Evidence: execution.EvidenceProjection{Available: true, Kind: "review_recorded"}, NextAction: "inspect_history_and_current_attempt",
+			},
+			{
+				NodeID: "retry-review", RunID: "child-run", State: "accepted", RunState: "completed", DeliveryState: "accepted", Reason: "accepted_by_parent", Attempt: 2,
+				Evidence: execution.EvidenceProjection{Available: true, Kind: "parent_review"}, NextAction: "continue_dependent_work",
+			},
+			{
+				NodeID: "review-cli", RunID: "review-run", State: "review", RunState: "completed", DeliveryState: "awaiting_review", Reason: "awaiting_parent_review", Attempt: 2,
+				Evidence: execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
+			},
+		},
 	}
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -62,7 +73,7 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
 	}
 	view := ansi.Strip(m.View().Content)
-	for _, want := range []string{"awaiting_parent_review", "attempt 2", "evidence available", "inspect_evidence_and_review"} {
+	for _, want := range []string{"old-review · rejected · archived", "run completed", "delivery rejected", "current retry-review #2", "retry-review · accepted", "delivery accepted", "attempt 2", "evidence available", "inspect_evidence_and_review"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
 		}

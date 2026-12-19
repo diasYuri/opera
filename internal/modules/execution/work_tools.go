@@ -126,6 +126,16 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					return tools.ToolResponse{}, listErr
 				}
 				if w.delegationModeForRun(req.RunID) == delegationPlanned {
+					supervision, supervisionErr := w.Supervision(ctx, req.RunID)
+					if supervisionErr != nil {
+						return tools.ToolResponse{}, supervisionErr
+					}
+					byRun := make(map[string]SupervisionAssignment, len(supervision.Assignments))
+					for _, assignment := range supervision.Assignments {
+						if assignment.RunID != "" {
+							byRun[assignment.RunID] = assignment
+						}
+					}
 					for i := range children {
 						c := &children[i]
 						if c.Extra == nil {
@@ -134,6 +144,27 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						c.Extra["attempt"], err = json.Marshal(c.attempt)
 						if err != nil {
 							return tools.ToolResponse{}, err
+						}
+						if assignment, ok := byRun[c.ID]; ok {
+							for key, value := range map[string]any{
+								"node_id": assignment.NodeID, "run_state": assignment.RunState,
+								"delivery_state": assignment.DeliveryState, "archived": assignment.Archived,
+							} {
+								c.Extra[key], err = json.Marshal(value)
+								if err != nil {
+									return tools.ToolResponse{}, err
+								}
+							}
+							if assignment.CurrentNodeID != "" {
+								c.Extra["current_node_id"], err = json.Marshal(assignment.CurrentNodeID)
+								if err != nil {
+									return tools.ToolResponse{}, err
+								}
+								c.Extra["current_attempt"], err = json.Marshal(assignment.CurrentAttempt)
+								if err != nil {
+									return tools.ToolResponse{}, err
+								}
+							}
 						}
 					}
 				}

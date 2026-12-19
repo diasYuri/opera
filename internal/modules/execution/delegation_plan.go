@@ -52,6 +52,7 @@ type DelegationNode struct {
 	Attempt          uint64                `json:"attempt,omitempty"`
 	Evidence         string                `json:"evidence,omitempty"`
 	Rejected         string                `json:"rejected,omitempty"`
+	SupersededBy     string                `json:"superseded_by,omitempty"`
 	ContextReadGrant *ContextReadRootGrant `json:"context_read_grant,omitempty"`
 }
 
@@ -178,6 +179,7 @@ func normalizeDelegationPlan(plan DelegationPlan, workspace string) (DelegationP
 		copyPlan.Nodes[i].Attempt = 0
 		copyPlan.Nodes[i].Evidence = ""
 		copyPlan.Nodes[i].Rejected = ""
+		copyPlan.Nodes[i].SupersededBy = ""
 	}
 	copyPlan.Workspace = workspace
 	return copyPlan, nil

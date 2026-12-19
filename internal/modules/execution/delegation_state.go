@@ -190,7 +190,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 		old[node.ID] = node
 	}
 	proposed.RejectedHistory = append([]DelegationNode(nil), current.RejectedHistory...)
-	replacements := make(map[string]int)
+	replacements := make(map[string][]int)
 	newNodes := make(map[string]bool, len(proposed.Nodes))
 	for i := range proposed.Nodes {
 		node := &proposed.Nodes[i]
@@ -202,7 +202,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 					return fmt.Errorf("delegation node %q was rejected; choose a fresh ID", node.ID)
 				}
 			}
-			replacements[node.TaskID]++
+			replacements[node.TaskID] = append(replacements[node.TaskID], i)
 			continue
 		}
 		if committedDelegationState(prior.State) && !sameDelegationAssignment(prior, *node) {
@@ -216,9 +216,22 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.Rejected = prior.Rejected
 		}
 	}
+	usedReplacement := make(map[string]int)
 	for _, prior := range current.Nodes {
-		if prior.State == "rejected" && !newNodes[prior.ID] && replacements[prior.TaskID] > 0 {
-			replacements[prior.TaskID]--
+		if prior.State == "rejected" && !newNodes[prior.ID] {
+			candidates := replacements[prior.TaskID]
+			candidateIndex := usedReplacement[prior.TaskID]
+			if candidateIndex >= len(candidates) {
+				return fmt.Errorf("rejected delegation node %q must be replaced with a fresh node for task %q", prior.ID, prior.TaskID)
+			}
+			replacementID := proposed.Nodes[candidates[candidateIndex]].ID
+			usedReplacement[prior.TaskID] = candidateIndex + 1
+			prior.SupersededBy = replacementID
+			for i := range proposed.RejectedHistory {
+				if proposed.RejectedHistory[i].SupersededBy == prior.ID {
+					proposed.RejectedHistory[i].SupersededBy = replacementID
+				}
+			}
 			proposed.RejectedHistory = append(proposed.RejectedHistory, prior)
 			continue
 		}
