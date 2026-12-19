@@ -358,7 +358,9 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 		}
 		switch child.Status {
 		case ChildCompleted, ChildFailed, ChildCanceled, ChildWaitingApproval:
-			if job != nil {
+			// A failed child is a settled supervision result. Its execution error
+			// is available on the child record; it must not fail the parent run.
+			if job != nil && child.Status != ChildFailed {
 				return job.err
 			}
 			return nil
@@ -418,6 +420,9 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 			return agent.ErrOperationInDoubt
 		}
 		if current.Status == ChildCanceled && current.ExplicitCancel {
+			continue
+		}
+		if current.Status == ChildFailed {
 			continue
 		}
 		if current.Status != ChildCompleted {
