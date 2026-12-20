@@ -534,53 +534,12 @@ func scheduledDelegationRecoveryError(err error) error {
 }
 
 func (w *Work) Recover(ctx context.Context, parent string) error {
-	children, err := w.Children(ctx, parent)
+	children, superseded, err := w.recoveryTree(ctx, parent)
 	if err != nil {
-		return recoveryPersistenceError("list child assignments before recovery", err)
+		return recoveryPersistenceError("inspect child tree before recovery", err)
 	}
-	superseded, err := w.supersededDelegationChildren(ctx, parent)
-	if err != nil {
-		return recoveryPersistenceError("load active delegation assignments before recovery", err)
-	}
-	for _, child := range children {
-		if child.Depth > w.MaxDepth {
-			return errors.New("persisted child exceeds current depth limit")
-		}
-		pending, err := w.pendingChildOperation(ctx, child.ID)
-		if err != nil {
-			return recoveryPersistenceError("inspect child operation before dispatch recovery", err)
-		}
-		if pending {
-			lockRelease, locked, lockErr := w.lockStoppedChildProcess(ctx, child)
-			if lockErr != nil {
-				return lockErr
-			}
-			if child.Status == ChildRunning {
-				if !locked {
-					return ErrChildrenPending
-				}
-				completed, reconcileErr := w.reconcileStoppedChild(ctx, child)
-				lockRelease()
-				if errors.Is(reconcileErr, agent.ErrOperationInDoubt) {
-					return reconcileErr
-				}
-				if reconcileErr != nil {
-					return reconcileErr
-				}
-				if !completed {
-					return ErrChildrenPending
-				}
-				return agent.ErrOperationInDoubt
-			}
-			lockRelease()
-			return w.pendingChildRecoveryResult(ctx, child)
-		}
-		if _, archived := superseded[child.ID]; archived {
-			continue
-		}
-		if child.Outcome.ExitCode == 4 {
-			return agent.ErrOperationInDoubt
-		}
+	if err := w.recoverTreeBlockers(ctx, children, superseded); err != nil {
+		return err
 	}
 	if w.Service != nil && w.delegationModeForRun(parent).planned() {
 		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
@@ -593,28 +552,22 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			return fmt.Errorf("load delegation plan before recovery: %w", err)
 		}
 	}
-	children, err = w.Children(ctx, parent)
+	children, superseded, err = w.recoveryTree(ctx, parent)
 	if err != nil {
-		return recoveryPersistenceError("reload child assignments during recovery", err)
+		return recoveryPersistenceError("reload child tree during recovery", err)
+	}
+	if err := w.recoverTreeBlockers(ctx, children, superseded); err != nil {
+		return err
 	}
 	for _, child := range children {
-		if child.Depth > w.MaxDepth {
-			return errors.New("persisted child exceeds current depth limit")
+		if child.ParentID != parent {
+			continue
 		}
-		if child.Status != ChildRunning {
-			pending, err := w.pendingChildOperation(ctx, child.ID)
-			if err != nil {
-				return recoveryPersistenceError("inspect child operation before recovery", err)
-			}
-			if pending {
-				return w.pendingChildRecoveryResult(ctx, child)
-			}
+		if err := w.recoverTreeBlockers(ctx, []Child{child}, superseded); err != nil {
+			return err
 		}
 		if _, archived := superseded[child.ID]; archived {
 			continue
-		}
-		if child.Outcome.ExitCode == 4 {
-			return agent.ErrOperationInDoubt
 		}
 		if child.ExplicitCancel || child.Status == ChildCompleted || child.Status == ChildWaitingApproval || child.Status == ChildFailed || child.Status == ChildCanceled {
 			continue
