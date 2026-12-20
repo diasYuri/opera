@@ -125,7 +125,16 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				if listErr != nil {
 					return tools.ToolResponse{}, listErr
 				}
-				if w.delegationModeForRun(req.RunID) == delegationPlanned {
+				useSupervision := w.delegationModeForRun(req.RunID) == delegationPlanned
+				if !useSupervision && w.Store != nil {
+					_, planErr := w.GetDelegationPlan(ctx, req.RunID)
+					if planErr == nil {
+						useSupervision = true
+					} else if !errors.Is(planErr, sql.ErrNoRows) {
+						return tools.ToolResponse{}, planErr
+					}
+				}
+				if useSupervision {
 					supervision, supervisionErr := w.Supervision(ctx, req.RunID)
 					if supervisionErr != nil {
 						return tools.ToolResponse{}, supervisionErr
