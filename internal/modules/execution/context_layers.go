@@ -241,12 +241,31 @@ func deriveFromWorkAndSupervision(
 		hasBlocked       bool
 		allAccepted      = plan != nil && len(plan.Nodes) > 0
 	)
+	type rejectedAttemptIdentity struct {
+		nodeID  string
+		attempt uint64
+	}
+	type rejectedAttemptRecord struct {
+		index  int
+		reason string
+	}
+	rejectedAttemptRecords := make(map[rejectedAttemptIdentity]rejectedAttemptRecord)
 	recordRejectedAttempt := func(rejected DelegationNode) {
 		if int(rejected.Attempt) > maxAttempt {
 			maxAttempt = int(rejected.Attempt)
 		}
-		summary := formatRejectedAttempt(rejected)
-		state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, summary)
+		identity := rejectedAttemptIdentity{nodeID: rejected.ID, attempt: rejected.Attempt}
+		reason := strings.TrimSpace(contextdata.RedactText(rejected.Rejected))
+		if record, ok := rejectedAttemptRecords[identity]; ok {
+			if record.reason == "" && reason != "" {
+				state.RejectedAttempts[record.index] = formatRejectedAttempt(rejected)
+				record.reason = reason
+				rejectedAttemptRecords[identity] = record
+			}
+		} else {
+			rejectedAttemptRecords[identity] = rejectedAttemptRecord{index: len(state.RejectedAttempts), reason: reason}
+			state.RejectedAttempts = append(state.RejectedAttempts, formatRejectedAttempt(rejected))
+		}
 		if rejected.ID != "" {
 			state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "node:"+rejected.ID)
 		}
@@ -255,6 +274,7 @@ func deriveFromWorkAndSupervision(
 		}
 		state.History = appendClosedTaskHistory(state.History, summarizer.TaskHistoryEntry{
 			TaskID:    rejected.TaskID,
+			NodeID:    rejected.ID,
 			Objective: truncateExecRunes(contextdata.RedactText(rejected.Objective), maxObjectiveRunes),
 			Status:    "rejected",
 			Reason:    truncateExecRunes(contextdata.RedactText(rejected.Rejected), maxObjectiveRunes),
@@ -626,11 +646,18 @@ func appendClosedTaskHistory(history []summarizer.TaskHistoryEntry, entry summar
 	if strings.TrimSpace(entry.Objective) == "" {
 		return history
 	}
-	for _, existing := range history {
-		if existing.TaskID == entry.TaskID &&
+	for i := range history {
+		existing := &history[i]
+		sameNodeAttempt := entry.NodeID != "" && existing.NodeID == entry.NodeID && existing.Attempt == entry.Attempt
+		sameClosedObjective := entry.NodeID == "" && existing.NodeID == "" &&
+			existing.TaskID == entry.TaskID &&
 			normalizeGoalText(existing.Objective) == normalizeGoalText(entry.Objective) &&
 			existing.Status == entry.Status &&
-			existing.Attempt == entry.Attempt {
+			existing.Attempt == entry.Attempt
+		if sameNodeAttempt || sameClosedObjective {
+			if strings.TrimSpace(existing.Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
+				existing.Reason = entry.Reason
+			}
 			return history
 		}
 	}

@@ -92,6 +92,7 @@ func (r RuleEntry) CanonicalReplacedBy() string {
 // active task layer.
 type TaskHistoryEntry struct {
 	TaskID    string    `json:"task_id,omitempty"`
+	NodeID    string    `json:"node_id,omitempty"`
 	Objective string    `json:"objective"`
 	Status    string    `json:"status,omitempty"`
 	Outcome   string    `json:"outcome,omitempty"`
