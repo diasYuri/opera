@@ -63,14 +63,17 @@ tentativa vigente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloquei
 o retry até reconciliação explícita. Retomar um checkpoint existente segue o Y
 e continua no mesmo run; não cria uma tentativa de correção. Depois de duas
 entregas inválidas para a mesma atribuição, a orientação e a projeção preferem
-`subagent_takeover`; um novo retry deve mudar a estratégia. A projeção só prefere
-`subagent_takeover` quando a atribuição atual está bloqueada ou rejeitada, o run
-filho registrado existe e terminou, e não há efeito `pending`/`in_doubt`. Um
-run ainda ativo mantém a ação de monitoramento, a ausência do registro de filho
-mantém revisão ou replanejamento, e efeitos pendentes preservam a reconciliação
-obrigatória. A supervisão persiste diagnósticos sanitizados de falta
-de progresso por run. Dois erros equivalentes consecutivos apresentam inspeção
-do estado atual e mudança de estratégia como recuperação. Três replanejamentos
+`subagent_takeover` somente quando a atribuição é do filho, está bloqueada ou
+rejeitada, o run registrado existe e terminou, e não há efeito `pending`/`in_doubt`;
+um novo retry deve mudar a estratégia. Uma rejeição de atribuição do pai exige
+replanejamento com um novo ID, pois o takeover aceita apenas atribuições do
+filho. A orientação de conclusão aplica as mesmas verificações de proprietário,
+estado final e efeitos antes de recomendar takeover. Um filho ainda ativo mantém
+a ação de monitoramento ou espera; a ausência do registro mantém revisão ou
+replanejamento, e efeitos pendentes preservam a reconciliação obrigatória. A
+supervisão persiste diagnósticos sanitizados de falta de progresso por run. Dois
+erros equivalentes consecutivos apresentam inspeção do estado atual e mudança de
+estratégia como recuperação. Três replanejamentos
 ou revisões idempotentes equivalentes sem avanço apresentam a mesma recuperação.
 A assinatura de plano usa escopos normalizados pelo planejador, e a identidade do
 nó integra a assinatura de erro de revisão obsoleta. Replays de rejeições

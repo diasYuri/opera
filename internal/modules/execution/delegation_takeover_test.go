@@ -402,6 +402,125 @@ func TestSupervisionOnlyPrefersTakeoverWhenChildIsEligible(t *testing.T) {
 	}
 }
 
+func TestCompletionGuidanceReconcilesUncertainRejectedChildBeforeTakeover(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "rejected", "failed", []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}})
+	plan.Nodes[0].History = []DelegationAttempt{
+		{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+		{Attempt: 2, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	supervision, err := work.Supervision(ctx, "root")
+	var current SupervisionAssignment
+	for _, assignment := range supervision.Assignments {
+		if assignment.NodeID == "repair" && !assignment.Archived {
+			current = assignment
+		}
+	}
+	if err != nil || current.NextAction != "reconcile_uncertain_effect" {
+		t.Fatalf("supervision did not require effect reconciliation: %+v err=%v", supervision.Assignments, err)
+	}
+
+	a := agent.New(nil, nil)
+	decision, err := work.beforeDelegationComplete(ctx, a, "root")
+	if err != nil || decision != agent.CompletionContinue {
+		t.Fatalf("completion decision=%v err=%v", decision, err)
+	}
+	steering := a.Snapshot().PendingSteering
+	if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 {
+		t.Fatalf("completion guidance was not published: %+v", steering)
+	}
+	text := steering[len(steering)-1].Content[0].Text
+	if !strings.Contains(text, "reconcile") || strings.Contains(text, "subagent_takeover") {
+		t.Fatalf("completion guidance disagrees with supervision: %q", text)
+	}
+}
+
+func TestFailedChildCompletionGuidanceReconcilesUncertainEffectBeforeTakeover(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "blocked", "failed", []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}})
+	plan.Nodes[0].History = []DelegationAttempt{
+		{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+		{Attempt: 2, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	supervision, err := work.Supervision(ctx, "root")
+	var current SupervisionAssignment
+	for _, assignment := range supervision.Assignments {
+		if assignment.NodeID == "repair" && !assignment.Archived {
+			current = assignment
+		}
+	}
+	if err != nil || current.NextAction != "reconcile_uncertain_effect" {
+		t.Fatalf("supervision did not require effect reconciliation: %+v err=%v", supervision.Assignments, err)
+	}
+
+	a := agent.New(nil, nil)
+	decision, err := work.beforeDelegationComplete(ctx, a, "root")
+	if err != nil || decision != agent.CompletionContinue {
+		t.Fatalf("completion decision=%v err=%v", decision, err)
+	}
+	steering := a.Snapshot().PendingSteering
+	if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 {
+		t.Fatalf("completion guidance was not published: %+v", steering)
+	}
+	text := steering[len(steering)-1].Content[0].Text
+	if !strings.Contains(text, "reconcile") || strings.Contains(text, "subagent_takeover") {
+		t.Fatalf("completion guidance disagrees with supervision: %q", text)
+	}
+}
+
+func TestSupervisionDoesNotRecommendTakeoverForParentOwnedRejection(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "rejected", "completed", nil)
+	plan.Nodes[0].Attempt = 2
+	plan.Nodes[0].DeliveryState = "invalid"
+	plan.Nodes[0].History = []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	child, err := work.child(ctx, plan.Nodes[0].ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.attempt = 2
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+
+	taken, err := work.TakeoverDelegationNode(ctx, "root", "repair", plan.Revision, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := work.ReviewDelegationNode(ctx, "root", "repair", "reject", "parent attempt needs a new plan", taken.Nodes[0].Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.TakeoverDelegationNode(ctx, "root", "repair", rejected.Revision, rejected.Nodes[0].Attempt); err == nil {
+		t.Fatal("parent-owned rejected attempt was taken over")
+	}
+
+	snapshot, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, assignment := range snapshot.Assignments {
+		if assignment.NodeID == "repair" && !assignment.Archived {
+			if assignment.AssignmentOwner != "parent" || assignment.NextAction != "review_or_replan" {
+				t.Fatalf("parent-owned rejection has invalid recovery guidance: %+v", assignment)
+			}
+			return
+		}
+	}
+	t.Fatalf("current assignment missing from supervision: %+v", snapshot.Assignments)
+}
+
 func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	ctx := context.Background()
 	t.Run("legacy recorded close replay", func(t *testing.T) {

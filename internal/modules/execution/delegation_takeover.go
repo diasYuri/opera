@@ -58,7 +58,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 		if currentAttempt != attempt {
 			return DelegationPlan{}, fmt.Errorf("takeover refers to attempt %d; current attempt is %d", attempt, currentAttempt)
 		}
-		if node.Owner != "child" || node.State != "blocked" && node.State != "rejected" {
+		if !takeoverAssignmentEligible(node) {
 			return DelegationPlan{}, errors.New("only a blocked or rejected child assignment can be taken over")
 		}
 		if err := w.validateTakeoverChild(ctx, parent, node); err != nil {
@@ -166,12 +166,20 @@ type takeoverChildReadiness uint8
 
 const (
 	takeoverChildReady takeoverChildReadiness = iota
+	takeoverChildIneligible
 	takeoverChildMissing
 	takeoverChildActive
 	takeoverChildEffectUncertain
 )
 
+func takeoverAssignmentEligible(node DelegationNode) bool {
+	return node.Owner == "child" && (node.State == "blocked" || node.State == "rejected")
+}
+
 func (w *Work) takeoverChildReadiness(ctx context.Context, parent string, node DelegationNode, child Child, hasChild bool) (takeoverChildReadiness, error) {
+	if !takeoverAssignmentEligible(node) {
+		return takeoverChildIneligible, nil
+	}
 	if node.ChildID == "" {
 		return takeoverChildReady, nil
 	}
@@ -198,4 +206,24 @@ func (w *Work) takeoverChildReadiness(ctx context.Context, parent string, node D
 		return takeoverChildEffectUncertain, nil
 	}
 	return takeoverChildReady, nil
+}
+
+func (w *Work) delegationTakeoverReadiness(ctx context.Context, parent string, node DelegationNode) (takeoverChildReadiness, Child, error) {
+	if !takeoverAssignmentEligible(node) {
+		return takeoverChildIneligible, Child{}, nil
+	}
+	if node.ChildID == "" {
+		readiness, err := w.takeoverChildReadiness(ctx, parent, node, Child{}, false)
+		return readiness, Child{}, err
+	}
+	child, err := w.child(ctx, node.ChildID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, Child{}, false)
+			return readiness, Child{}, readinessErr
+		}
+		return takeoverChildIneligible, Child{}, fmt.Errorf("load assignment child before takeover readiness: %w", err)
+	}
+	readiness, err := w.takeoverChildReadiness(ctx, parent, node, child, true)
+	return readiness, child, err
 }
