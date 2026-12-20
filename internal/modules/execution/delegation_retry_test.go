@@ -478,6 +478,75 @@ func TestDispatchFailureDoesNotBlockNewerQueuedAttempt(t *testing.T) {
 	}
 }
 
+func TestReservationRechecksDependenciesAfterPlanRevision(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	work.MaxConcurrent = 1
+	node := DelegationNode{
+		ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair",
+		Owner: "child", State: "pending", Attempt: 2,
+	}
+	plan := DelegationPlan{
+		ParentID: "root", RootID: "root", Revision: 5, Decision: "delegate", Reason: "reserve an assignment without dependencies",
+		Nodes: []DelegationNode{node},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	barrier := &delegationRetryReservationBarrierRecords{
+		delegationMemoryRecords: store,
+		reserved:                make(chan struct{}),
+		release:                 make(chan struct{}),
+	}
+	work.Store = barrier
+
+	results := make(chan struct {
+		plan DelegationPlan
+		err  error
+	}, 1)
+	go func() {
+		result, scheduleErr := work.ScheduleDelegationPlan(ctx, "root")
+		results <- struct {
+			plan DelegationPlan
+			err  error
+		}{plan: result, err: scheduleErr}
+	}()
+	select {
+	case <-barrier.reserved:
+	case <-ctx.Done():
+		t.Fatalf("attempt 2 did not reach reservation CAS: %v", ctx.Err())
+	}
+
+	node.DependsOn = []string{"parent-prerequisite"}
+	plan.Revision = 6
+	plan.Nodes = []DelegationNode{
+		node,
+		{ID: "parent-prerequisite", TaskID: "task-prerequisite", Objective: "Complete the prerequisite", Deliverable: "Parent work is complete", Owner: "parent", State: "running"},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	close(barrier.release)
+
+	select {
+	case result := <-results:
+		if result.err != nil {
+			t.Fatalf("schedule returned an error after rechecking the revised plan: %v", result.err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("schedule did not finish after the plan revision: %v", ctx.Err())
+	}
+	current, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentNode, found := delegationNodeByID(current, "repair")
+	if !found || currentNode.State != "pending" || currentNode.ChildID != "" {
+		t.Fatalf("dependency-blocked assignment was reserved or dispatched: %+v", currentNode)
+	}
+}
+
 func TestRetryReplayKeepsLogicalAttemptAfterChildLeaseReclaim(t *testing.T) {
 	ctx := context.Background()
 	work, store, _ := takeoverFixture(t, "rejected", "completed", nil)
