@@ -115,6 +115,22 @@ no run alvo (código 3); operação `pending`/`in_doubt` bloqueia a retomada e e
 reconciliação explícita (código 4). Cancelar ou fechar o processo não desfaz
 efeitos já enviados.
 
+A recuperação deriva as tentativas ativas dos nós vigentes do plano. IDs de runs
+arquivados em `history` ou `rejected_history` permanecem disponíveis para
+inspeção, mas não são redistribuídos. O contador de posse do run filho continua
+independente do número da tentativa lógica da atribuição. Antes de ignorar um
+run arquivado, a recuperação ainda verifica operações incertas e bloqueia a
+árvore quando encontra um efeito pendente. Uma falha de leitura ou gravação da
+persistência interrompe a recuperação com erro visível e orienta a resolver o
+problema de armazenamento antes de repetir a retomada; ela não infere sucesso
+nem suprime o erro.
+
+Ao retomar uma aprovação da árvore, o ID informado seleciona o run filho que a
+solicitou, mesmo que outros filhos tenham aprovações pendentes. O executor recebe
+o ID desse filho e a decisão original; depois, as demais aprovações continuam
+pendentes nos respectivos runs. Uma aprovação de filho nunca é encaminhada como
+autorização da raiz.
+
 Inspeção, export e projeções de supervisão são somente leitura e não iniciam
 providers ou filhos. A projeção exibe estado, tentativa, classe de evidência,
 checkpoint e próxima ação; não expõe prompts, mensagens, texto de revisão ou

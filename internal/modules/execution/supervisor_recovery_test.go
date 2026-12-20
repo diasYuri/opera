@@ -19,14 +19,15 @@ import (
 
 type supervisorExecutionStore struct {
 	ExecutionStore
-	operations []agent.OperationRecord
-	snapshot   agent.Snapshot
-	loadErr    error
-	metadata   Metadata
+	operations    []agent.OperationRecord
+	operationsErr error
+	snapshot      agent.Snapshot
+	loadErr       error
+	metadata      Metadata
 }
 
 func (s *supervisorExecutionStore) Operations(context.Context, string) ([]agent.OperationRecord, error) {
-	return append([]agent.OperationRecord(nil), s.operations...), nil
+	return append([]agent.OperationRecord(nil), s.operations...), s.operationsErr
 }
 
 func (s *supervisorExecutionStore) Load(context.Context, string) (agent.Snapshot, error) {
@@ -170,6 +171,67 @@ func TestStoppedChildWithPendingEffectIsBlockedInDoubt(t *testing.T) {
 	current, err := work.child(ctx, child.ID)
 	if err != nil || current.Status != ChildFailed || current.Outcome.ExitCode != 4 || current.Outcome.State != "in_doubt" {
 		t.Fatalf("uncertain effect was not durably blocked: child=%+v err=%v", current, err)
+	}
+}
+
+func TestRecoveryDoesNotRestartSupersededAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	old := queuedChild("superseded-child")
+	old.Status = ChildInterrupted
+	old.attempt = 2
+	old.retryCount = 1
+	old.retryAt = time.Now().UTC().Add(-time.Second)
+	if err := store.CAS(ctx, "children", old.ID, 0, storedChild{Child: old}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "parent", RootID: "parent", Decision: "delegate", Revision: 3,
+		Nodes: []DelegationNode{{
+			ID: "assignment", Objective: "Inspect the change", Deliverable: "Report evidence", Owner: "child",
+			State: "running", Attempt: 2, ChildID: "current-child",
+			History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", ChildID: old.ID}},
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "parent", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.mu.Lock()
+	work.closed = true
+	work.mu.Unlock()
+	if err := work.Recover(ctx, "parent"); err != nil {
+		t.Fatalf("recovery considered an archived attempt active: %v", err)
+	}
+	current, err := work.child(ctx, old.ID)
+	if err != nil || current.Status != ChildInterrupted || current.attempt != old.attempt || current.retryCount != old.retryCount {
+		t.Fatalf("superseded attempt changed during recovery: child=%+v err=%v", current, err)
+	}
+	if len(work.jobs) != 0 {
+		t.Fatalf("recovery launched a superseded run: jobs=%d", len(work.jobs))
+	}
+}
+
+func TestRecoveryPersistenceFailureDoesNotClaimStoppedChild(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := stoppedRunningChild(t, store, "operations-unavailable")
+	injected := errors.New("operation table unavailable")
+	service := &Service{Store: &supervisorExecutionStore{operationsErr: injected}}
+	work := NewWork(store, 1, 1)
+	work.Service = service
+	err := work.Recover(ctx, child.ParentID)
+	if !errors.Is(err, ErrExecutionInfrastructure) || !errors.Is(err, injected) {
+		t.Fatalf("recovery error = %v, want an actionable infrastructure failure preserving the storage cause", err)
+	}
+	current, loadErr := work.child(ctx, child.ID)
+	if loadErr != nil || current.Status != ChildRunning || current.owner != child.owner || current.attempt != child.attempt {
+		t.Fatalf("storage failure changed child ownership: child=%+v err=%v", current, loadErr)
+	}
+	if len(work.jobs) != 0 {
+		t.Fatalf("storage failure launched a child: jobs=%d", len(work.jobs))
 	}
 }
 

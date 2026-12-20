@@ -15,32 +15,48 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 	if len(children) == 0 {
 		return Result{}, false, nil
 	}
-	for _, child := range children {
-		if child.Status == ChildCompleted {
-			continue
-		}
-		if child.Outcome.Approval != nil {
-			decision := request.Approve
-			if decision == "" {
-				decision = request.Deny
-			}
-			if decision == "" || decision != child.Outcome.Approval.ID {
-				return Result{ID: id, State: "waiting_children", ExitCode: 3, Approval: child.Outcome.Approval}, true, nil
-			}
-			outcome, e := s.Execute(ctx, Request{ID: child.ID, Approve: request.Approve, Deny: request.Deny}, nil)
-			if e != nil {
-				return outcome, true, e
-			}
-			if outcome.ExitCode != 0 {
-				return Result{ID: id, State: "waiting_children", ExitCode: outcome.ExitCode, Approval: outcome.Approval}, true, nil
-			}
-			// A child approval never authorizes an operation in the parent.
-			request.Approve = ""
-			request.Deny = ""
+	decision := request.Approve
+	if decision == "" {
+		decision = request.Deny
+	}
+	target := pendingApprovalChildIndex(children, decision)
+	if target < 0 {
+		return Result{}, false, nil
+	}
+	child := children[target]
+	if decision == "" || child.Outcome.Approval.ID != decision {
+		return Result{ID: id, State: "waiting_children", ExitCode: 3, Approval: child.Outcome.Approval}, true, nil
+	}
+	outcome, err := s.Execute(ctx, Request{ID: child.ID, Approve: request.Approve, Deny: request.Deny}, nil)
+	if err != nil {
+		return outcome, true, err
+	}
+	if outcome.ExitCode != 0 {
+		return Result{ID: id, State: "waiting_children", ExitCode: outcome.ExitCode, Approval: outcome.Approval}, true, nil
+	}
+	for i, remaining := range children {
+		if i != target && remaining.Status != ChildCompleted && remaining.Outcome.Approval != nil {
+			return Result{ID: id, State: "waiting_children", ExitCode: 3, Approval: remaining.Outcome.Approval}, true, nil
 		}
 	}
 
 	return Result{}, false, nil
+}
+
+func pendingApprovalChildIndex(children []Child, decision string) int {
+	if decision != "" {
+		for i, child := range children {
+			if child.Status != ChildCompleted && child.Outcome.Approval != nil && child.Outcome.Approval.ID == decision {
+				return i
+			}
+		}
+	}
+	for i, child := range children {
+		if child.Status != ChildCompleted && child.Outcome.Approval != nil {
+			return i
+		}
+	}
+	return -1
 }
 
 // recoverChildRuns consumes a decision for a child before parent authorization.

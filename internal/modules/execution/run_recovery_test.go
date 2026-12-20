@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/ai"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func TestPrepareAllowsPreCloseToolGeneration(t *testing.T) {
@@ -63,6 +65,29 @@ func TestPrepareClassifiesInitialPersistenceFailures(t *testing.T) {
 				t.Fatalf("prepare error = %v, want wrapped infrastructure failure preserving the injected cause", err)
 			}
 		})
+	}
+}
+
+func TestRepairTranscriptRestoresPersistedEffectResultWithoutReplay(t *testing.T) {
+	call := ai.ToolCall{ID: "write-call", Name: "write_file", Arguments: json.RawMessage(`{"path":"result.txt"}`)}
+	state := agent.Snapshot{RunID: "run", Agent: agent.AgentSnapshot{
+		Transcript: []ai.Message{{Role: ai.RoleAssistant, ToolCalls: []ai.ToolCall{call}}},
+	}}
+	operations := []agent.OperationRecord{{
+		RunID: "run", ToolCallID: call.ID, ToolName: call.Name, State: agent.OperationCompleted,
+		Response: &tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: "write persisted"}}},
+	}}
+	repairTranscript(&state, operations)
+	if len(state.Agent.Transcript) != 2 {
+		t.Fatalf("repaired transcript has %d messages, want the persisted tool result", len(state.Agent.Transcript))
+	}
+	result := state.Agent.Transcript[1].ToolResult
+	if result == nil || result.ToolCallID != call.ID || result.ToolName != call.Name || result.IsError || len(result.Content) != 1 || result.Content[0].Text != "write persisted" {
+		t.Fatalf("persisted effect result was not restored: %+v", result)
+	}
+	repairTranscript(&state, operations)
+	if len(state.Agent.Transcript) != 2 {
+		t.Fatalf("repair duplicated a persisted result: messages=%d", len(state.Agent.Transcript))
 	}
 }
 

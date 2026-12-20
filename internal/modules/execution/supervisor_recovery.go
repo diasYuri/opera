@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,13 @@ import (
 )
 
 const maxAutomaticChildRetries uint8 = 2
+
+func recoveryPersistenceError(operation string, err error) error {
+	if err == nil || errors.Is(err, ErrExecutionInfrastructure) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w; recovery stopped, resolve the persistence error and retry resume", ErrExecutionInfrastructure, operation, err)
+}
 
 func childRetryDelay(id string, retry uint8) time.Duration {
 	base := time.Second
@@ -90,12 +98,12 @@ func (w *Work) reconcileStoppedChild(ctx context.Context, child Child) (bool, er
 	}
 	operations, err := w.Service.Store.Operations(ctx, child.ID)
 	if err != nil {
-		return false, fmt.Errorf("inspect child operations before recovery: %w", err)
+		return false, recoveryPersistenceError("inspect child operations before recovery", err)
 	}
 	snapshot, err := w.Service.Store.Load(ctx, child.ID)
 	hasSnapshot := err == nil
 	if err != nil && !errors.Is(err, agent.ErrStateNotFound) {
-		return false, fmt.Errorf("load child checkpoint before recovery: %w", err)
+		return false, recoveryPersistenceError("load child checkpoint before recovery", err)
 	}
 	if hasSnapshot && snapshot.Agent.PendingApproval != nil {
 		for _, operation := range operations {
@@ -253,6 +261,42 @@ func (w *Work) pendingChildRecoveryResult(ctx context.Context, child Child) erro
 		return err
 	}
 	return errors.Join(agent.ErrOperationInDoubt, err)
+}
+
+func (w *Work) supersededDelegationChildren(ctx context.Context, parent string) (map[string]struct{}, error) {
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	active := make(map[string]struct{}, len(plan.Nodes))
+	for _, node := range plan.Nodes {
+		if node.Owner == "child" && node.ChildID != "" {
+			active[node.ChildID] = struct{}{}
+		}
+	}
+	superseded := make(map[string]struct{})
+	for _, node := range plan.Nodes {
+		for _, attempt := range node.History {
+			if attempt.ChildID == "" {
+				continue
+			}
+			if _, current := active[attempt.ChildID]; !current {
+				superseded[attempt.ChildID] = struct{}{}
+			}
+		}
+	}
+	for _, node := range plan.RejectedHistory {
+		if node.ChildID == "" {
+			continue
+		}
+		if _, current := active[node.ChildID]; !current {
+			superseded[node.ChildID] = struct{}{}
+		}
+	}
+	return superseded, nil
 }
 
 func resultFromSnapshot(snapshot agent.Snapshot) Result {
