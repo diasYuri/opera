@@ -145,7 +145,10 @@ func (t routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 type completedStream struct {
 	providers.EventStream
+	mu       sync.Mutex
+	nextMu   sync.Mutex
 	terminal bool
+	closed   bool
 	state    *streamState
 }
 
@@ -155,24 +158,48 @@ type completedStream struct {
 var ErrStructuredRefusal = errors.New("ChatGPT provider returned a structured refusal")
 
 func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
+	s.nextMu.Lock()
+	defer s.nextMu.Unlock()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, providers.ErrStreamClosed
+	}
 	if s.terminal {
+		s.mu.Unlock()
 		return nil, io.EOF
 	}
+	s.mu.Unlock()
 	event, err := s.EventStream.Next(ctx)
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, providers.ErrStreamClosed
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, s.finish(err)
+			return nil, s.finish(err, false)
+		}
+		outcome, _ := s.state.result()
+		if outcome == streamOutcomeFailed {
+			return nil, s.state.streamError()
+		}
+		if readErr := s.state.readError(); readErr != nil {
+			return nil, readErr
 		}
 		return nil, err
 	}
 	if _, ok := event.(ai.StopEvent); ok {
-		if err := s.finish(nil); err != nil {
+		if err := s.finish(nil, true); err != nil {
 			return nil, err
 		}
 		return event, nil
 	}
 	if _, ok := event.(ai.ErrorEvent); ok {
-		s.terminal = true
+		if !s.markTerminal() {
+			return nil, providers.ErrStreamClosed
+		}
 		outcome, _ := s.state.result()
 		switch outcome {
 		case streamOutcomeFailed:
@@ -189,12 +216,32 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	return event, nil
 }
 
-func (s *completedStream) finish(streamErr error) error {
-	s.terminal = true
+func (s *completedStream) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	return s.EventStream.Close()
+}
+
+func (s *completedStream) finish(streamErr error, sdkDeliveredCompletion bool) error {
 	outcome, refusal := s.state.result()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return providers.ErrStreamClosed
+	}
+	s.terminal = true
+	s.mu.Unlock()
 	switch outcome {
 	case streamOutcomeCompleted:
 		if refusal {
+			if !sdkDeliveredCompletion {
+				return errors.New("ChatGPT stream interrupted before response.completed")
+			}
 			return ErrStructuredRefusal
 		}
 		return streamErr
@@ -205,6 +252,16 @@ func (s *completedStream) finish(streamErr error) error {
 	default:
 		return errors.New("ChatGPT stream interrupted before response.completed")
 	}
+}
+
+func (s *completedStream) markTerminal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.terminal = true
+	return true
 }
 
 type streamStateKey struct{}
@@ -250,6 +307,9 @@ func (s *streamState) httpError() error {
 func (s *streamState) streamError() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.outcome == streamOutcomeFailed {
+		return errors.New(failureMessage(s.failure, s.status, s.requestID))
+	}
 	if s.readErr != nil {
 		return s.readErr
 	}
@@ -258,8 +318,19 @@ func (s *streamState) streamError() error {
 func (s *streamState) setReadError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.outcome == streamOutcomeUnknown && s.readErr == nil {
-		s.readErr = err
+	if s.readErr == nil {
+		s.readErr = sanitizedStreamReadError(err)
+	}
+}
+
+func sanitizedStreamReadError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errors.New("ChatGPT stream read failed")
 	}
 }
 
@@ -311,6 +382,7 @@ type observedBody struct {
 	pending []byte
 	data    []byte
 	hasData bool
+	done    bool
 }
 
 type observedEvent struct {
@@ -385,6 +457,10 @@ func (b *observedBody) Read(p []byte) (int, error) {
 
 func (b *observedBody) observeLines() error {
 	for {
+		if b.done {
+			b.pending = nil
+			return nil
+		}
 		index := bytes.IndexByte(b.pending, '\n')
 		if index < 0 {
 			if len(b.pending) > 1<<20 {
@@ -421,9 +497,13 @@ func (b *observedBody) observeLines() error {
 
 func (b *observedBody) dispatchEvent() {
 	if b.hasData {
-		var event observedEvent
-		if json.Unmarshal(b.data, &event) == nil {
-			b.state.observeEvent(event)
+		if bytes.Equal(bytes.TrimSpace(b.data), []byte("[DONE]")) {
+			b.done = true
+		} else {
+			var event observedEvent
+			if json.Unmarshal(b.data, &event) == nil {
+				b.state.observeEvent(event)
+			}
 		}
 	}
 	b.data = b.data[:0]

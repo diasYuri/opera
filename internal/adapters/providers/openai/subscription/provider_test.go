@@ -236,6 +236,13 @@ func TestSubscriptionRefusalRequiresCompleteTerminalCompletion(t *testing.T) {
 				"data: {\"type\":\"response.refusal.delta\",\"delta\":\"late refusal\"}\n\n",
 		},
 		{
+			name: "completion after done is not delivered by SDK",
+			body: "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refusal signal\"}\n\n" +
+				"data: [DONE]\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n",
+			wantError: "interrupted",
+		},
+		{
 			name: "incomplete terminal after refusal",
 			body: "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refusal signal\"}\n\n" +
 				"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"incomplete\"}}\n\n",
@@ -344,6 +351,123 @@ func (b cancellationBody) Read([]byte) (int, error) {
 }
 
 func (cancellationBody) Close() error { return nil }
+
+func TestSubscriptionSanitizesBodyReadErrorsAndPreservesContextErrors(t *testing.T) {
+	credentialMarker := "synthetic-credential-marker-from-read-error"
+	for _, fixture := range []struct {
+		name       string
+		readErr    error
+		wantIs     error
+		wantNoLeak bool
+	}{
+		{name: "canceled", readErr: context.Canceled, wantIs: context.Canceled},
+		{name: "deadline exceeded", readErr: context.DeadlineExceeded, wantIs: context.DeadlineExceeded},
+		{name: "sensitive read error", readErr: errors.New(credentialMarker), wantNoLeak: true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			p := NewProvider(nil)
+			p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: readErrorBody{err: fixture.readErr}}, nil
+			})}
+			stream, err := p.Stream(context.Background(), providers.StreamRequest{
+				Model:   ai.Model{ID: "fixture"},
+				Options: providers.StreamOptions{APIKey: "fixture-secret"},
+				Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review a harmless fixture."}}}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stream.Close() }()
+			_, err = stream.Next(context.Background())
+			if fixture.wantIs != nil && !errors.Is(err, fixture.wantIs) {
+				t.Fatalf("body read error lost its context classification: %v", err)
+			}
+			if fixture.wantNoLeak && (err == nil || strings.Contains(err.Error(), credentialMarker) || err.Error() != "ChatGPT stream read failed") {
+				t.Fatalf("body read error leaked sensitive text or used an unexpected diagnostic: %v", err)
+			}
+		})
+	}
+}
+
+type readErrorBody struct{ err error }
+
+func (b readErrorBody) Read([]byte) (int, error) { return 0, b.err }
+func (readErrorBody) Close() error               { return nil }
+
+func TestSubscriptionConcurrentNextNearTerminal(t *testing.T) {
+	p := NewProvider(nil)
+	p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return fixtureResponse("data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n" +
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n"), nil
+	})}
+	stream, err := p.Stream(context.Background(), providers.StreamRequest{
+		Model:   ai.Model{ID: "fixture"},
+		Options: providers.StreamOptions{APIKey: "fixture-secret"},
+		Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review a harmless fixture."}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	const callers = 12
+	start := make(chan struct{})
+	results := make(chan struct {
+		event ai.Event
+		err   error
+	}, callers)
+	for range callers {
+		go func() {
+			<-start
+			event, nextErr := stream.Next(context.Background())
+			results <- struct {
+				event ai.Event
+				err   error
+			}{event: event, err: nextErr}
+		}()
+	}
+	close(start)
+	stops := 0
+	for range callers {
+		result := <-results
+		if _, ok := result.event.(ai.StopEvent); ok {
+			stops++
+		}
+		if result.err != nil && !errors.Is(result.err, io.EOF) {
+			t.Fatalf("concurrent Next returned unexpected error: %v", result.err)
+		}
+	}
+	if stops != 1 {
+		t.Fatalf("concurrent Next delivered %d terminal events, want one", stops)
+	}
+}
+
+func TestSubscriptionNextAfterCloseReturnsStreamClosed(t *testing.T) {
+	p := NewProvider(nil)
+	p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return fixtureResponse("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n"), nil
+	})}
+	stream, err := p.Stream(context.Background(), providers.StreamRequest{
+		Model:   ai.Model{ID: "fixture"},
+		Options: providers.StreamOptions{APIKey: "fixture-secret"},
+		Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review a harmless fixture."}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := stream.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := event.(ai.StopEvent); !ok {
+		t.Fatalf("first terminal event = %T, want ai.StopEvent", event)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Next(context.Background()); !errors.Is(err, providers.ErrStreamClosed) {
+		t.Fatalf("Next after Close returned %v, want providers.ErrStreamClosed", err)
+	}
+}
 
 func TestSubscriptionRequestKeepsDelegatedPromptAndToolEvidenceInOrder(t *testing.T) {
 	var requestBody map[string]json.RawMessage
