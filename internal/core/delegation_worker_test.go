@@ -431,6 +431,8 @@ func TestFailedChildReturnsControlToParentForSupervisionAndReplan(t *testing.T) 
 	sawFailedChildInList := provider.sawFailedChildInList
 	sawFailedChildWait := provider.sawFailedChildWait
 	sawRejectedBeforeReplacement := provider.sawRejectedBeforeReplacement
+	listedAttempt := provider.listedAttempt
+	reviewAttempt := provider.reviewAttempt
 	turns := provider.rootTurn
 	provider.mu.Unlock()
 	if !sawFailureSteering {
@@ -444,6 +446,9 @@ func TestFailedChildReturnsControlToParentForSupervisionAndReplan(t *testing.T) 
 	}
 	if !sawRejectedBeforeReplacement {
 		t.Fatal("provider requested a replacement before rejecting the failed attempt")
+	}
+	if listedAttempt == 0 || reviewAttempt != listedAttempt {
+		t.Fatalf("subagent_review attempt = %d, subagent_list attempt = %d", reviewAttempt, listedAttempt)
 	}
 	if turns < 10 {
 		t.Fatalf("parent received %d turns, want enough to inspect, reject the failed child, replan, and review", turns)
@@ -525,6 +530,8 @@ type failedChildProvider struct {
 	sawFailedChildInList         bool
 	sawFailedChildWait           bool
 	sawRejectedBeforeReplacement bool
+	listedAttempt                uint64
+	reviewAttempt                uint64
 	childCalls                   int
 }
 
@@ -564,22 +571,28 @@ func (p *failedChildProvider) Stream(ctx context.Context, request providers.Stre
 		p.mu.Unlock()
 		return fakeEvents(ctx, request, toolCall("list-failed-child", "subagent_list", `{}`))
 	case 4:
+		childID := toolResultChildID(request, "subagent_list")
+		attempt := toolResultChildAttempt(request, "subagent_list", childID)
 		p.mu.Lock()
 		p.sawFailedChildInList = toolResultContains(request, "subagent_list", "failed") && toolResultContains(request, "subagent_list", "scripted child provider failure")
+		p.listedAttempt = attempt
 		p.mu.Unlock()
-		childID := toolResultChildID(request, "subagent_list")
-		if childID == "" {
+		if childID == "" || attempt == 0 {
 			return nil, errors.New("subagent_list did not return the failed child's ID")
 		}
 		return fakeEvents(ctx, request, toolCall("wait-failed-child", "subagent_wait", mustJSON(map[string]string{"id": childID})))
 	case 5:
 		p.mu.Lock()
 		p.sawFailedChildWait = toolResultContains(request, "subagent_wait", "failed") && toolResultContains(request, "subagent_wait", "scripted child provider failure")
+		attempt := p.listedAttempt
 		p.mu.Unlock()
-		return fakeEvents(ctx, request, toolCall("reject-failed-child", "subagent_review", `{"node_id":"failed-assignment","decision":"reject","evidence":"child execution failed; do not use it as evidence"}`))
+		return fakeEvents(ctx, request, toolCall("reject-failed-child", "subagent_review", mustJSON(map[string]any{
+			"node_id": "failed-assignment", "attempt": attempt, "decision": "reject", "evidence": "child execution failed; do not use it as evidence",
+		})))
 	case 6:
 		p.mu.Lock()
 		p.sawRejectedBeforeReplacement = toolResultContains(request, "subagent_review", "rejected")
+		p.reviewAttempt = toolCallAttempt(request, "subagent_review", "failed-assignment")
 		p.mu.Unlock()
 		if !toolResultContains(request, "subagent_review", "rejected") {
 			return nil, errors.New("replacement was requested before the current attempt was rejected")
@@ -698,6 +711,47 @@ func toolResultChildID(request providers.StreamRequest, tool string) string {
 		}
 	}
 	return ""
+}
+
+func toolResultChildAttempt(request providers.StreamRequest, tool, childID string) uint64 {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != tool {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			var children []struct {
+				ID      string `json:"id"`
+				Attempt uint64 `json:"attempt"`
+			}
+			if json.Unmarshal([]byte(block.Text), &children) != nil {
+				continue
+			}
+			for _, child := range children {
+				if child.ID == childID {
+					return child.Attempt
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func toolCallAttempt(request providers.StreamRequest, tool, nodeID string) uint64 {
+	for _, message := range request.Context.Messages {
+		for _, call := range message.ToolCalls {
+			if call.Name != tool {
+				continue
+			}
+			var input struct {
+				NodeID  string `json:"node_id"`
+				Attempt uint64 `json:"attempt"`
+			}
+			if json.Unmarshal(call.Arguments, &input) == nil && input.NodeID == nodeID {
+				return input.Attempt
+			}
+		}
+	}
+	return 0
 }
 
 func runToolErrors(ctx context.Context, runtime *core.Runtime, runID string) string {

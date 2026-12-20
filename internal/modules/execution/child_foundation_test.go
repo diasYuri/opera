@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -535,6 +536,59 @@ func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	if err := work.WaitChildren(ctx, "parent"); !errors.Is(err, agent.ErrOperationInDoubt) {
 		t.Fatalf("in-doubt child returned %v", err)
 	}
+}
+
+func TestFinalizePendingChildrenClassifiesChildListReadFailure(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	injected := errors.New("injected child list read failure")
+	work := NewWork(&childrenListFailureRecords{Records: store, err: injected}, 1, 1)
+	service := &Service{Store: &supervisorExecutionStore{}, Records: store, Work: work}
+	response := agent.RunResponse{Snapshot: agent.NewSnapshot("parent", agent.AgentSnapshot{RunID: "parent"})}
+	result, err := service.finalizeRun(ctx, Result{ID: "parent"}, Metadata{}, 0, response, ErrChildrenPending, nil, func() error { return nil })
+	if !errors.Is(err, ErrExecutionInfrastructure) || !errors.Is(err, injected) {
+		t.Fatalf("finalize error = %v, want wrapped infrastructure failure", err)
+	}
+	if result.ExitCode != 1 {
+		t.Fatalf("result after failed child listing = %+v, want failed finalization", result)
+	}
+}
+
+func TestWaitChildrenHonorsExplicitCancellationBeforeChildJobError(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	work.jobs[child.ID] = &childJob{done: done, err: context.Canceled}
+
+	if err := work.WaitChildren(ctx, child.ParentID); err != nil {
+		t.Fatalf("explicitly canceled child blocked aggregate wait while parent context was live: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context was unexpectedly canceled: %v", ctx.Err())
+	}
+}
+
+type childrenListFailureRecords struct {
+	Records
+	err error
+}
+
+func (r *childrenListFailureRecords) List(ctx context.Context, bucket string) ([]records.Document, error) {
+	if bucket == "children" {
+		return nil, r.err
+	}
+	return r.Records.List(ctx, bucket)
 }
 
 func openChildStore(t *testing.T, ctx context.Context, path string) *sqlite.Store {

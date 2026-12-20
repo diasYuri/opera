@@ -21,7 +21,6 @@ import (
 
 var ErrChildrenPending = errors.New("child executions require explicit approval or recovery")
 
-// ErrExecutionInfrastructure marks a failure to persist or supervise an execution.
 var ErrExecutionInfrastructure = errors.New("execution infrastructure failure")
 
 const childInfrastructureErrorState = "infrastructure_error"
@@ -448,9 +447,6 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		if current.Status == ChildRunning && errors.Is(waitErr, ErrChildOwned) {
 			return ErrChildrenPending
 		}
-		if waitErr != nil {
-			return waitErr
-		}
 		pending, err := w.pendingChildOperation(ctx, child.ID)
 		if err != nil {
 			return childSupervisionError("inspect pending child operations", err)
@@ -463,6 +459,9 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		}
 		if current.Status == ChildCanceled && current.ExplicitCancel {
 			continue
+		}
+		if waitErr != nil {
+			return waitErr
 		}
 		if current.Status == ChildFailed {
 			continue
