@@ -872,40 +872,22 @@ func (r observedRejectedRecord) valid() bool {
 	return r.nodeID != "" || normalizeGoalText(r.objective) != "" || strings.TrimSpace(r.reason) != ""
 }
 
-func stripSupersededSummarySuffix(summary string) string {
-	const marker = " [archived; superseded by "
-	if !strings.HasSuffix(summary, "]") {
-		return summary
-	}
-	idx := strings.LastIndex(summary, marker)
-	if idx < 0 {
-		return summary
-	}
-	inner := summary[idx+len(marker) : len(summary)-1]
-	if inner == "" || strings.ContainsRune(inner, ']') {
-		return summary
-	}
-	return summary[:idx]
-}
-
 func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map[rejectedEntryKey]string) map[rejectedEntryKey]struct{} {
 	counts := make(map[string]int, len(entrySummaries))
 	bySummary := make(map[string]rejectedEntryKey, len(entrySummaries))
 	for key, summary := range entrySummaries {
-		base := stripSupersededSummarySuffix(summary)
-		counts[base]++
-		bySummary[base] = key
+		counts[summary]++
+		bySummary[summary] = key
 	}
 	var resolved map[rejectedEntryKey]struct{}
 	for _, summary := range priorSummaries {
-		base := stripSupersededSummarySuffix(summary)
-		if counts[base] != 1 {
+		if counts[summary] != 1 {
 			continue
 		}
 		if resolved == nil {
 			resolved = make(map[rejectedEntryKey]struct{})
 		}
-		resolved[bySummary[base]] = struct{}{}
+		resolved[bySummary[summary]] = struct{}{}
 	}
 	return resolved
 }
