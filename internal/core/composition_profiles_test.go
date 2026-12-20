@@ -13,10 +13,12 @@ import (
 	"testing"
 
 	"github.com/diasYuri/opera/internal/modules/configuration"
+	"github.com/diasYuri/opera/internal/modules/execution"
 	"github.com/diasYuri/y/pkg/component"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
 	yruntime "github.com/diasYuri/y/pkg/runtime"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func TestDefaultCompositionContracts(t *testing.T) {
@@ -62,8 +64,33 @@ func TestDefaultCompositionContracts(t *testing.T) {
 			if got := r.Extensions.ToolGeneration(); got != "d22c8b29edc0a38f8638680a7a8c4fd80d04553c21cc18bac8fa5d44acb523c8" {
 				t.Errorf("default tool generation = %s", got)
 			}
-			if got := r.Extensions.PreContextReadGeneration(); got != "4be6362972a8f3bc72afe820a37285794d4c8854af43b1e5b9dbc7c4bc3599b7" {
+			if got := r.Extensions.PreTakeoverGeneration(); got != "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456" {
+				t.Errorf("pre-takeover tool generation = %s", got)
+			}
+			if got := r.Extensions.PreContextReadGeneration(); got != "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f" {
 				t.Errorf("pre-context-read tool generation = %s", got)
+			}
+			currentTools := r.Extensions.Registry.List()
+			for _, historical := range []struct {
+				name     string
+				removed  map[string]bool
+				wantHash string
+			}{
+				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true}, wantHash: "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456"},
+				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, execution.SessionContextReadToolName: true}, wantHash: "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f"},
+			} {
+				priorTools := slices.DeleteFunc(slices.Clone(currentTools), func(tool tools.ToolDescriptor) bool { return historical.removed[tool.Name] })
+				if slices.ContainsFunc(priorTools, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_takeover" }) {
+					t.Fatalf("%s registry still contains subagent_takeover", historical.name)
+				}
+				raw, err := json.Marshal(priorTools)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := fmt.Sprintf("%x", sha256.Sum256(append(raw, []byte(r.Extensions.Digest())...)))
+				if got != historical.wantHash {
+					t.Errorf("%s historical composition generation = %s, want %s", historical.name, got, historical.wantHash)
+				}
 			}
 			if got := r.Extensions.PreDelegationGeneration(); got != "859131014811df03f3c1a4ebd1d385785aea9296cbe83e2e0488da899ab4ce63" {
 				t.Errorf("pre-delegation tool generation = %s", got)

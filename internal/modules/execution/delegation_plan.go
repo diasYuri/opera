@@ -18,12 +18,17 @@ const (
 	delegationLegacy
 	delegationRestricted
 	delegationBoardOnly
+	delegationPreTakeover
 )
 const (
 	delegationPlanKind      = "delegation_plans"
 	maxDelegationNodes      = 32
 	maxDelegationScopeBytes = 4 * 1024
 )
+
+func (mode delegationAccess) planned() bool {
+	return mode == delegationPlanned || mode == delegationPreTakeover
+}
 
 // DelegationPlan is one parent's versioned decision and work graph. The plan
 // is persisted separately from child run records so acceptance remains an
@@ -59,12 +64,13 @@ type DelegationNode struct {
 }
 
 type DelegationAttempt struct {
-	Attempt  uint64 `json:"attempt"`
-	Owner    string `json:"owner"`
-	State    string `json:"state"`
-	ChildID  string `json:"child_id,omitempty"`
-	Evidence string `json:"evidence,omitempty"`
-	Rejected string `json:"rejected,omitempty"`
+	Attempt          uint64 `json:"attempt"`
+	Owner            string `json:"owner"`
+	State            string `json:"state"`
+	ChildID          string `json:"child_id,omitempty"`
+	Evidence         string `json:"evidence,omitempty"`
+	Rejected         string `json:"rejected,omitempty"`
+	TakeoverRevision uint64 `json:"takeover_revision,omitempty"`
 }
 
 // ValidateDelegationPlan checks the complete proposed graph before it can be

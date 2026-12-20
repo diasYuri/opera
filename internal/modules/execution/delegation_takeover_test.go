@@ -100,6 +100,71 @@ func TestTakeoverRejectsForeignAndStaleReferences(t *testing.T) {
 	}
 }
 
+func TestStaleChildReviewCannotAcceptParentTakeover(t *testing.T) {
+	work, _, _ := takeoverFixture(t, "blocked", "failed", nil)
+	if _, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(context.Background(), "root", "repair", "accept", "stale child evidence", 1); err == nil {
+		t.Fatal("stale child review accepted the parent attempt")
+	}
+	plan, err := work.GetDelegationPlan(context.Background(), "root")
+	if err != nil || plan.Nodes[0].Owner != "parent" || plan.Nodes[0].State != "running" || plan.Nodes[0].Attempt != 2 {
+		t.Fatalf("stale child review changed the current attempt: %+v err=%v", plan, err)
+	}
+}
+
+func TestRejectedFailedChildCanBeTakenOverAfterReview(t *testing.T) {
+	work, _, _ := takeoverFixture(t, "blocked", "failed", nil)
+	reviewed, err := work.ReviewDelegationNode(context.Background(), "root", "repair", "reject", "failed child did not verify", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", reviewed.Revision, 1)
+	if err != nil {
+		t.Fatalf("failed settled child could not be taken over after rejection: %v", err)
+	}
+	if taken.Nodes[0].Owner != "parent" || taken.Nodes[0].State != "running" || taken.Nodes[0].Attempt != 2 {
+		t.Fatalf("failed child takeover state = %+v", taken.Nodes[0])
+	}
+}
+
+func TestTakeoverReplayChecksRevisionAndSurvivesParentAcceptance(t *testing.T) {
+	work, _, _ := takeoverFixture(t, "blocked", "failed", nil)
+	if _, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(context.Background(), "root", "repair", "accept", "parent verified the repair", 2); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 4, 1)
+	if err != nil || replayed.Nodes[0].State != "accepted" || replayed.Nodes[0].Attempt != 2 {
+		t.Fatalf("original takeover replay after acceptance = %+v err=%v", replayed, err)
+	}
+	if _, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 999, 1); err == nil {
+		t.Fatal("takeover replay accepted a mismatched plan revision")
+	}
+}
+
+func TestSupersededChildIDsIncludeHistoryOnRejectedParentAssignment(t *testing.T) {
+	plan := DelegationPlan{
+		RejectedHistory: []DelegationNode{{
+			ID: "repair", Owner: "parent", State: "rejected", Attempt: 2,
+			History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: "original-child"}},
+		}},
+		Nodes: []DelegationNode{{
+			ID: "repair-replacement", Owner: "child", State: "review", ChildID: "replacement-child",
+		}},
+	}
+	archived := supersededChildIDs(plan)
+	if !archived["original-child"] {
+		t.Fatal("original child from nested takeover history was not excluded")
+	}
+	if archived["replacement-child"] {
+		t.Fatal("current replacement child was excluded from final evidence")
+	}
+}
+
 func TestConcurrentTakeoverIsSingleAndIdempotent(t *testing.T) {
 	ctx := context.Background()
 	work, _, _ := takeoverFixture(t, "rejected", "completed", nil)

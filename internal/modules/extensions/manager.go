@@ -29,6 +29,7 @@ type SecretLookup func(context.Context, string) (string, error)
 type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
 	PreDelegationView func(context.Context, string, string) bool
+	PreTakeoverView   func(context.Context, string, string) bool
 	LegacyContextView func(context.Context, string, string) bool
 	IsChildRun        func(context.Context, string) bool
 	Host              *extensionhost.Host
@@ -300,12 +301,31 @@ func (m *Manager) PreContextReadGeneration() string {
 	return m.preContextReadLocked(m.Registry.List())
 }
 
+func (m *Manager) PreTakeoverGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preTakeoverLocked(m.Registry.List())
+}
+
+func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
+	if m.PreTakeoverView == nil {
+		return ""
+	}
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == "subagent_takeover"
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
 func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) string {
 	if m.LegacyContextView == nil {
 		return ""
 	}
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == execution.SessionContextReadToolName
+		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover"
 	})
 	if len(previous) == len(descriptors) {
 		return ""
@@ -538,16 +558,20 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
+	preTakeover := m.preTakeoverLocked(descriptors)
 	preDelegation := m.preDelegationLocked(descriptors)
 	legacy := m.legacyToolGenerationLocked(descriptors)
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
+	preTakeoverView := m.PreTakeoverView
 	preDelegationView := m.PreDelegationView
 	m.mu.Unlock()
 
 	if identity.RunID != "" {
 		if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
 			generation = preContextRead
+		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {
+			generation = preTakeover
 		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
 			generation = preDelegation
 		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {

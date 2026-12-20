@@ -34,7 +34,9 @@ estado e evidência ficam no histórico da atribuição. O run anterior não é
 retomado. A transição é idempotente para a mesma revisão e tentativa e não
 altera dependências. Só o aceite explícito da tentativa do pai libera trabalho
 dependente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloqueiam a
-transferência até reconciliação explícita. Quando o pai precisa alterar escopo
+transferência até reconciliação explícita. O histórico guarda a revisão de
+origem do pedido; uma repetição com outra revisão é rejeitada e a repetição
+original continua idempotente depois que o pai aceita a tentativa. Quando o pai precisa alterar escopo
 ou delegar uma nova execução, pode revisar o plano com um novo ID por entrega
 rejeitada, preservando a task e os demais nós comprometidos. Nesse caso, o
 plano arquiva a atribuição anterior em `RejectedHistory`, reserva o ID antigo
@@ -88,15 +90,12 @@ posse de processo.
 
 Execuções novas usam o planejador por padrão. `subagent_takeover` altera o
 conjunto de descritores e, portanto, a geração de ferramentas das novas
-composições. Checkpoints anteriores conservam a geração fixada: filtros e
-identidade da runtime view não anunciam nem aceitam `subagent_takeover` em
-gerações legadas. Os caminhos existentes de retomada compatível continuam
-válidos, sem reescrever IDs ou dados históricos; outros digests incompatíveis
-continuam bloqueando a retomada. Para usar takeover em uma execução legada,
-retome com a composição original e mantenha o fluxo de supervisão disponível
-naquela geração, ou inicie uma execução compatível com o descritor atual.
-Preservar os dados da árvore e restaurar uma composição compatível quando
-necessário.
+composições. Checkpoints planejados anteriores continuam retomáveis com sua
+geração original: a composição reconhece a geração sem `subagent_takeover`, e
+filtros e identidade da runtime view omitem essa ferramenta. Checkpoints
+anteriores a `session_context_read` reconhecem a composição sem essa ferramenta
+e sem `subagent_takeover`. Os IDs e dados históricos não são reescritos; outros
+digests incompatíveis continuam bloqueando a retomada.
 
 Alterar as referências embutidas da skill `opera` mudaria seu digest fixado.
 Conforme ADR 012, checkpoints que dependem do conteúdo anterior podem precisar do

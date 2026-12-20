@@ -539,7 +539,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			return w.pendingChildRecoveryResult(ctx, child)
 		}
 	}
-	if w.Service != nil && w.delegationModeForRun(parent) == delegationPlanned {
+	if w.Service != nil && w.delegationModeForRun(parent).planned() {
 		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
 			if plan.Decision == "delegate" {
 				if _, err := w.ScheduleDelegationPlan(ctx, parent); err != nil {
@@ -684,7 +684,7 @@ func (w *Work) AgentOption() agent.Option {
 		},
 			BeforeComplete: func(ctx context.Context, _ agent.RunResult) (agent.CompletionDecision, error) {
 				id := a.Snapshot().RunID
-				if mode := w.delegationModeForRun(id); mode == delegationPlanned {
+				if mode := w.delegationModeForRun(id); mode.planned() {
 					decision, err := w.beforeDelegationComplete(ctx, a, id)
 					if err != nil || decision == agent.CompletionContinue {
 						return decision, err
@@ -824,15 +824,7 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return agent.CompletionAllow, err
 	}
-	rejected := make(map[string]bool, len(plan.RejectedHistory))
-	for _, node := range plan.RejectedHistory {
-		rejected[node.ChildID] = true
-	}
-	for _, node := range plan.Nodes {
-		for _, attempt := range node.History {
-			rejected[attempt.ChildID] = true
-		}
-	}
+	rejected := supersededChildIDs(plan)
 	items := []evidence{}
 	for _, child := range children {
 		if rejected[child.ID] {
@@ -865,4 +857,25 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 		summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "child_evidence"},
 	))
 	return agent.CompletionContinue, nil
+}
+
+func supersededChildIDs(plan DelegationPlan) map[string]bool {
+	ids := map[string]bool{}
+	add := func(id string) {
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	for _, node := range plan.RejectedHistory {
+		add(node.ChildID)
+		for _, attempt := range node.History {
+			add(attempt.ChildID)
+		}
+	}
+	for _, node := range plan.Nodes {
+		for _, attempt := range node.History {
+			add(attempt.ChildID)
+		}
+	}
+	return ids
 }

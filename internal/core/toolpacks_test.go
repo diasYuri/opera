@@ -241,7 +241,9 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldGen := oldRuntime.Extensions.ToolGeneration()
+	oldRuntime.Extensions.LegacyContextView = func(context.Context, string, string) bool { return true }
+	oldGen := oldRuntime.Extensions.PreContextReadGeneration()
+	oldRuntime.Service.ToolGenerationSource = func() string { return oldGen }
 
 	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil {
@@ -303,13 +305,19 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if len(reqs) == 0 {
 		t.Fatal("expected at least one provider request on resume")
 	}
-	hasNote, hasRead := false, false
+	hasNote, hasRead, hasTakeover, hasPlan, hasReview := false, false, false, false, false
 	for _, tool := range reqs[0].Context.Tools {
 		switch tool.Name {
 		case execution.SessionContextNote:
 			hasNote = true
 		case execution.SessionContextReadToolName:
 			hasRead = true
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_plan":
+			hasPlan = true
+		case "subagent_review":
+			hasReview = true
 		}
 	}
 	if hasRead {
@@ -318,7 +326,71 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if !hasNote {
 		t.Fatalf("resumed pre-context-read checkpoint must preserve %s", execution.SessionContextNote)
 	}
+	if hasTakeover || !hasPlan || !hasReview {
+		t.Fatalf("resumed pre-context-read checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
+	}
 	_ = ai.RoleAssistant
+}
+
+func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"takeover.txt","content":"legacy ok"}`))
+	runtime, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return fixtureModelProvider{firstProvider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGeneration := runtime.Extensions.PreTakeoverGeneration()
+	runtime.Service.ToolGenerationSource = func() string { return oldGeneration }
+	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := runtime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumed, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ResumeID: first.ID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return fixtureModelProvider{resumeProvider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := resumed.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if resumed.Extensions.PreTakeoverGeneration() != oldGeneration {
+		t.Fatalf("pre-takeover generation = %q", resumed.Extensions.PreTakeoverGeneration())
+	}
+	result, err := resumed.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("resume result=%+v err=%v", result, err)
+	}
+	requests := resumeProvider.Requests()
+	if len(requests) == 0 {
+		t.Fatal("resume provider received no request")
+	}
+	hasTakeover, hasPlan, hasReview := false, false, false
+	for _, tool := range requests[0].Context.Tools {
+		switch tool.Name {
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_plan":
+			hasPlan = true
+		case "subagent_review":
+			hasReview = true
+		}
+	}
+	if hasTakeover || !hasPlan || !hasReview {
+		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
+	}
 }
 
 func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs ToolPackContext, custom []ToolPack, disabled []string) error {
