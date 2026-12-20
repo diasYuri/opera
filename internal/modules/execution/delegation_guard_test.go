@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -134,14 +135,21 @@ func toolNames(tools []ai.Tool) string {
 
 func TestDelegationWorktreeScopes(t *testing.T) {
 	ctx := context.Background()
-	work := NewWork(newDelegationMemoryRecords(), 2, 1)
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
 	work.Service = &Service{Workspace: t.TempDir()}
 	guard := &Guard{Workspace: work.Service.Workspace, Work: work}
-	for id, scopes := range map[string][]string{"all": {"."}, "part": {".scratch/subagents/**", "internal/**", "docs/validation-*.md"}} {
-		_, err := work.SubmitDelegationPlan(ctx, id, DelegationPlan{Decision: "delegate", Reason: "review", Nodes: []DelegationNode{{ID: "inspect", Owner: "parent", Objective: "inspect", Deliverable: "report", ReadScope: scopes}}})
-		if err != nil {
-			t.Fatal(err)
-		}
+	_, err := work.SubmitDelegationPlan(ctx, "all", DelegationPlan{Decision: "delegate", Reason: "review", Nodes: []DelegationNode{{ID: "inspect", Owner: "parent", Objective: "inspect", Deliverable: "report", ReadScope: []string{"."}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partScopes := []string{".scratch/subagents/**", "internal/**", "docs/validation-*.md"}
+	part := Child{ID: "part", ParentID: "root", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", part.ID, part); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, part.ParentID, DelegationPlan{ParentID: part.ParentID, Nodes: []DelegationNode{{ID: "part", Owner: "child", ChildID: part.ID, State: "running", ReadScope: partScopes}}}); err != nil {
+		t.Fatal(err)
 	}
 	cwd, _ := json.Marshal(work.Service.Workspace)
 	for _, tc := range []struct {
@@ -166,6 +174,87 @@ func TestDelegationWorktreeScopes(t *testing.T) {
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %s %s allowed=%v, err=%v", tc.id, tc.name, tc.args, tc.ok, err)
 		}
+	}
+}
+
+func TestParentAssignmentKeepsSupervisionReadsAndGuardedWrites(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	guard.SetDelegationMode("root", delegationPlanned)
+	if _, err := work.SubmitDelegationPlan(ctx, "root", DelegationPlan{Decision: "delegate", Reason: "integrate the reviewed work", Nodes: []DelegationNode{{ID: "local", Owner: "parent", Objective: "Integrate", Deliverable: "Integrated changes", ReadScope: []string{"internal"}, WriteScope: []string{"internal"}}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	read := tools.ToolRequest{RunID: "root", Name: "git_diff", Arguments: json.RawMessage(`{"cwd":".","paths":["internal/execution/guard.go","docs/adr/016-delegation.md"]}`)}
+	called := false
+	if _, err := guard.Middleware(ctx, read, tools.ToolDescriptor{Name: read.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err != nil || !called {
+		t.Fatalf("parent supervision read across multiple paths was blocked: called=%v err=%v", called, err)
+	}
+
+	write := tools.ToolRequest{RunID: "root", Name: "write_file", Arguments: json.RawMessage(`{"path":"docs/adr/016-delegation.md"}`)}
+	called = false
+	if _, err := guard.Middleware(ctx, write, tools.ToolDescriptor{Name: write.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("parent write outside its declared scope was not blocked by Guard: called=%v err=%v", called, err)
+	}
+
+	outsideCWD, _ := json.Marshal(map[string]any{"cwd": filepath.Join(workspace, ".."), "paths": []string{"internal/execution/guard.go"}})
+	outsideRead := tools.ToolRequest{RunID: "root", Name: "git_diff", Arguments: outsideCWD}
+	called = false
+	if _, err := guard.Middleware(ctx, outsideRead, tools.ToolDescriptor{Name: outsideRead.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("parent read outside the workspace was not blocked by Guard: called=%v err=%v", called, err)
+	}
+	outsidePath, _ := json.Marshal(map[string]any{"cwd": ".", "paths": []string{filepath.Join(workspace, "..", "outside.go")}})
+	outsideGitPath := tools.ToolRequest{RunID: "root", Name: "git_diff", Arguments: outsidePath}
+	called = false
+	if _, err := guard.Middleware(ctx, outsideGitPath, tools.ToolDescriptor{Name: outsideGitPath.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("parent Git path outside the workspace was not blocked by Guard: called=%v err=%v", called, err)
+	}
+}
+
+func TestParentChildKeepsInheritedAssignmentReadLimit(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	child := Child{ID: "child", ParentID: "root", Depth: 1, Status: ChildRunning, attempt: 1, owner: "owner"}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.setActiveClaim(child)
+	defer work.clearActiveClaim(child.ID, child.attempt, child.owner)
+	if err := store.Put(ctx, delegationPlanKind, child.ParentID, DelegationPlan{ParentID: child.ParentID, Nodes: []DelegationNode{{ID: "child-scope", Owner: "child", ChildID: child.ID, State: "running", ReadScope: []string{"internal"}, WriteScope: []string{"internal"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	// The child is itself supervising a local assignment. Its own plan must not
+	// widen the read scope inherited from its parent.
+	if err := store.Put(ctx, delegationPlanKind, child.ID, DelegationPlan{ParentID: child.ID, Nodes: []DelegationNode{{ID: "local", Owner: "parent", State: "running", ReadScope: []string{"."}, WriteScope: []string{"."}}}}); err != nil {
+		t.Fatal(err)
+	}
+	read := tools.ToolRequest{RunID: child.ID, Name: "git_diff", Arguments: json.RawMessage(`{"cwd":".","paths":["internal/execution/guard.go","docs/adr/016-delegation.md"]}`)}
+	called := false
+	if _, err := guard.Middleware(ctx, read, tools.ToolDescriptor{Name: read.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("child parent read outside the inherited scope was allowed: called=%v err=%v", called, err)
 	}
 }
 

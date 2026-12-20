@@ -92,6 +92,12 @@ Resuming an older checkpoint preserves the tools available when it was written.
 Keep the original build and configuration available if a generation mismatch
 prevents recovery.
 
+Supervision reports `run_state` and `delivery_state` separately. A completed run
+can still be awaiting review, accepted, or archived after rejection. Archived
+deliveries remain in history and include the current node and attempt when a
+replacement exists. Repeating the same review is idempotent; a different review
+against an archived node points back to its history and current attempt.
+
 Recover a stopped process with `opera resume <root-run-id>`. A live owner keeps
 the lock. Do not delete lock files. Recoverable interruptions can retry twice
 with persisted delays near 1 and 4 seconds. Explicit cancellation stops retries.

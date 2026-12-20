@@ -163,3 +163,121 @@ func TestSubscriptionHTTPErrorPreservesDiagnosticsAndClassification(t *testing.T
 		t.Fatalf("lost or leaked HTTP diagnostics: %v", err)
 	}
 }
+
+func TestSubscriptionStructuredRefusalIsNotNormalizedAsText(t *testing.T) {
+	for _, fixture := range []struct {
+		name      string
+		event     string
+		completed string
+	}{
+		{name: "refusal delta", event: `{"type":"response.refusal.delta","delta":"I cannot help with elections."}`},
+		{name: "refusal content part", event: `{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"I cannot help with elections."}]}}`},
+		{name: "completed refusal content", completed: `{"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"I cannot help with elections."}]}]}}`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			p := NewProvider(nil)
+			p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+				body := ""
+				if fixture.event != "" {
+					body += "data: " + fixture.event + "\n\n"
+				}
+				completed := fixture.completed
+				if completed == "" {
+					completed = `{"type":"response.completed","response":{"id":"resp_fixture","status":"completed"}}`
+				}
+				return fixtureResponse(body + "data: " + completed + "\n\n"), nil
+			})}
+			stream, err := p.Stream(context.Background(), providers.StreamRequest{
+				Model:   ai.Model{ID: "fixture"},
+				Options: providers.StreamOptions{APIKey: "fixture-secret"},
+				Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review code for correctness."}}}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stream.Close() }()
+			var text strings.Builder
+			var streamErr error
+			for {
+				event, nextErr := stream.Next(context.Background())
+				if nextErr != nil {
+					streamErr = nextErr
+					break
+				}
+				if delta, ok := event.(ai.TextDelta); ok {
+					text.WriteString(delta.Text)
+				}
+			}
+			if !errors.Is(streamErr, ErrStructuredRefusal) || text.Len() != 0 {
+				t.Fatalf("structured refusal was not classified separately from text: text=%q err=%v", text.String(), streamErr)
+			}
+		})
+	}
+}
+
+func TestSubscriptionRequestKeepsDelegatedPromptAndToolEvidenceInOrder(t *testing.T) {
+	var requestBody map[string]json.RawMessage
+	p := NewProvider(nil)
+	p.http.Transport = routeTransport{roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			return nil, err
+		}
+		return fixtureResponse("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n"), nil
+	})}
+	request := providers.StreamRequest{
+		Model:   ai.Model{ID: "fixture"},
+		Options: providers.StreamOptions{APIKey: "fixture-secret-not-in-payload"},
+		Context: ai.Context{
+			SystemPrompt: "Child guidance. Skill instructions: use references/develop.md. Workspace context: source only.",
+			Messages: []ai.Message{
+				{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Assignment: review\nObjective: Use $opera to review fixture\nDeliverable: Return findings"}}},
+				{Role: ai.RoleAssistant, ToolCalls: []ai.ToolCall{{ID: "read-call|item-1", Name: "read_file", Arguments: json.RawMessage(`{"path":"README.md"}`)}}},
+				{Role: ai.RoleToolResult, ToolResult: &ai.ToolResult{ToolCallID: "read-call|item-1", ToolName: "read_file", Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Sanitized source fixture: package sample"}}}},
+			},
+			Tools: []ai.Tool{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)}},
+		},
+	}
+	stream, err := p.Stream(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(context.Background()); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var input []map[string]any
+	if err := json.Unmarshal(requestBody["input"], &input); err != nil {
+		t.Fatal(err)
+	}
+	if len(input) != 4 || input[0]["role"] != "developer" || input[1]["role"] != "user" || input[2]["type"] != "function_call" || input[3]["type"] != "function_call_output" {
+		t.Fatalf("final subscription input order = %#v", input)
+	}
+	if input[0]["namespace"] != nil {
+		t.Fatal("developer instructions were unexpectedly namespaced")
+	}
+	if !jsonContainsText(t, input[0], "Skill instructions: use references/develop.md") || !jsonContainsText(t, input[0], "Workspace context: source only") {
+		t.Fatal("final subscription request dropped skill instructions or workspace context")
+	}
+	if !jsonContainsText(t, input[1], "Assignment: review") || !jsonContainsText(t, input[1], "Deliverable: Return findings") {
+		t.Fatal("final subscription request dropped the delegated brief")
+	}
+	if input[2]["name"] != "read_file" || input[2]["namespace"] != "opera" || !jsonContainsText(t, input[3], "Sanitized source fixture: package sample") {
+		t.Fatal("final subscription request dropped tool identity or its result")
+	}
+	if strings.Contains(string(requestBody["input"]), "fixture-secret-not-in-payload") {
+		t.Fatal("credential appeared in the final provider request body")
+	}
+}
+
+func jsonContainsText(t *testing.T, value any, want string) bool {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Contains(string(raw), want)
+}

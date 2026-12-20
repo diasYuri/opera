@@ -13,30 +13,41 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
-func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (DelegationNode, bool, error) {
+type delegationRunScope struct {
+	node        DelegationNode
+	constrained bool
+	inherited   bool
+}
+
+type gitScopeArguments struct {
+	CWD   string   `json:"cwd"`
+	Paths []string `json:"paths"`
+}
+
+func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegationRunScope, error) {
 	if child, err := w.child(ctx, runID); err == nil && child.ParentID != "" {
 		plan, planErr := w.GetDelegationPlan(ctx, child.ParentID)
 		if errors.Is(planErr, sql.ErrNoRows) {
-			return DelegationNode{}, false, nil
+			return delegationRunScope{inherited: true}, nil
 		}
 		if planErr != nil {
-			return DelegationNode{}, false, planErr
+			return delegationRunScope{}, planErr
 		}
 		for _, node := range append(plan.Nodes, plan.RejectedHistory...) {
 			if node.ChildID == runID {
-				return node, len(node.ReadScope)+len(node.WriteScope) > 0, nil
+				return delegationRunScope{node: node, constrained: len(node.ReadScope)+len(node.WriteScope) > 0, inherited: true}, nil
 			}
 		}
-		return DelegationNode{}, false, nil
+		return delegationRunScope{inherited: true}, nil
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return DelegationNode{}, false, err
+		return delegationRunScope{}, err
 	}
 	plan, err := w.GetDelegationPlan(ctx, runID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DelegationNode{}, false, nil
+		return delegationRunScope{}, nil
 	}
 	if err != nil {
-		return DelegationNode{}, false, err
+		return delegationRunScope{}, err
 	}
 	var parentNode *DelegationNode
 	for i := range plan.Nodes {
@@ -51,18 +62,27 @@ func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (Delegat
 		}
 	}
 	if parentNode == nil {
-		return DelegationNode{}, false, nil
+		return delegationRunScope{}, nil
 	}
-	return *parentNode, len(parentNode.ReadScope)+len(parentNode.WriteScope) > 0, nil
+	return delegationRunScope{node: *parentNode, constrained: len(parentNode.ReadScope)+len(parentNode.WriteScope) > 0}, nil
 }
 
 func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolRequest) error {
 	if g.Work == nil || isWorkspaceControlTool(request.Name) {
 		return nil
 	}
-	node, constrained, err := g.Work.delegationScopeForRun(ctx, request.RunID)
-	if err != nil || !constrained {
+	scope, err := g.Work.delegationScopeForRun(ctx, request.RunID)
+	if err != nil || !scope.constrained {
 		return err
+	}
+	if err := g.validateGitWorkingDirectory(request); err != nil {
+		return err
+	}
+	// A parent's local assignments do not narrow the run's existing read
+	// authority. The remaining middleware chain still applies its runtime mode,
+	// profile, policy, and approval checks. Child runs keep their inherited scope.
+	if !scope.inherited && !IsWorkspaceMutation(request.Name) && isWorkspaceScopeTool(request.Name) {
+		return g.validateWorkspaceRead(request)
 	}
 	if !isWorkspaceScopeTool(request.Name) {
 		if IsWorkspaceMutation(request.Name) {
@@ -78,9 +98,9 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 		return fmt.Errorf("tool %q has an uncertain effect scope outside the declared assignment scope", request.Name)
 	}
 	write := IsWorkspaceMutation(request.Name)
-	allowed := node.WriteScope
+	allowed := scope.node.WriteScope
 	if !write {
-		allowed = append(append([]string(nil), node.ReadScope...), node.WriteScope...)
+		allowed = append(append([]string(nil), scope.node.ReadScope...), scope.node.WriteScope...)
 	}
 	if len(allowed) == 0 {
 		return fmt.Errorf("tool %q is outside the declared %s scope", request.Name, scopeKind(write))
@@ -91,10 +111,10 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 			return err
 		}
 		inside := false
-		for _, scope := range allowed {
-			scope = directoryScope(scope)
-			match, _ := path.Match(scope, relative)
-			if scope == "." || relative == scope || strings.HasPrefix(relative, scope+"/") || request.Name == "read_file" && relative != "." && match {
+		for _, pathScope := range allowed {
+			pathScope = directoryScope(pathScope)
+			match, _ := path.Match(pathScope, relative)
+			if pathScope == "." || relative == pathScope || strings.HasPrefix(relative, pathScope+"/") || request.Name == "read_file" && relative != "." && match {
 				inside = true
 				break
 			}
@@ -105,6 +125,41 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 			}
 			return fmt.Errorf("tool %q path is outside the declared assignment scope", request.Name)
 		}
+	}
+	return nil
+}
+
+func (g *Guard) validateWorkspaceRead(request tools.ToolRequest) error {
+	paths, recognized, err := scopedPaths(request.Name, request.Arguments)
+	if err != nil {
+		return err
+	}
+	if !recognized {
+		return fmt.Errorf("tool %q has an uncertain workspace read scope", request.Name)
+	}
+	for _, value := range paths {
+		if _, err := workspaceRelativePath(g.Workspace, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Guard) validateGitWorkingDirectory(request tools.ToolRequest) error {
+	if !strings.HasPrefix(request.Name, "git_") {
+		return nil
+	}
+	var input gitScopeArguments
+	if len(request.Arguments) > 0 {
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return err
+		}
+	}
+	if input.CWD == "" {
+		return nil
+	}
+	if _, err := workspaceRelativePath(g.Workspace, input.CWD); err != nil {
+		return fmt.Errorf("tool %q working directory: %w", request.Name, err)
 	}
 	return nil
 }
@@ -126,11 +181,11 @@ func (w *Work) validateNestedDelegationScopes(ctx context.Context, parent string
 	} else if err != nil {
 		return err
 	}
-	outer, constrained, err := w.delegationScopeForRun(ctx, parent)
-	if err != nil || !constrained {
+	outer, err := w.delegationScopeForRun(ctx, parent)
+	if err != nil || !outer.constrained {
 		return err
 	}
-	outerRead := append(append([]string(nil), outer.ReadScope...), outer.WriteScope...)
+	outerRead := append(append([]string(nil), outer.node.ReadScope...), outer.node.WriteScope...)
 	for _, node := range plan.Nodes {
 		if len(node.ReadScope)+len(node.WriteScope) == 0 {
 			return fmt.Errorf("nested node %q must declare a scope inside its parent assignment", node.ID)
@@ -141,7 +196,7 @@ func (w *Work) validateNestedDelegationScopes(ctx context.Context, parent string
 			}
 		}
 		for _, scope := range node.WriteScope {
-			if !scopeWithinAny(scope, outer.WriteScope) {
+			if !scopeWithinAny(scope, outer.node.WriteScope) {
 				return fmt.Errorf("nested node %q write scope exceeds its parent assignment", node.ID)
 			}
 		}
@@ -234,12 +289,10 @@ func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 	return paths, true, nil
 }
 
-// cwd selects the repository. Only literal path arguments narrow a Git read.
+// cwd selects the Git command directory; literal paths are resolved from cwd.
+// This guard treats nonliteral pathspecs as repository-wide reads.
 func gitReadPaths(name string, raw json.RawMessage) ([]string, bool, error) {
-	var input struct {
-		CWD   string   `json:"cwd"`
-		Paths []string `json:"paths"`
-	}
+	var input gitScopeArguments
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &input); err != nil {
 			return nil, true, err
@@ -249,7 +302,13 @@ func gitReadPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 		return []string{"."}, true, nil
 	}
 	for i, value := range input.Paths {
-		if value == "" || filepath.IsAbs(value) || strings.ContainsAny(value, `:*?[\`) {
+		if value == "" {
+			return []string{""}, true, nil
+		}
+		if filepath.IsAbs(value) {
+			return nil, true, errors.New("git paths must be relative to the workspace")
+		}
+		if strings.ContainsAny(value, `:*?[\`) {
 			return []string{"."}, true, nil
 		}
 		input.Paths[i] = filepath.Join(input.CWD, value)

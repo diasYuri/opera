@@ -16,6 +16,7 @@ import (
 	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
+	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
@@ -171,6 +172,205 @@ func TestDelegationProviderCanChooseLocalForTrivialWork(t *testing.T) {
 	if err != nil || len(children) != 0 {
 		t.Fatalf("local decision launched children: %#v, %v", children, err)
 	}
+}
+
+func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	script := &briefScript{childRequests: make(map[string]providers.StreamRequest), childNodes: make(map[string]string)}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return briefProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	parentObjective := "Review the parser contract and keep the existing blank-line behavior." + strings.Repeat(" Preserve relevant API compatibility.", 700)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: parentObjective}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("delegation result = %+v, %v", result, err)
+	}
+
+	script.mu.Lock()
+	brief := script.childRequests[childIDForNode(script.childNodes, "dependent")]
+	dependentID := childIDForNode(script.childNodes, "dependent")
+	parentSession := script.parentSession
+	dependentNode := script.childNodes[dependentID]
+	boardShared := script.boardShared
+	script.mu.Unlock()
+	if dependentID == "" || dependentNode != "dependent" {
+		t.Fatalf("dependent child request was not observed: id=%q node=%q", dependentID, dependentNode)
+	}
+	if !boardShared {
+		t.Fatal("dependent child did not receive the prerequisite's authorized board message")
+	}
+	briefText := providerUserText(brief)
+	for _, want := range []string{
+		"Review the parser contract and keep the existing blank-line behavior.",
+		"Verify parser compatibility against the accepted finding",
+		"Confirm blank-line compatibility with a regression check",
+		"Declared read scope: internal/parser",
+		"Accepted dependency evidence",
+		"Parent accepted: docs/parser-contract.md confirms blank lines are ignored.",
+		"Dependency result: The parser ignores blank lines under the current contract.",
+		"Available tools are listed with this request",
+	} {
+		if !strings.Contains(briefText, want) {
+			t.Errorf("dependent child brief missing %q:\n%s", want, briefText)
+		}
+	}
+	if len(briefText) > 16*1024 {
+		t.Errorf("delegation brief has %d bytes, exceeds the 16 KiB cap", len(briefText))
+	}
+	if !strings.Contains(briefText, "… [truncated]") {
+		t.Error("large parent objective and accepted result were not visibly bounded in the child brief")
+	}
+	if !hasContextTool(brief.Context.Tools, "read_file") {
+		t.Error("child did not receive the runtime-advertised read_file tool")
+	}
+	if brief.Options.SessionID == "" || brief.Options.SessionID == parentSession || brief.Options.SessionID != dependentID {
+		t.Errorf("child session identity = %q, parent session = %q, child run = %q", brief.Options.SessionID, parentSession, dependentID)
+	}
+
+	parentMetadata, err := runtime.Service.Metadata(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childMetadata, err := runtime.Service.Metadata(ctx, dependentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childMetadata.ParentID != result.ID || childMetadata.ToolGeneration != parentMetadata.ToolGeneration || childMetadata.SkillGeneration != parentMetadata.SkillGeneration {
+		t.Errorf("child checkpoint identity/generations = parent %q, tools %q, skills %q; want parent %q, tools %q, skills %q",
+			childMetadata.ParentID, childMetadata.ToolGeneration, childMetadata.SkillGeneration,
+			result.ID, parentMetadata.ToolGeneration, parentMetadata.SkillGeneration)
+	}
+}
+
+type briefScript struct {
+	mu            sync.Mutex
+	rootID        string
+	rootTurn      int
+	parentSession string
+	boardShared   bool
+	childRequests map[string]providers.StreamRequest
+	childNodes    map[string]string
+}
+
+type briefProvider struct {
+	*providertest.FakeProvider
+	script *briefScript
+}
+
+func (briefProvider) ID() string { return "openai" }
+
+func (p briefProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+		p.script.parentSession = request.Options.SessionID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID != rootID {
+		node := ""
+		for _, candidate := range []string{"prerequisite", "dependent"} {
+			if strings.Contains(providerUserText(request), "Assignment: "+candidate+"\n") {
+				node = candidate
+			}
+		}
+		p.script.childRequests[request.Options.RunID] = request
+		p.script.childNodes[request.Options.RunID] = node
+		p.script.mu.Unlock()
+		if node == "prerequisite" && !hasToolResult(request, "subagent_post") {
+			return fakeEvents(ctx, request, toolCall("brief-board-post", "subagent_post", `{"kind":"finding","body":"The blank-line contract is accepted; preserve it."}`))
+		}
+		if node == "dependent" && !hasToolResult(request, "subagent_read") {
+			return fakeEvents(ctx, request, toolCall("brief-board-read", "subagent_read", `{}`))
+		}
+		if node == "dependent" {
+			if !strings.Contains(providerToolResult(request, "subagent_read"), "The blank-line contract is accepted; preserve it.") {
+				return nil, errors.New("dependent child could not read the prerequisite's board finding")
+			}
+			p.script.mu.Lock()
+			p.script.boardShared = true
+			p.script.mu.Unlock()
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parser ignores blank lines under the current contract. " + strings.Repeat("Additional accepted detail. ", 220)})
+	}
+	turn := p.script.rootTurn
+	p.script.rootTurn++
+	p.script.mu.Unlock()
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("brief-plan", "subagent_plan", `{"decision":"delegate","reason":"verify accepted parser evidence before compatibility review","nodes":[{"id":"prerequisite","objective":"Inspect the parser contract","deliverable":"Identify the blank-line behavior","owner":"child","read_scope":["docs"]},{"id":"dependent","objective":"Verify parser compatibility against the accepted finding","deliverable":"Confirm blank-line compatibility with a regression check","owner":"child","depends_on":["prerequisite"],"read_scope":["internal/parser"]}]}`))
+	case 1, 3:
+		plan, err := scriptPlan(request)
+		if err != nil {
+			return nil, err
+		}
+		node := "prerequisite"
+		if turn == 3 {
+			node = "dependent"
+		}
+		return fakeEvents(ctx, request, toolCall("brief-wait-"+node, "subagent_wait", mustJSON(map[string]string{"id": childID(plan, node)})))
+	case 2:
+		return fakeEvents(ctx, request, toolCall("brief-accept-prerequisite", "subagent_review", `{"node_id":"prerequisite","decision":"accept","evidence":"docs/parser-contract.md confirms blank lines are ignored."}`))
+	case 4:
+		return fakeEvents(ctx, request, toolCall("brief-accept-dependent", "subagent_review", `{"node_id":"dependent","decision":"accept","evidence":"the compatibility regression preserves the accepted behavior."}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The delegated parser review is complete."})
+	}
+}
+
+func providerUserText(request providers.StreamRequest) string {
+	var text strings.Builder
+	for _, message := range request.Context.Messages {
+		if message.Role != ai.RoleUser {
+			continue
+		}
+		for _, block := range message.Content {
+			if block.Type == ai.ContentText {
+				text.WriteString(block.Text)
+				text.WriteByte('\n')
+			}
+		}
+	}
+	return text.String()
+}
+
+func providerToolResult(request providers.StreamRequest, name string) string {
+	var text strings.Builder
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != name {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			if block.Type == "text" {
+				text.WriteString(block.Text)
+			}
+		}
+	}
+	return text.String()
+}
+
+func childIDForNode(nodes map[string]string, node string) string {
+	for id, candidate := range nodes {
+		if candidate == node {
+			return id
+		}
+	}
+	return ""
+}
+
+func hasContextTool(tools []ai.Tool, name string) bool {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func TestDelegationProviderCycleIsRejectedWithoutPartialChildren(t *testing.T) {
@@ -663,8 +863,11 @@ func findDelegationNode(plan execmod.DelegationPlan, id string) (execmod.Delegat
 
 type rejectedReviewProvider struct {
 	*providertest.FakeProvider
-	root string
-	turn int
+	root               string
+	turn               int
+	sawArchivedReview  bool
+	sawArchivedListing bool
+	sawSynthesis       bool
 }
 
 func (p *rejectedReviewProvider) ID() string { return "openai" }
@@ -688,6 +891,16 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 		}
 		return fakeEvents(ctx, r, ai.TextDelta{Text: "Unrelated response."})
 	}
+	synthesisEvidence := childSynthesisEvidence(r)
+	if synthesisEvidence != "" {
+		p.sawSynthesis = true
+		if strings.Contains(synthesisEvidence, "Unrelated response.") {
+			return nil, errors.New("rejected child result leaked into parent synthesis")
+		}
+		if !strings.Contains(synthesisEvidence, "Checked git status and diff.") {
+			return nil, errors.New("accepted child result was missing from parent synthesis")
+		}
+	}
 	p.turn++
 	switch p.turn {
 	case 1, 5:
@@ -702,11 +915,94 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 		return fakeEvents(ctx, r, toolCall("plan-"+id, "subagent_plan", fmt.Sprintf(`{"decision":"delegate","reason":"review worktree","nodes":[{"id":"%s","owner":"child","objective":"Review worktree","deliverable":"Git status","read_scope":["."]}]}`, id)))
 	case 3:
 		return fakeEvents(ctx, r, toolCall("reject", "subagent_review", `{"node_id":"standards","decision":"reject","evidence":"unrelated response"}`))
+	case 6:
+		return fakeEvents(ctx, r, toolCall("list-after-replan", "subagent_list", `{}`))
 	case 7:
+		return fakeEvents(ctx, r, toolCall("repeat-reject", "subagent_review", `{"node_id":"standards","attempt":1,"decision":"reject","evidence":"unrelated response"}`))
+	case 8:
+		return fakeEvents(ctx, r, ai.TextDelta{Text: "Wait for the replacement result before reviewing it."})
+	case 9:
+		if !hasArchivedReviewResult(r, "standards", "retry") || !hasArchivedChildListing(r, "standards", "retry") {
+			return nil, errors.New("repeated archived review or child listing omitted history/current attempt state")
+		}
+		p.sawArchivedReview = true
+		p.sawArchivedListing = true
 		return fakeEvents(ctx, r, toolCall("accept", "subagent_review", `{"node_id":"retry","decision":"accept","evidence":"verified status"}`))
 	default:
 		return fakeEvents(ctx, r, ai.TextDelta{Text: "Reporting review progress."})
 	}
+}
+
+func childSynthesisEvidence(request providers.StreamRequest) string {
+	for _, message := range request.Context.Messages {
+		for _, block := range message.Content {
+			if strings.Contains(block.Text, "Opera child evidence ") {
+				return block.Text
+			}
+		}
+	}
+	return ""
+}
+
+func hasArchivedReviewResult(request providers.StreamRequest, archivedID, currentID string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_review" {
+			continue
+		}
+		raw := message.ToolResult.Details
+		if len(raw) == 0 && len(message.ToolResult.Content) > 0 {
+			raw = json.RawMessage(message.ToolResult.Content[0].Text)
+		}
+		var plan execmod.DelegationPlan
+		if json.Unmarshal(raw, &plan) != nil {
+			continue
+		}
+		archived := false
+		for _, node := range plan.RejectedHistory {
+			if node.ID == archivedID && node.SupersededBy == currentID {
+				archived = true
+				break
+			}
+		}
+		if !archived {
+			continue
+		}
+		for _, node := range plan.Nodes {
+			if node.ID == currentID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasArchivedChildListing(request providers.StreamRequest, archivedNodeID, currentNodeID string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
+			continue
+		}
+		raw := message.ToolResult.Details
+		if len(raw) == 0 && len(message.ToolResult.Content) > 0 {
+			raw = json.RawMessage(message.ToolResult.Content[0].Text)
+		}
+		var children []struct {
+			NodeID         string `json:"node_id"`
+			RunState       string `json:"run_state"`
+			DeliveryState  string `json:"delivery_state"`
+			Archived       bool   `json:"archived"`
+			CurrentNodeID  string `json:"current_node_id"`
+			CurrentAttempt uint64 `json:"current_attempt"`
+		}
+		if json.Unmarshal(raw, &children) != nil {
+			continue
+		}
+		for _, child := range children {
+			if child.NodeID == archivedNodeID && child.RunState == "completed" && child.DeliveryState == "rejected" && child.Archived && child.CurrentNodeID == currentNodeID && child.CurrentAttempt > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestRejectedReviewReplansWorktree(t *testing.T) {
@@ -736,6 +1032,15 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("review: %v %v", result.ExitCode, err)
 	}
+	if !p.sawArchivedReview {
+		t.Fatal("scripted provider did not receive the archived rejection and current attempt after repeating its review")
+	}
+	if !p.sawArchivedListing {
+		t.Fatal("scripted provider did not receive archived run/delivery state from subagent_list")
+	}
+	if !p.sawSynthesis {
+		t.Fatal("scripted provider did not receive final child evidence for synthesis")
+	}
 	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
 	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "retry" || plan.Nodes[0].State != "accepted" {
 		t.Fatalf("plan: %+v %v", plan, err)
@@ -743,7 +1048,146 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].Rejected != "unrelated response" || plan.RejectedHistory[0].ChildID == plan.Nodes[0].ChildID {
 		t.Fatalf("rejection history: %+v", plan.RejectedHistory)
 	}
+	if plan.RejectedHistory[0].SupersededBy != "retry" {
+		t.Fatalf("archived rejection points to %q, want current node retry", plan.RejectedHistory[0].SupersededBy)
+	}
+	inspection, err := runtime.Service.InspectRecords(ctx, result.ID, "supervision", execmod.InspectFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var supervision execmod.SupervisionSnapshot
+	if err := json.Unmarshal(inspection, &supervision); err != nil {
+		t.Fatal(err)
+	}
+	if supervision.Plan == nil || supervision.Plan.State != "accepted" || len(supervision.Assignments) != 2 {
+		t.Fatalf("public supervision inspection omitted archive history: %+v", supervision)
+	}
+	archived := supervision.Assignments[0]
+	if archived.NodeID != "standards" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry" {
+		t.Fatalf("public supervision archive = %+v", archived)
+	}
+	workSnapshot, modelSupervision, err := execmod.LoadWorkContext(ctx, runtime.Service.Work, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelState := execmod.DeriveTaskState(workSnapshot, modelSupervision, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+	rejectedSummary := strings.Join(modelState.RejectedAttempts, " ")
+	acceptedSummary := strings.Join(modelState.AcceptedOutcomes, " ")
+	if !strings.Contains(rejectedSummary, "standards") || !strings.Contains(rejectedSummary, "archived") || !strings.Contains(rejectedSummary, "retry") {
+		t.Fatalf("model state omitted rejected archive/current attempt: %+v", modelState)
+	}
+	if !strings.Contains(acceptedSummary, "retry") || strings.Contains(acceptedSummary, "unrelated response") {
+		t.Fatalf("model state mixed rejected evidence into accepted outcomes: %+v", modelState)
+	}
 	if got := runToolErrors(ctx, runtime, plan.Nodes[0].ChildID); !strings.Contains(got, "git_status: error=false") || !strings.Contains(got, "git_diff: error=false") || !strings.Contains(got, "+review-evidence") {
 		t.Fatalf("child status: %s", got)
+	}
+}
+
+func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "git", "init", "-q", cfg.Paths.Workspace).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	files := map[string]string{
+		"review.txt":    "original review\n",
+		"docs/guide.md": "original guide\n",
+	}
+	for name, content := range files {
+		path := filepath.Join(cfg.Paths.Workspace, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", cfg.Paths.Workspace, "add", "--", "review.txt", "docs/guide.md").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s %v", out, err)
+	}
+	for name, content := range map[string]string{
+		"review.txt":    "replacement review\n",
+		"docs/guide.md": "replacement guide\n",
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directDiff, err := exec.CommandContext(ctx, "git", "-C", cfg.Paths.Workspace, "diff", "--", "review.txt", "docs/guide.md").CombinedOutput()
+	if err != nil || !strings.Contains(string(directDiff), "+replacement review") || !strings.Contains(string(directDiff), "+replacement guide") {
+		t.Fatalf("Git fixture does not contain both requested changes: %s %v", directDiff, err)
+	}
+
+	provider := &parentReadAfterRejectionProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Review and integrate the rejected assignment"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("supervised run = %+v, %v; tool results: %s", result, err, runToolErrors(ctx, runtime, result.ID))
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "integration" || plan.Nodes[0].State != "accepted" {
+		t.Fatalf("replacement plan = %+v, %v", plan, err)
+	}
+	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].ID != "review" || plan.RejectedHistory[0].State != "rejected" {
+		t.Fatalf("rejected assignment was not archived before parent review: %+v", plan.RejectedHistory)
+	}
+	toolResults := runToolErrors(ctx, runtime, result.ID)
+	if !strings.Contains(toolResults, "git_diff: error=false") || !strings.Contains(toolResults, "+replacement review") || !strings.Contains(toolResults, "+replacement guide") {
+		snapshot, _ := runtime.Service.Store.Load(ctx, result.ID)
+		var details string
+		for _, message := range snapshot.Agent.Transcript {
+			if message.ToolResult != nil && message.ToolResult.ToolName == "git_diff" {
+				details = string(message.ToolResult.Details)
+			}
+		}
+		t.Fatalf("parent could not inspect both authorized Git paths after replacement: details=%s results=%s", details, toolResults)
+	}
+}
+
+type parentReadAfterRejectionProvider struct {
+	*providertest.FakeProvider
+	mu    sync.Mutex
+	root  string
+	turns int
+}
+
+func (p *parentReadAfterRejectionProvider) ID() string { return "openai" }
+
+func (p *parentReadAfterRejectionProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	isRoot := p.root == request.Options.RunID
+	turn := 0
+	if isRoot {
+		p.turns++
+		turn = p.turns
+	}
+	p.mu.Unlock()
+	if !isRoot {
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The assignment is complete but not accepted."})
+	}
+	switch turn {
+	case 1:
+		return fakeEvents(ctx, request, toolCall("initial-plan", "subagent_plan", `{"decision":"delegate","reason":"review before integration","nodes":[{"id":"review","owner":"child","objective":"Review the worktree","deliverable":"Report findings","read_scope":["."]}]}`))
+	case 3:
+		return fakeEvents(ctx, request, toolCall("reject-review", "subagent_review", `{"node_id":"review","decision":"reject","evidence":"The result does not verify the changed files."}`))
+	case 5:
+		return fakeEvents(ctx, request, toolCall("takeover-plan", "subagent_plan", `{"decision":"delegate","reason":"the parent will integrate the rejected work","nodes":[{"id":"integration","owner":"parent","objective":"Inspect and integrate the changes","deliverable":"Verified integration","read_scope":["internal"],"write_scope":["internal"]}]}`))
+	case 6:
+		return fakeEvents(ctx, request, toolCall("integration-diff", "git_diff", `{"cwd":".","paths":["review.txt","docs/guide.md"]}`))
+	case 7:
+		return fakeEvents(ctx, request, toolCall("accept-integration", "subagent_review", `{"node_id":"integration","decision":"accept","evidence":"Reviewed both changed paths with git_diff."}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Integrated after inspecting the rejected result."})
 	}
 }

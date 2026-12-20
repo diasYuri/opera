@@ -492,6 +492,9 @@ func formatRejectedAttempt(node DelegationNode) string {
 	} else {
 		b.WriteString(": rejected in review")
 	}
+	if node.SupersededBy != "" {
+		fmt.Fprintf(&b, " [archived; superseded by %s]", node.SupersededBy)
+	}
 	return b.String()
 }
 
