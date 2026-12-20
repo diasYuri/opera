@@ -292,6 +292,152 @@ func TestRecoverChildRunsBlocksSiblingApprovalWhenArchivedEffectIsUncertain(t *t
 	}
 }
 
+func TestRecoverChildRunsBlocksSiblingApprovalWhenArchivedGrandchildEffectIsUncertain(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	archived := queuedChild("archived-grandchild-parent")
+	archived.Status = ChildFailed
+	archived.Outcome = Result{ID: archived.ID, State: "in_doubt", ExitCode: 4}
+	if err := store.CAS(ctx, "children", archived.ID, 0, storedChild{Child: archived}); err != nil {
+		t.Fatal(err)
+	}
+	grandchild := queuedChild("uncertain-grandchild")
+	grandchild.ParentID = archived.ID
+	grandchild.Request.ParentID = archived.ID
+	grandchild.Depth = 2
+	grandchild.Status = ChildFailed
+	grandchild.Outcome = Result{ID: grandchild.ID, State: "in_doubt", ExitCode: 4}
+	if err := store.CAS(ctx, "children", grandchild.ID, 0, storedChild{Child: grandchild}); err != nil {
+		t.Fatal(err)
+	}
+	active := queuedChild("active-grandchild-sibling-approval")
+	active.Status = ChildWaitingApproval
+	active.Outcome = Result{ID: active.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "active-grandchild-sibling-approval-id", Agent: active.ID}}
+	if err := store.CAS(ctx, "children", active.ID, 0, storedChild{Child: active}); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &supervisorExecutionStore{operations: []agent.OperationRecord{{RunID: grandchild.ID, IdempotencyKey: "grandchild-effect", ToolName: "write_file", State: agent.OperationPending}}}
+	plan := DelegationPlan{ParentID: archived.ParentID, RootID: archived.ParentID, Decision: "local", Revision: 2, RejectedHistory: []DelegationNode{{
+		ID: "archived", Owner: "child", State: "rejected", ChildID: archived.ID, Attempt: 1,
+	}}}
+	if err := store.Put(ctx, delegationPlanKind, archived.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: ledger}
+	work := NewWork(store, 1, 2)
+	service.Work = work
+	work.Service = service
+	request := Request{Approve: "active-grandchild-sibling-approval-id"}
+	result, handled, err := service.recoverChildRuns(ctx, archived.ParentID, &request, Result{ID: archived.ParentID})
+	if !handled || !errors.Is(err, agent.ErrOperationInDoubt) || result.ExitCode != 4 || result.State != "in_doubt" {
+		t.Fatalf("descendant uncertainty did not take precedence over sibling approval: result=%+v handled=%t err=%v", result, handled, err)
+	}
+	current, err := work.child(ctx, active.ID)
+	if err != nil || current.Status != ChildWaitingApproval || current.attempt != active.attempt {
+		t.Fatalf("sibling approval was applied before descendant uncertainty was resolved: child=%+v err=%v", current, err)
+	}
+}
+
+func TestRecoverChildRunsWaitsForLiveGrandchildProcessBeforeClassifyingPendingEffect(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	archived := queuedChild("archived-live-grandchild-parent")
+	archived.Status = ChildFailed
+	archived.Outcome = Result{ID: archived.ID, State: "in_doubt", ExitCode: 4}
+	if err := store.CAS(ctx, "children", archived.ID, 0, storedChild{Child: archived}); err != nil {
+		t.Fatal(err)
+	}
+	grandchild := queuedChild("live-pending-grandchild")
+	grandchild.ParentID = archived.ID
+	grandchild.Request.ParentID = archived.ID
+	grandchild.Depth = 2
+	grandchild.Status = ChildRunning
+	grandchild.attempt = 1
+	grandchild.owner = "live-grandchild-process"
+	if err := store.CAS(ctx, "children", grandchild.ID, 0, storedChild{Child: grandchild}); err != nil {
+		t.Fatal(err)
+	}
+	active := queuedChild("approval-blocked-by-live-grandchild")
+	active.Status = ChildWaitingApproval
+	active.Outcome = Result{ID: active.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "live-grandchild-blocker-approval", Agent: active.ID}}
+	if err := store.CAS(ctx, "children", active.ID, 0, storedChild{Child: active}); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &supervisorExecutionStore{operations: []agent.OperationRecord{{RunID: grandchild.ID, IdempotencyKey: "live-grandchild-effect", ToolName: "write_file", State: agent.OperationPending}}}
+	plan := DelegationPlan{ParentID: archived.ParentID, RootID: archived.ParentID, Decision: "local", Revision: 2, RejectedHistory: []DelegationNode{{
+		ID: "archived", Owner: "child", State: "rejected", ChildID: archived.ID, Attempt: 1,
+	}}}
+	if err := store.Put(ctx, delegationPlanKind, archived.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: ledger}
+	work := NewWork(store, 1, 2)
+	service.Work = work
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, grandchild.ID)
+	request := Request{Approve: "live-grandchild-blocker-approval"}
+	result, handled, err := service.recoverChildRuns(ctx, archived.ParentID, &request, Result{ID: archived.ParentID})
+	if !handled || !errors.Is(err, ErrChildrenPending) || errors.Is(err, agent.ErrOperationInDoubt) || result.ExitCode != 3 || result.State != "waiting_children" {
+		t.Fatalf("live descendant was misclassified as stopped with an uncertain effect: result=%+v handled=%t err=%v", result, handled, err)
+	}
+	stopOwner()
+	current, err := work.child(ctx, active.ID)
+	if err != nil || current.Status != ChildWaitingApproval {
+		t.Fatalf("sibling approval was applied while the descendant process was live: child=%+v err=%v", current, err)
+	}
+}
+
+func TestResumeChildrenDoesNotRouteApprovalToHistoricalAttempt(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		historicalApproval string
+		currentApproval    string
+		decision           string
+	}{
+		{name: "unique historical ID", historicalApproval: "historical-approval", currentApproval: "current-approval", decision: "historical-approval"},
+		{name: "duplicate ID", historicalApproval: "shared-approval", currentApproval: "shared-approval"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+			closeChildStoreOnCleanup(t, store)
+			historical := queuedChild("historical-approval-attempt")
+			historical.Status = ChildWaitingApproval
+			historical.Outcome = Result{ID: historical.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: test.historicalApproval, Agent: historical.ID}}
+			if err := store.CAS(ctx, "children", historical.ID, 0, storedChild{Child: historical}); err != nil {
+				t.Fatal(err)
+			}
+			active := queuedChild("current-approval-attempt")
+			active.Status = ChildWaitingApproval
+			active.Outcome = Result{ID: active.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: test.currentApproval, Agent: active.ID}}
+			if err := store.CAS(ctx, "children", active.ID, 0, storedChild{Child: active}); err != nil {
+				t.Fatal(err)
+			}
+			plan := DelegationPlan{ParentID: historical.ParentID, RootID: historical.ParentID, Decision: "delegate", Revision: 3, RejectedHistory: []DelegationNode{{
+				ID: "replaced", Owner: "child", State: "rejected", ChildID: "latest-rejected-attempt", Attempt: 2,
+				History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", ChildID: historical.ID}},
+			}}}
+			if err := store.Put(ctx, delegationPlanKind, historical.ParentID, plan); err != nil {
+				t.Fatal(err)
+			}
+			work := NewWork(store, 1, 1)
+			service := &Service{Work: work, Store: &supervisorExecutionStore{loadErr: agent.ErrStateNotFound}}
+			work.Service = service
+			result, handled, err := service.resumeChildren(ctx, historical.ParentID, Request{Approve: test.decision})
+			if err != nil || !handled || result.Approval == nil || result.Approval.ID != test.currentApproval || result.ExitCode != 3 {
+				t.Fatalf("historical approval entered active routing: result=%+v handled=%t err=%v", result, handled, err)
+			}
+			current, err := work.child(ctx, historical.ID)
+			if err != nil || current.Status != ChildWaitingApproval {
+				t.Fatalf("historical approval attempt was consumed: child=%+v err=%v", current, err)
+			}
+		})
+	}
+}
+
 func TestReconciledArchivedEffectUnblocksRootRecovery(t *testing.T) {
 	ctx := context.Background()
 	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
@@ -372,9 +518,32 @@ func TestScheduledDelegationRecoveryErrorPreservesConflictAndRetryGuidance(t *te
 		t.Fatalf("delegation plan conflict error = %v", conflict)
 	}
 	injected := errors.New("records store unavailable")
-	persistence := scheduledDelegationRecoveryError(injected)
+	persistence := scheduledDelegationRecoveryError(delegationPersistenceError("load delegation plan", injected))
 	if !errors.Is(persistence, injected) || !errors.Is(persistence, ErrExecutionInfrastructure) || !strings.Contains(persistence.Error(), "retry resume") {
 		t.Fatalf("delegation persistence error = %v", persistence)
+	}
+	inactive := scheduledDelegationRecoveryError(errors.New("delegation parent execution is not active"))
+	if errors.Is(inactive, ErrExecutionInfrastructure) || strings.Contains(inactive.Error(), "persistence error") || !strings.Contains(inactive.Error(), "delegation parent execution is not active") {
+		t.Fatalf("inactive parent error received misleading persistence guidance: %v", inactive)
+	}
+}
+
+func TestRecoveryDoesNotReportInactiveDelegationParentAsPersistenceFailure(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	plan := DelegationPlan{
+		ParentID: "inactive-delegation-parent", RootID: "inactive-delegation-parent", Decision: "delegate", Revision: 1,
+		Nodes: []DelegationNode{{ID: "reserved-child", Objective: "Inspect the change", Deliverable: "Report findings", Owner: "child", State: "pending"}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, plan.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Workspace: t.TempDir()}
+	err := work.Recover(ctx, plan.ParentID)
+	if err == nil || errors.Is(err, ErrExecutionInfrastructure) || strings.Contains(err.Error(), "persistence error") || !strings.Contains(err.Error(), "delegation parent execution is not active") {
+		t.Fatalf("inactive delegation parent error = %v", err)
 	}
 }
 

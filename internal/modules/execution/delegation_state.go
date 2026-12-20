@@ -12,6 +12,15 @@ import (
 
 var ErrDelegationPlanConflict = errors.New("delegation plan changed concurrently")
 
+var errDelegationPersistence = errors.New("delegation persistence failure")
+
+func delegationPersistenceError(operation string, err error) error {
+	if err == nil || errors.Is(err, errDelegationPersistence) || errors.Is(err, ErrDelegationPlanConflict) || errors.Is(err, records.ErrConflict) || errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", errDelegationPersistence, operation, err)
+}
+
 func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile AgentProfile) delegationAccess {
 	if s.Work == nil {
 		return delegationLegacy
@@ -67,11 +76,11 @@ func (s *Service) activeDelegationMode(ctx context.Context, runID string, metada
 func (w *Work) GetDelegationPlan(ctx context.Context, parent string) (DelegationPlan, error) {
 	doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 	if err != nil {
-		return DelegationPlan{}, err
+		return DelegationPlan{}, delegationPersistenceError("load delegation plan", err)
 	}
 	var plan DelegationPlan
 	if err := json.Unmarshal(doc.Data, &plan); err != nil {
-		return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
+		return DelegationPlan{}, delegationPersistenceError("decode delegation plan", err)
 	}
 	return plan, nil
 }
@@ -336,11 +345,11 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 	for range 8 {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 		if err != nil {
-			return DelegationPlan{}, err
+			return DelegationPlan{}, delegationPersistenceError("load delegation plan for update", err)
 		}
 		var plan DelegationPlan
 		if err := json.Unmarshal(doc.Data, &plan); err != nil {
-			return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
+			return DelegationPlan{}, delegationPersistenceError("decode delegation plan for update", err)
 		}
 		if err := update(&plan); err != nil {
 			return DelegationPlan{}, err
@@ -348,7 +357,7 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
-			return DelegationPlan{}, err
+			return DelegationPlan{}, delegationPersistenceError("save delegation plan", err)
 		}
 		return plan, nil
 	}

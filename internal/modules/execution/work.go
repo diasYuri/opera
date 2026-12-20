@@ -69,7 +69,7 @@ func (w *Work) Tasks(ctx context.Context, id string) (taskmanager.Snapshot, erro
 		return taskmanager.New().Snapshot(), nil
 	}
 	if err != nil {
-		return taskmanager.Snapshot{}, err
+		return taskmanager.Snapshot{}, delegationPersistenceError("load parent tasks", err)
 	}
 	var snap taskmanager.Snapshot
 	err = json.Unmarshal(doc.Data, &snap)
@@ -85,13 +85,13 @@ func (w *Work) CopyTasks(ctx context.Context, from, to string) error {
 func (w *Work) Children(ctx context.Context, parent string) ([]Child, error) {
 	docs, err := w.Store.List(ctx, "children")
 	if err != nil {
-		return nil, err
+		return nil, delegationPersistenceError("list child assignments", err)
 	}
 	out := []Child{}
 	for _, doc := range docs {
 		var child Child
 		if err := json.Unmarshal(doc.Data, &child); err != nil {
-			return nil, err
+			return nil, delegationPersistenceError("decode child assignment", err)
 		}
 		if parent == "" || child.ParentID == parent {
 			out = append(out, child)
@@ -109,10 +109,10 @@ func (w *Work) child(ctx context.Context, id string) (Child, error) {
 	var child Child
 	doc, err := w.Store.Get(ctx, "children", id)
 	if err != nil {
-		return child, err
+		return child, delegationPersistenceError("load child assignment", err)
 	}
 	err = json.Unmarshal(doc.Data, &child)
-	return child, err
+	return child, delegationPersistenceError("decode child assignment", err)
 }
 func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (Child, error) {
 	return w.SpawnIdempotent(ctx, parent, name, prompt, taskID, "")
@@ -527,7 +527,10 @@ func scheduledDelegationRecoveryError(err error) error {
 	if errors.Is(err, ErrDelegationPlanConflict) {
 		return fmt.Errorf("delegation plan changed concurrently during recovery; retry resume to inspect the current plan: %w", err)
 	}
-	return fmt.Errorf("%w: reconcile planned children before recovery: %w; recovery stopped, resolve the persistence error and retry resume", ErrExecutionInfrastructure, err)
+	if errors.Is(err, errDelegationPersistence) {
+		return fmt.Errorf("%w: reconcile planned children before recovery: %w; recovery stopped, resolve the persistence error and retry resume", ErrExecutionInfrastructure, err)
+	}
+	return fmt.Errorf("reconcile planned children before recovery: %w", err)
 }
 
 func (w *Work) Recover(ctx context.Context, parent string) error {
@@ -548,30 +551,12 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			return recoveryPersistenceError("inspect child operation before dispatch recovery", err)
 		}
 		if pending {
+			lockRelease, locked, lockErr := w.lockStoppedChildProcess(ctx, child)
+			if lockErr != nil {
+				return lockErr
+			}
 			if child.Status == ChildRunning {
-				w.mu.Lock()
-				old := w.jobs[child.ID]
-				active := false
-				if old != nil {
-					select {
-					case <-old.done:
-						delete(w.jobs, child.ID)
-					default:
-						active = true
-					}
-				}
-				w.mu.Unlock()
-				if active {
-					return ErrChildrenPending
-				}
-				lockRelease, locked, lockErr := w.tryChildProcessLock(ctx, child.ID)
-				if lockErr != nil {
-					return fmt.Errorf("acquire child process lock before dispatch recovery: %w", lockErr)
-				}
 				if !locked {
-					if !w.hasChildProcessLocker() {
-						return errors.New("safe child recovery requires a process-lock-capable persistence adapter")
-					}
 					return ErrChildrenPending
 				}
 				completed, reconcileErr := w.reconcileStoppedChild(ctx, child)
@@ -587,6 +572,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 				}
 				return agent.ErrOperationInDoubt
 			}
+			lockRelease()
 			return w.pendingChildRecoveryResult(ctx, child)
 		}
 		if _, archived := superseded[child.ID]; archived {

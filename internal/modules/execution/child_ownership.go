@@ -26,7 +26,7 @@ func (w *Work) casChild(ctx context.Context, child Child, version uint64) error 
 	if !ok {
 		return errors.New("child admission requires a versioned record store")
 	}
-	return store.CAS(ctx, "children", child.ID, version, storedChild{Child: child})
+	return delegationPersistenceError("save child assignment", store.CAS(ctx, "children", child.ID, version, storedChild{Child: child}))
 }
 
 func (w *Work) admitChild(ctx context.Context, parent, name, prompt, taskID string, depth int, idempotencyKey string) (Child, bool, error) {

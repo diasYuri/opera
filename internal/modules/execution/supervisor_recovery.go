@@ -207,6 +207,41 @@ func (w *Work) pendingChildOperation(ctx context.Context, id string) (bool, erro
 	return false, nil
 }
 
+func (w *Work) lockStoppedChildProcess(ctx context.Context, child Child) (func(), bool, error) {
+	if child.Status != ChildRunning {
+		return func() {}, false, nil
+	}
+	w.mu.Lock()
+	job := w.jobs[child.ID]
+	active := false
+	if job != nil {
+		select {
+		case <-job.done:
+			delete(w.jobs, child.ID)
+		default:
+			active = true
+		}
+	}
+	w.mu.Unlock()
+	if active {
+		return nil, false, ErrChildrenPending
+	}
+	release, acquired, err := w.tryChildProcessLock(ctx, child.ID)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire child process lock before recovery: %w", err)
+	}
+	if !acquired {
+		if !w.hasChildProcessLocker() {
+			return nil, false, errors.New("safe child recovery requires a process-lock-capable persistence adapter")
+		}
+		return nil, false, ErrChildrenPending
+	}
+	if release == nil {
+		release = func() {}
+	}
+	return release, true, nil
+}
+
 func (w *Work) blockStoppedPendingChild(ctx context.Context, child Child) error {
 	if !w.hasChildProcessLocker() {
 		return errors.Join(agent.ErrOperationInDoubt, errors.New("durable in_doubt projection requires a process-lock-capable adapter"))
@@ -301,14 +336,41 @@ func collectDelegationNodeChildIDs(node DelegationNode, ids map[string]struct{})
 	}
 }
 
-func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
-	children, err := w.Children(ctx, parent)
-	if err != nil {
-		return recoveryPersistenceError("list child assignments before approval recovery", err)
+func (w *Work) recoveryTree(ctx context.Context, root string) ([]Child, map[string]struct{}, error) {
+	parents := []string{root}
+	visited := map[string]struct{}{root: {}}
+	children := make([]Child, 0)
+	for i := 0; i < len(parents); i++ {
+		direct, err := w.Children(ctx, parents[i])
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, child := range direct {
+			if _, exists := visited[child.ID]; exists {
+				continue
+			}
+			visited[child.ID] = struct{}{}
+			children = append(children, child)
+			parents = append(parents, child.ID)
+		}
 	}
-	superseded, err := w.supersededDelegationChildren(ctx, parent)
+	superseded := make(map[string]struct{})
+	for _, parent := range parents {
+		ids, err := w.supersededDelegationChildren(ctx, parent)
+		if err != nil {
+			return nil, nil, err
+		}
+		for id := range ids {
+			superseded[id] = struct{}{}
+		}
+	}
+	return children, superseded, nil
+}
+
+func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
+	children, superseded, err := w.recoveryTree(ctx, parent)
 	if err != nil {
-		return recoveryPersistenceError("load active delegation assignments before approval recovery", err)
+		return recoveryPersistenceError("inspect the child tree before approval recovery", err)
 	}
 	for _, child := range children {
 		if child.Depth > w.MaxDepth {
@@ -319,22 +381,11 @@ func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
 			return recoveryPersistenceError("inspect child operation before approval recovery", err)
 		}
 		if pending {
-			if child.Status == ChildRunning {
-				w.mu.Lock()
-				job := w.jobs[child.ID]
-				active := false
-				if job != nil {
-					select {
-					case <-job.done:
-					default:
-						active = true
-					}
-				}
-				w.mu.Unlock()
-				if active {
-					return ErrChildrenPending
-				}
+			release, _, lockErr := w.lockStoppedChildProcess(ctx, child)
+			if lockErr != nil {
+				return lockErr
 			}
+			release()
 			return agent.ErrOperationInDoubt
 		}
 		if child.Outcome.ExitCode == 4 {

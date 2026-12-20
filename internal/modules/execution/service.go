@@ -99,18 +99,18 @@ type RunSkills interface {
 func (s *Service) Metadata(ctx context.Context, id string) (Metadata, error) {
 	raw, err := s.Store.GetMetadata(ctx, "run:"+id)
 	if err != nil {
-		return Metadata{}, err
+		return Metadata{}, delegationPersistenceError("load run metadata", err)
 	}
 	var value Metadata
 	err = json.Unmarshal(raw, &value)
-	return value, err
+	return value, delegationPersistenceError("decode run metadata", err)
 }
 func (s *Service) saveMetadata(ctx context.Context, id string, value Metadata) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return s.Store.PutMetadata(ctx, "run:"+id, raw)
+	return delegationPersistenceError("save run metadata", s.Store.PutMetadata(ctx, "run:"+id, raw))
 }
 
 func (s *Service) Execute(ctx context.Context, request Request, emit func(Event) error) (Result, error) {
