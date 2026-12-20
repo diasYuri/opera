@@ -38,6 +38,28 @@ func TestDelegationPromptFollowsRunAccess(t *testing.T) {
 	}
 }
 
+func TestDelegationPromptTakeoverRulesIncludeFullReadiness(t *testing.T) {
+	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
+	profile, _ := ResolveAgentProfile(AgentProfileDefault)
+	prompt := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationPlanned}).SystemPrompt
+	for _, start := range []string{"After two invalid deliveries", "To assume an assignment with subagent_takeover"} {
+		startIndex := strings.Index(prompt, start)
+		if startIndex < 0 {
+			t.Fatalf("prompt omitted takeover rule starting with %q", start)
+		}
+		endOffset := strings.Index(prompt[startIndex:], ".")
+		if endOffset < 0 {
+			t.Fatalf("takeover rule %q has no ending punctuation", start)
+		}
+		rule := prompt[startIndex : startIndex+endOffset]
+		for _, requirement := range []string{"child-owned", "blocked or rejected", "settled", "pending or uncertain durable effects"} {
+			if !strings.Contains(rule, requirement) {
+				t.Errorf("takeover rule %q omitted %q: %q", start, requirement, rule)
+			}
+		}
+	}
+}
+
 func TestDelegationRequiresCompatibleToolGeneration(t *testing.T) {
 	service := &Service{ToolGenerationSource: func() string { return "tools-v2" }}
 	work := NewWork(nil, 2, 1)
