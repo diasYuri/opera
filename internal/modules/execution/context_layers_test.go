@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -709,10 +710,102 @@ func TestDeriveTaskStateHandlesAmbiguousNodeIDsWithoutSummaryParsing(t *testing.
 		t.Fatalf("expected 4 summaries, got %+v", second.RejectedAttempts)
 	}
 	if !strings.Contains(second.RejectedAttempts[0], "real attempt node") ||
-		!strings.Contains(second.RejectedAttempts[1], "colon id") ||
-		!strings.Contains(second.RejectedAttempts[2], "attempt suffix id") ||
-		!strings.Contains(second.RejectedAttempts[3], "empty id") {
+		!strings.Contains(second.RejectedAttempts[1], "empty id") ||
+		!strings.Contains(second.RejectedAttempts[2], "colon id") ||
+		!strings.Contains(second.RejectedAttempts[3], "attempt suffix id") {
 		t.Fatalf("unexpected summary order for ambiguous node IDs: %+v", second.RejectedAttempts)
+	}
+}
+
+func TestDeriveTaskStateLegacyManifestUpgradeKeepsLatestFailureAtCap(t *testing.T) {
+	plan := &DelegationPlan{Decision: "delegate"}
+	for i := 0; i < 11; i++ {
+		id := fmt.Sprintf("node-%02d", i)
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	replayed := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	if len(replayed.History) != 10 || replayed.History[0].NodeID != "node-01" || replayed.History[9].NodeID != "node-10" {
+		t.Fatalf("legacy upgrade rotated history: %+v", replayed.History)
+	}
+	if !strings.Contains(replayed.FailureOrUncertainty, "node-10") {
+		t.Fatalf("legacy upgrade changed latest failure: %q", replayed.FailureOrUncertainty)
+	}
+	if len(replayed.ObservedRejectedHistory) != 11 {
+		t.Fatalf("expected observed history backfilled on upgrade, got %+v", replayed.ObservedRejectedHistory)
+	}
+}
+
+func TestDeriveTaskStatePreservesEvictedIdentitiesAcrossTaskSwitchABA(t *testing.T) {
+	planA := &DelegationPlan{Decision: "delegate"}
+	for i := 0; i < 11; i++ {
+		id := fmt.Sprintf("a-%02d", i)
+		planA.RejectedHistory = append(planA.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-a", Objective: "Task A", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	planB := &DelegationPlan{
+		Decision: "delegate",
+		Nodes:    []DelegationNode{{ID: "b-1", TaskID: "task-b", Objective: "Task B", Owner: "child", State: "running", Attempt: 1}},
+	}
+	stateA1 := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: planA}, SupervisionProjection{Plan: planA}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	stateB := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: planB}, SupervisionProjection{Plan: planB}, nil, summarizer.ClassificationContext{}, stateA1, 3)
+	if len(stateB.RejectedAttempts) != 0 || stateB.FailureOrUncertainty != "" {
+		t.Fatalf("expected task B to clear task A active failure, got rej=%+v fail=%q", stateB.RejectedAttempts, stateB.FailureOrUncertainty)
+	}
+	stateA2 := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: planA}, SupervisionProjection{Plan: planA}, nil, summarizer.ClassificationContext{}, stateB, 4)
+	if len(stateA2.History) != 10 || stateA2.History[9].NodeID != "a-10" {
+		t.Fatalf("returning to task A reinserted evicted retries: %+v", stateA2.History)
+	}
+	for i := 0; i < 10; i++ {
+		want := fmt.Sprintf("a-%02d", i+1)
+		if stateA2.History[i].NodeID != want {
+			t.Fatalf("returning to task A shifted history at %d: want=%s got=%+v", i, want, stateA2.History)
+		}
+	}
+}
+
+func TestAppendClosedTaskHistoryChecksStatusAndTaskID(t *testing.T) {
+	accepted := summarizer.TaskHistoryEntry{TaskID: "task-a", NodeID: "shared-node", Objective: "Obj", Status: "accepted", Attempt: 1}
+	otherTask := summarizer.TaskHistoryEntry{TaskID: "task-b", NodeID: "shared-node", Objective: "Obj", Status: "rejected", Attempt: 1}
+	rejected := summarizer.TaskHistoryEntry{TaskID: "task-a", NodeID: "shared-node", Objective: "Obj", Status: "rejected", Reason: "new reject", Attempt: 1}
+	got := appendClosedTaskHistory([]summarizer.TaskHistoryEntry{accepted, otherTask}, rejected)
+	if len(got) != 3 {
+		t.Fatalf("expected rejected entry appended without colliding on status/task, got %+v", got)
+	}
+	if got[0].Reason != "" || got[1].Reason != "" || got[2].Reason != "new reject" {
+		t.Fatalf("unexpected reason overwrite across status/task: %+v", got)
+	}
+}
+
+func TestDeriveTaskStateKeepsEmptyNodeIDRejectionStableAtCapOnReplay(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "", ChildID: "child-empty", TaskID: "task-repair", Objective: "Empty node", Owner: "child", State: "rejected", Attempt: 1, Rejected: "empty failure"},
+		},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("node-%02d", i)
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	if !strings.Contains(first.FailureOrUncertainty, "node-10") {
+		t.Fatalf("expected latest failure to be node-10, got %q", first.FailureOrUncertainty)
+	}
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.History) != 10 || second.History[0].NodeID != "node-01" || second.History[9].NodeID != "node-10" {
+		t.Fatalf("empty-ID rejection reentered history on replay: %+v", second.History)
+	}
+	if !strings.Contains(second.FailureOrUncertainty, "node-10") {
+		t.Fatalf("expected replay latest failure to stay node-10, got %q", second.FailureOrUncertainty)
 	}
 }
 

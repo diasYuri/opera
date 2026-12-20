@@ -104,9 +104,11 @@ type TaskHistoryEntry struct {
 
 // TaskState holds the derived current task state for Layer 3b.
 type RejectedAttemptIdentity struct {
-	TaskID  string `json:"task_id,omitempty"`
-	NodeID  string `json:"node_id,omitempty"`
-	Attempt int    `json:"attempt,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
+	NodeID    string `json:"node_id,omitempty"`
+	Attempt   int    `json:"attempt,omitempty"`
+	Objective string `json:"objective,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type TaskState struct {
