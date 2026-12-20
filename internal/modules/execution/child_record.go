@@ -94,6 +94,7 @@ type Child struct {
 	nodeID               string
 	attempt              uint64
 	owner                string
+	skillPrompt          string
 	retryCount           uint8
 	retryAt              time.Time
 	Extra                map[string]json.RawMessage `json:"-"`
@@ -114,13 +115,14 @@ func (c *Child) UnmarshalJSON(data []byte) error {
 		NodeID               string    `json:"node_id"`
 		Attempt              uint64    `json:"attempt"`
 		Owner                string    `json:"owner"`
+		SkillPrompt          string    `json:"skill_prompt"`
 		RetryCount           uint8     `json:"retry_count"`
 		RetryAt              time.Time `json:"retry_at"`
 	}
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return err
 	}
-	for _, name := range []string{"id", "parent_id", "depth", "name", "mode", "status", "request", "result", "error", "created_at", "started_at", "finished_at", "version", "explicit_cancel", "task_id", "outcome", "admission_fingerprint", "node_id", "attempt", "owner", "retry_count", "retry_at"} {
+	for _, name := range []string{"id", "parent_id", "depth", "name", "mode", "status", "request", "result", "error", "created_at", "started_at", "finished_at", "version", "explicit_cancel", "task_id", "outcome", "admission_fingerprint", "node_id", "attempt", "owner", "skill_prompt", "retry_count", "retry_at"} {
 		delete(fields, name)
 	}
 	*c = Child(decoded)
@@ -128,6 +130,7 @@ func (c *Child) UnmarshalJSON(data []byte) error {
 	c.nodeID = stored.NodeID
 	c.attempt = stored.Attempt
 	c.owner = stored.Owner
+	c.skillPrompt = stored.SkillPrompt
 	c.retryCount = stored.RetryCount
 	c.retryAt = stored.RetryAt
 	if len(fields) != 0 {
@@ -152,6 +155,7 @@ func (c storedChild) MarshalJSON() ([]byte, error) {
 		"node_id":               c.nodeID,
 		"attempt":               c.attempt,
 		"owner":                 c.owner,
+		"skill_prompt":          c.skillPrompt,
 		"retry_count":           c.retryCount,
 		"retry_at":              c.retryAt,
 	}

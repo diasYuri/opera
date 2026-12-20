@@ -30,6 +30,10 @@ func (w *Work) casChild(ctx context.Context, child Child, version uint64) error 
 }
 
 func (w *Work) admitChild(ctx context.Context, parent, name, prompt, taskID string, depth int, idempotencyKey string) (Child, bool, error) {
+	return w.admitChildWithSkillPrompt(ctx, parent, name, prompt, "", taskID, depth, idempotencyKey)
+}
+
+func (w *Work) admitChildWithSkillPrompt(ctx context.Context, parent, name, prompt, skillPrompt, taskID string, depth int, idempotencyKey string) (Child, bool, error) {
 	child := Child{
 		ID:                   newOwnerToken(),
 		ParentID:             parent,
@@ -42,6 +46,7 @@ func (w *Work) admitChild(ctx context.Context, parent, name, prompt, taskID stri
 		TaskID:               taskID,
 		admissionFingerprint: childAdmissionFingerprint(parent, name, prompt, taskID),
 		nodeID:               taskID,
+		skillPrompt:          skillPrompt,
 	}
 	if idempotencyKey != "" {
 		child.ID = childIDForAdmission(parent, idempotencyKey)

@@ -20,8 +20,9 @@ const (
 	delegationBoardOnly
 )
 const (
-	delegationPlanKind = "delegation_plans"
-	maxDelegationNodes = 32
+	delegationPlanKind      = "delegation_plans"
+	maxDelegationNodes      = 32
+	maxDelegationScopeBytes = 4 * 1024
 )
 
 // DelegationPlan is one parent's versioned decision and work graph. The plan
@@ -101,10 +102,16 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 		if node.ContextReadGrant != nil {
 			return fmt.Errorf("delegation node %q cannot specify context_read_grant", node.ID)
 		}
+		scopeBytes := 0
 		for _, scope := range append(append([]string(nil), node.ReadScope...), node.WriteScope...) {
-			if _, err := normalizeDelegationScope(workspace, scope); err != nil {
+			normalized, err := normalizeDelegationScope(workspace, scope)
+			if err != nil {
 				return fmt.Errorf("delegation node %q has an invalid scope: %w", node.ID, err)
 			}
+			scopeBytes += len(normalized) + 2
+		}
+		if scopeBytes > maxDelegationScopeBytes {
+			return fmt.Errorf("delegation node %q declared scopes exceed %d bytes", node.ID, maxDelegationScopeBytes)
 		}
 	}
 	for _, node := range plan.Nodes {

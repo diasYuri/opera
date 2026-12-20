@@ -1,0 +1,16 @@
+{
+  "id": "child-base-version-placeholder",
+  "parent_id": "parent-base-version-placeholder",
+  "depth": 1,
+  "name": "Inspect the parser contract",
+  "mode": "durable",
+  "status": "queued",
+  "request": {
+    "parent_id": "parent-base-version-placeholder",
+    "name": "Inspect the parser contract",
+    "prompt": "Assignment: review\nParent objective: BASE_QUEUED_PRIVATE_RESULT_MARKER\nDelegation rationale: old delegation rationale\nObjective: Inspect the parser contract\nAcceptance criteria: Identify the blank-line behavior\nDeclared read scope: internal/parser\n",
+    "mode": "durable"
+  },
+  "created_at": "2026-12-19T00:00:00Z",
+  "admission_fingerprint": "base-version-fingerprint"
+}

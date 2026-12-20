@@ -23,7 +23,7 @@ var (
 	boardANSI       = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))`)
 	boardBearer     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
 	boardSecretLike = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b`)
-	boardKeyValue   = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*[^\s,;]+`)
+	boardKeyValue   = regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|auth|token|password|passwd|secret|credential|cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)`)
 )
 
 var ErrBoardNoAccess = errors.New("subagent board access denied")
@@ -414,10 +414,11 @@ func sanitizeBoardText(text string) string {
 	text = boardBearer.ReplaceAllString(text, "Bearer [REDACTED]")
 	text = boardSecretLike.ReplaceAllString(text, "[REDACTED]")
 	text = boardKeyValue.ReplaceAllStringFunc(text, func(value string) string {
-		if at := strings.IndexAny(value, ":="); at >= 0 {
-			return value[:at+1] + " [REDACTED]"
+		parts := boardKeyValue.FindStringSubmatch(value)
+		if len(parts) == 0 {
+			return "[REDACTED]"
 		}
-		return "[REDACTED]"
+		return parts[1] + `"[REDACTED]"`
 	})
 	return text
 }

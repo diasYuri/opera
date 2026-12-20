@@ -342,7 +342,7 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 	if s.Skills != nil {
 		skillCatalog = s.Skills.SystemPromptFor(id)
 		activations := append([]string(nil), metadata.SkillActivations...)
-		activations = append(activations, s.Skills.ExplicitNames(id, request.Prompt)...)
+		activations = append(activations, s.Skills.ExplicitNames(id, request.skillActivationText())...)
 		skillInstructions = s.Skills.InstructionsForNames(id, activations)
 	}
 	builtPrompt := BuildPrompt(PromptInput{

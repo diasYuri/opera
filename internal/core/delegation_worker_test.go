@@ -2,6 +2,8 @@ package core_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,7 +177,7 @@ func TestDelegationProviderCanChooseLocalForTrivialWork(t *testing.T) {
 	}
 }
 
-func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *testing.T) {
+func TestDelegatedChildReceivesSafeBriefAndDistinctRunSessionIdentity(t *testing.T) {
 	cfg := configuration(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -188,7 +190,7 @@ func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *test
 	}
 	defer closeRuntime(t, runtime)
 
-	parentObjective := "Review the parser contract and keep the existing blank-line behavior." + strings.Repeat(" Preserve relevant API compatibility.", 700)
+	parentObjective := "PARENT_PRIVATE_PAYLOAD_MARKER Review the parser contract and keep the existing blank-line behavior." + strings.Repeat(" Preserve relevant API compatibility.", 700)
 	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: parentObjective}, nil)
 	if err != nil || result.ExitCode != 0 {
 		t.Fatalf("delegation result = %+v, %v", result, err)
@@ -209,30 +211,48 @@ func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *test
 	}
 	briefText := providerUserText(brief)
 	for _, want := range []string{
-		"Review the parser contract and keep the existing blank-line behavior.",
 		"Verify parser compatibility against the accepted finding",
 		"Confirm blank-line compatibility with a regression check",
 		"Declared read scope: internal/parser",
 		"Accepted dependency evidence",
 		"Parent accepted: docs/parser-contract.md confirms blank lines are ignored.",
-		"Dependency result: The parser ignores blank lines under the current contract.",
+		"$opera",
+		`"password":"[REDACTED]"`,
+		`"token":"[REDACTED]"`,
+		`"secret":"[REDACTED]"`,
+		`"api_key":"[REDACTED]"`,
+		`"authorization":"[REDACTED]"`,
 		"Available tools are listed with this request",
 	} {
 		if !strings.Contains(briefText, want) {
 			t.Errorf("dependent child brief missing %q:\n%s", want, briefText)
 		}
 	}
-	if len(briefText) > 16*1024 {
-		t.Errorf("delegation brief has %d bytes, exceeds the 16 KiB cap", len(briefText))
+	for _, private := range []string{
+		"PARENT_PRIVATE_PAYLOAD_MARKER",
+		"PREREQUISITE_PRIVATE_RESULT_MARKER",
+		"SIBLING_PRIVATE_RESULT_MARKER",
+		"parent-password-secret",
+		"parent-token-secret",
+		"parent-secret-secret",
+		"parent-api-key-secret",
+		"parent-authorization-secret",
+	} {
+		if strings.Contains(briefText, private) {
+			t.Errorf("dependent child provider request leaked private content %q", private)
+		}
 	}
-	if !strings.Contains(briefText, "… [truncated]") {
-		t.Error("large parent objective and accepted result were not visibly bounded in the child brief")
+	if len(briefText) > 32*1024 {
+		t.Errorf("delegation brief has %d bytes, exceeds the 32 KiB cap", len(briefText))
 	}
 	if !hasContextTool(brief.Context.Tools, "read_file") {
 		t.Error("child did not receive the runtime-advertised read_file tool")
 	}
+	if strings.Contains(brief.Context.SystemPrompt, "references/develop.md") {
+		t.Error("a skill mention in accepted dependency evidence activated skill instructions")
+	}
 	if brief.Options.SessionID == "" || brief.Options.SessionID == parentSession || brief.Options.SessionID != dependentID {
-		t.Errorf("child session identity = %q, parent session = %q, child run = %q", brief.Options.SessionID, parentSession, dependentID)
+		t.Errorf("child run session identity = %q, parent session = %q, child run = %q", brief.Options.SessionID, parentSession, dependentID)
 	}
 
 	parentMetadata, err := runtime.Service.Metadata(ctx, result.ID)
@@ -248,6 +268,149 @@ func TestDelegatedChildReceivesBoundedBriefAndAcceptedDependencyEvidence(t *test
 			childMetadata.ParentID, childMetadata.ToolGeneration, childMetadata.SkillGeneration,
 			result.ID, parentMetadata.ToolGeneration, parentMetadata.SkillGeneration)
 	}
+	for _, activation := range childMetadata.SkillActivations {
+		if activation == "opera" {
+			t.Fatal("a skill mention in accepted dependency evidence was persisted as an activation")
+		}
+	}
+}
+
+func TestBaseVersionQueuedDelegationResumesSameChildOnce(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	script := &queuedBriefScript{}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return queuedBriefProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	script.work = runtime.Service.Work
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "PARENT_PRIVATE_QUEUED_FIXTURE_MARKER run a delegated parser review"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("queued upgrade fixture run = %+v, %v", result, err)
+	}
+	script.mu.Lock()
+	childID := script.childID
+	childCalls := script.childCalls
+	childRequest := script.childRequest
+	script.mu.Unlock()
+	if childID == "" || childCalls != 1 {
+		t.Fatalf("queued admission resumed child %q with %d provider starts, want same child once", childID, childCalls)
+	}
+	children, err := runtime.Service.Work.Children(ctx, result.ID)
+	if err != nil || len(children) != 1 || children[0].ID != childID || children[0].Status != execmod.ChildCompleted {
+		t.Fatalf("queued admission children = %+v, %v", children, err)
+	}
+	brief := providerUserText(childRequest)
+	for _, required := range []string{"Assignment: review", "Objective: Inspect the parser contract", "Acceptance criteria: Identify the blank-line behavior", "Declared read scope: internal/parser"} {
+		if !strings.Contains(brief, required) {
+			t.Errorf("resumed child brief missing %q: %s", required, brief)
+		}
+	}
+	for _, private := range []string{"PARENT_PRIVATE_QUEUED_FIXTURE_MARKER", "old delegation rationale", "BASE_QUEUED_PRIVATE_RESULT_MARKER"} {
+		if strings.Contains(brief, private) {
+			t.Errorf("resumed child provider request retained legacy content %q", private)
+		}
+	}
+}
+
+type queuedBriefScript struct {
+	mu           sync.Mutex
+	work         *execmod.Work
+	rootID       string
+	rootTurn     int
+	childID      string
+	childCalls   int
+	childRequest providers.StreamRequest
+}
+
+type queuedBriefProvider struct {
+	*providertest.FakeProvider
+	script *queuedBriefScript
+}
+
+func (queuedBriefProvider) ID() string { return "openai" }
+
+func (p queuedBriefProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID != rootID {
+		p.script.childCalls++
+		p.script.childRequest = request
+		p.script.mu.Unlock()
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Resumed the queued parser review."})
+	}
+	turn := p.script.rootTurn
+	p.script.rootTurn++
+	p.script.mu.Unlock()
+	switch turn {
+	case 0:
+		childID := coreAdmissionChildID(rootID, "review")
+		wire, err := os.ReadFile(filepath.Join("testdata", "base_version_queued_child.json"))
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(wire, &fields); err != nil {
+			return nil, err
+		}
+		fields["id"], err = json.Marshal(childID)
+		if err != nil {
+			return nil, err
+		}
+		fields["parent_id"], err = json.Marshal(rootID)
+		if err != nil {
+			return nil, err
+		}
+		var requestFields map[string]json.RawMessage
+		if err := json.Unmarshal(fields["request"], &requestFields); err != nil {
+			return nil, err
+		}
+		requestFields["parent_id"], err = json.Marshal(rootID)
+		if err != nil {
+			return nil, err
+		}
+		fields["request"], err = json.Marshal(requestFields)
+		if err != nil {
+			return nil, err
+		}
+		fixture, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		var child execmod.Child
+		if err := json.Unmarshal(fixture, &child); err != nil {
+			return nil, err
+		}
+		if err := p.script.work.Store.Put(ctx, "children", childID, json.RawMessage(fixture)); err != nil {
+			return nil, err
+		}
+		p.script.mu.Lock()
+		p.script.childID = childID
+		p.script.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("queued-brief-plan", "subagent_plan", `{"decision":"delegate","reason":"the new delegation rationale","nodes":[{"id":"review","objective":"Inspect the parser contract","deliverable":"Identify the blank-line behavior","owner":"child","read_scope":["internal/parser"]}]}`))
+	case 1:
+		plan, err := scriptPlan(request)
+		if err != nil {
+			return nil, err
+		}
+		return fakeEvents(ctx, request, toolCall("queued-brief-wait", "subagent_wait", mustJSON(map[string]string{"id": childID(plan, "review")})))
+	case 2:
+		return fakeEvents(ctx, request, toolCall("queued-brief-accept", "subagent_review", `{"node_id":"review","decision":"accept","evidence":"confirmed parser contract"}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The queued parser review was resumed and accepted."})
+	}
+}
+
+func coreAdmissionChildID(parent, node string) string {
+	sum := sha256.Sum256([]byte(parent + "\x00delegation:" + node))
+	return "child-" + hex.EncodeToString(sum[:16])
 }
 
 type briefScript struct {
@@ -276,7 +439,7 @@ func (p briefProvider) Stream(ctx context.Context, request providers.StreamReque
 	rootID := p.script.rootID
 	if request.Options.RunID != rootID {
 		node := ""
-		for _, candidate := range []string{"prerequisite", "dependent"} {
+		for _, candidate := range []string{"prerequisite", "sibling", "dependent"} {
 			if strings.Contains(providerUserText(request), "Assignment: "+candidate+"\n") {
 				node = candidate
 			}
@@ -298,27 +461,38 @@ func (p briefProvider) Stream(ctx context.Context, request providers.StreamReque
 			p.script.boardShared = true
 			p.script.mu.Unlock()
 		}
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parser ignores blank lines under the current contract. " + strings.Repeat("Additional accepted detail. ", 220)})
+		if node == "prerequisite" {
+			return fakeEvents(ctx, request, ai.TextDelta{Text: "PREREQUISITE_PRIVATE_RESULT_MARKER The parser ignores blank lines under the current contract."})
+		}
+		if node == "sibling" {
+			return fakeEvents(ctx, request, ai.TextDelta{Text: "SIBLING_PRIVATE_RESULT_MARKER private sibling analysis"})
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Dependent child result."})
 	}
 	turn := p.script.rootTurn
 	p.script.rootTurn++
 	p.script.mu.Unlock()
 	switch turn {
 	case 0:
-		return fakeEvents(ctx, request, toolCall("brief-plan", "subagent_plan", `{"decision":"delegate","reason":"verify accepted parser evidence before compatibility review","nodes":[{"id":"prerequisite","objective":"Inspect the parser contract","deliverable":"Identify the blank-line behavior","owner":"child","read_scope":["docs"]},{"id":"dependent","objective":"Verify parser compatibility against the accepted finding","deliverable":"Confirm blank-line compatibility with a regression check","owner":"child","depends_on":["prerequisite"],"read_scope":["internal/parser"]}]}`))
-	case 1, 3:
+		return fakeEvents(ctx, request, toolCall("brief-plan", "subagent_plan", `{"decision":"delegate","reason":"verify accepted parser evidence before compatibility review","nodes":[{"id":"prerequisite","objective":"Inspect the parser contract","deliverable":"Identify the blank-line behavior","owner":"child","read_scope":["docs"]},{"id":"sibling","objective":"Inspect a separate parser note","deliverable":"Report the note","owner":"child","read_scope":["docs"]},{"id":"dependent","objective":"Verify parser compatibility against the accepted finding","deliverable":"Confirm blank-line compatibility with a regression check","owner":"child","depends_on":["prerequisite","sibling"],"read_scope":["internal/parser"]}]}`))
+	case 1, 3, 5:
 		plan, err := scriptPlan(request)
 		if err != nil {
 			return nil, err
 		}
 		node := "prerequisite"
 		if turn == 3 {
+			node = "sibling"
+		}
+		if turn == 5 {
 			node = "dependent"
 		}
 		return fakeEvents(ctx, request, toolCall("brief-wait-"+node, "subagent_wait", mustJSON(map[string]string{"id": childID(plan, node)})))
 	case 2:
-		return fakeEvents(ctx, request, toolCall("brief-accept-prerequisite", "subagent_review", `{"node_id":"prerequisite","decision":"accept","evidence":"docs/parser-contract.md confirms blank lines are ignored."}`))
+		return fakeEvents(ctx, request, toolCall("brief-accept-prerequisite", "subagent_review", `{"node_id":"prerequisite","decision":"accept","evidence":"docs/parser-contract.md confirms blank lines are ignored. $opera {\"password\":\"parent-password-secret\",\"token\":\"parent-token-secret\",\"secret\":\"parent-secret-secret\",\"api_key\":\"parent-api-key-secret\",\"authorization\":\"parent-authorization-secret\"}"}`))
 	case 4:
+		return fakeEvents(ctx, request, toolCall("brief-accept-sibling", "subagent_review", `{"node_id":"sibling","decision":"accept","evidence":"the independent note was checked."}`))
+	case 6:
 		return fakeEvents(ctx, request, toolCall("brief-accept-dependent", "subagent_review", `{"node_id":"dependent","decision":"accept","evidence":"the compatibility regression preserves the accepted behavior."}`))
 	default:
 		return fakeEvents(ctx, request, ai.TextDelta{Text: "The delegated parser review is complete."})

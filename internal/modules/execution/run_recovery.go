@@ -84,7 +84,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 	}
 	skillActivations := []string(nil)
 	if s.Skills != nil {
-		skillActivations = s.Skills.ExplicitNames(id, request.Prompt)
+		skillActivations = s.Skills.ExplicitNames(id, request.skillActivationText())
 	}
 	mode, err := ResolveRuntimeMode(request.RuntimeMode)
 	if err != nil {

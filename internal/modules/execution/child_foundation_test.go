@@ -54,7 +54,7 @@ func TestLegacyChildFixturesRoundTripWithoutChangingWireShape(t *testing.T) {
 		if _, nested := wire["Record"]; nested {
 			t.Errorf("%s changed the flat record shape", child.ID)
 		}
-		for _, key := range []string{"admission_fingerprint", "node_id", "attempt", "owner"} {
+		for _, key := range []string{"admission_fingerprint", "node_id", "attempt", "owner", "skill_prompt"} {
 			if _, exposed := wire[key]; exposed {
 				t.Errorf("%s exposed internal ownership field %q in the public child JSON", child.ID, key)
 			}
@@ -107,6 +107,36 @@ func TestLegacyChildFixturesRoundTripWithoutChangingWireShape(t *testing.T) {
 		if child.ID == "child-interrupted" && child.Status != ChildInterrupted {
 			t.Fatal("interrupted projection was lost")
 		}
+	}
+}
+
+func TestChildSkillPromptPersistsWithoutChangingPublicChildShape(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("skill-prompt-child")
+	child.skillPrompt = "assignment objective and criteria"
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := NewWork(store, 1, 1).child(ctx, child.ID)
+	if err != nil || recovered.skillPrompt != child.skillPrompt {
+		t.Fatalf("recovered skill activation input = %q, %v", recovered.skillPrompt, err)
+	}
+	wire, err := json.Marshal(recovered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		t.Fatal(err)
+	}
+	request := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(fields["request"], &request); err != nil {
+		t.Fatal(err)
+	}
+	if _, exposed := request["skill_prompt"]; exposed {
+		t.Fatal("child skill activation input changed the public request JSON shape")
 	}
 }
 

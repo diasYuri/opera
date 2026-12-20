@@ -338,6 +338,31 @@ func TestBoardAuditOmitsMessageContentWithoutRequestingApproval(t *testing.T) {
 	}
 }
 
+func TestSanitizeBoardTextRedactsQuotedCredentialKeys(t *testing.T) {
+	input := `{"password":"password-secret","token":"token-secret","secret":"secret-secret","api_key":"api-key-secret","access_token":"access-token-secret","refresh_token":"refresh-token-secret","authorization":"Bearer authorization-secret","client_secret":"client-secret-value","private_key":"private-key-value","credential":"credential-value","cookie":"cookie-value"}`
+	redacted := sanitizeBoardText(input)
+	for _, secret := range []string{
+		"password-secret",
+		"token-secret",
+		"secret-secret",
+		"api-key-secret",
+		"access-token-secret",
+		"refresh-token-secret",
+		"authorization-secret",
+		"client-secret-value",
+		"private-key-value",
+		"credential-value",
+		"cookie-value",
+	} {
+		if strings.Contains(redacted, secret) {
+			t.Errorf("sanitized board text retained credential value %q: %s", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "[REDACTED]") {
+		t.Fatalf("credential values were not replaced: %s", redacted)
+	}
+}
+
 func TestBoardToolsAreNotSpawnCapability(t *testing.T) {
 	work, service, _ := newBoardTestHarness(t)
 	activateBoardRun(t, service, "root")

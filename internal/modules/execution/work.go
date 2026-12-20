@@ -121,6 +121,10 @@ func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (
 // parent/key and payload returns the original child; reusing the key for a
 // different payload is an error.
 func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID, idempotencyKey string) (Child, error) {
+	return w.spawnIdempotent(ctx, parent, name, prompt, "", taskID, idempotencyKey)
+}
+
+func (w *Work) spawnIdempotent(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string) (Child, error) {
 	if prompt == "" {
 		return Child{}, errors.New("child prompt is required")
 	}
@@ -175,7 +179,7 @@ func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID
 			return Child{}, errors.New("parent child limit exceeded (64)")
 		}
 	}
-	child, _, err := w.admitChild(ctx, parent, name, prompt, taskID, depth, idempotencyKey)
+	child, _, err := w.admitChildWithSkillPrompt(ctx, parent, name, prompt, skillPrompt, taskID, depth, idempotencyKey)
 	if err != nil {
 		return Child{}, err
 	}
@@ -337,6 +341,7 @@ func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 		if !resume {
 			req.newRun = true
 			req.Prompt = child.Request.Prompt
+			req.skillPrompt = child.skillPrompt
 			req.SessionID = ""
 		}
 		_, err := w.Service.Execute(ctx, req, nil)

@@ -67,6 +67,7 @@ type Request struct {
 	ParentID         string
 	ID               string
 	Prompt           string
+	skillPrompt      string
 	ImagePaths       []string
 	ContinueFrom     string
 	SessionID        string
@@ -76,6 +77,14 @@ type Request struct {
 	childAttempt     uint64
 	childOwner       string
 }
+
+func (r Request) skillActivationText() string {
+	if r.skillPrompt != "" {
+		return r.skillPrompt
+	}
+	return r.Prompt
+}
+
 type Result struct {
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
 	ID               string          `json:"run_id"`
