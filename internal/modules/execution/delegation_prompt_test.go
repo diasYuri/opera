@@ -52,7 +52,11 @@ func TestDelegationPromptTakeoverRulesIncludeFullReadiness(t *testing.T) {
 			t.Fatalf("takeover rule %q has no ending punctuation", start)
 		}
 		rule := prompt[startIndex : startIndex+endOffset]
-		for _, requirement := range []string{"child-owned", "blocked or rejected", "settled", "pending or uncertain durable effects"} {
+		requirements := []string{"child-owned", "blocked or rejected", "settled", "pending or uncertain durable effects"}
+		if strings.HasPrefix(start, "After two invalid deliveries") {
+			requirements = append(requirements, "for the same assignment")
+		}
+		for _, requirement := range requirements {
 			if !strings.Contains(rule, requirement) {
 				t.Errorf("takeover rule %q omitted %q: %q", start, requirement, rule)
 			}
