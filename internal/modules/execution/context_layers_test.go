@@ -229,6 +229,70 @@ func TestDeriveTaskStateIncludesAttemptsFromRejectedHistoryNodes(t *testing.T) {
 	}
 }
 
+func TestDeriveTaskStateKeepsRejectedHistoryPerNodeAndAttempt(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{
+				ID: "repair-a", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+				Attempt: 2, Rejected: "node A attempt 2",
+				History: []DelegationAttempt{
+					{Attempt: 1, Owner: "child", State: "rejected", Rejected: "node A attempt 1"},
+					{Attempt: 2, Owner: "child", State: "rejected", Rejected: "node A attempt 2"},
+				},
+			},
+			{
+				ID: "repair-b", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+				Attempt: 2, Rejected: "node B attempt 2",
+				History: []DelegationAttempt{
+					{Attempt: 1, Owner: "child", State: "rejected", Rejected: "node B attempt 1"},
+					{Attempt: 2, Owner: "child", State: "rejected", Rejected: "node B attempt 2"},
+				},
+			},
+		},
+	}
+	task := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+	if len(task.RejectedAttempts) != 4 || len(task.History) != 4 {
+		t.Fatalf("rejected attempts collapsed across archived nodes: summaries=%+v history=%+v", task.RejectedAttempts, task.History)
+	}
+	wantReasons := []string{"node A attempt 1", "node A attempt 2", "node B attempt 1", "node B attempt 2"}
+	wantNodeIDs := []string{"repair-a", "repair-a", "repair-b", "repair-b"}
+	for i, reason := range wantReasons {
+		if !strings.Contains(task.RejectedAttempts[i], reason) || task.History[i].NodeID != wantNodeIDs[i] || task.History[i].Reason != reason || task.History[i].Attempt != i%2+1 {
+			t.Fatalf("rejected entry %d lost node/attempt identity: summary=%q history=%+v", i, task.RejectedAttempts[i], task.History[i])
+		}
+	}
+}
+
+func TestDeriveTaskStateMergesDuplicateRejectedAttemptReasons(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		historyReason string
+		finalReason   string
+	}{
+		{name: "history then final", finalReason: "recorded final rejection reason"},
+		{name: "final reason before empty duplicate", historyReason: "recorded final rejection reason"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan := &DelegationPlan{
+				Decision: "delegate",
+				RejectedHistory: []DelegationNode{{
+					ID: "repair-a", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+					Attempt: 1, Rejected: test.finalReason,
+					History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", Rejected: test.historyReason}},
+				}},
+			}
+			task := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 1)
+			if len(task.RejectedAttempts) != 1 || !strings.Contains(task.RejectedAttempts[0], "recorded final rejection reason") {
+				t.Fatalf("duplicate rejection summaries did not merge reasons: %+v", task.RejectedAttempts)
+			}
+			if len(task.History) != 1 || task.History[0].NodeID != "repair-a" || task.History[0].Reason != "recorded final rejection reason" || task.History[0].Attempt != 1 {
+				t.Fatalf("duplicate structured history did not preserve the recorded reason: %+v", task.History)
+			}
+		})
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
