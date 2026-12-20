@@ -120,8 +120,6 @@ func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
 }
 
 func TestLegacyParentCanCompleteWhenChildFailed(t *testing.T) {
-	// This checkpoint predates the delegation-plan completion gate. A settled
-	// failed child remains a legacy supervision result and must not block resume.
 	t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
 	cfg := configuration(t)
 	runtime := seedLegacyDelegationFixture(t, cfg)

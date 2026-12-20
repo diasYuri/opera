@@ -129,10 +129,10 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		metadata.SessionID = prior.SessionID
 	}
 	if err := s.saveMetadata(ctx, id, metadata); err != nil {
-		return state, metadata, true, err
+		return state, metadata, true, executionInfrastructureError("persist initial execution metadata", err)
 	}
 	if err := s.index(ctx, id, metadata, Result{State: "created"}); err != nil {
-		return state, metadata, true, err
+		return state, metadata, true, executionInfrastructureError("index created execution", err)
 	}
 	return state, metadata, true, nil
 }
