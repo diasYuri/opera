@@ -53,6 +53,11 @@ requires a reason. Submit a revised graph with one fresh ID per rejected node,
 the same `task_id` and updated dependencies. Keep other committed nodes intact.
 The parent can take over by setting `owner` to `parent`. Prior results remain
 available for inspection in the session. Use `subagent_list` to inspect the current attempt before reviewing a recovered run.
+For planned delegations, `subagent_list` keeps its child array as the first
+content block and adds the current `SupervisionSnapshot` as a JSON content block.
+That projection includes parent-owned current attempts as well as archived child
+attempts; only non-archived assignments are active for review or synthesis. The
+tool descriptor and its historical child-list details remain unchanged.
 
 The parent can abandon an unaccepted assignment only when its plan node was
 declared with `optional: true` (`optional` defaults to `false`). Use

@@ -241,6 +241,26 @@ func deriveFromWorkAndSupervision(
 		hasBlocked       bool
 		allAccepted      = plan != nil && len(plan.Nodes) > 0
 	)
+	recordRejectedAttempt := func(rejected DelegationNode) {
+		if int(rejected.Attempt) > maxAttempt {
+			maxAttempt = int(rejected.Attempt)
+		}
+		summary := formatRejectedAttempt(rejected)
+		state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, summary)
+		if rejected.ID != "" {
+			state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "node:"+rejected.ID)
+		}
+		if rejected.ChildID != "" {
+			state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "child:"+rejected.ChildID)
+		}
+		state.History = appendClosedTaskHistory(state.History, summarizer.TaskHistoryEntry{
+			TaskID:    rejected.TaskID,
+			Objective: truncateExecRunes(contextdata.RedactText(rejected.Objective), maxObjectiveRunes),
+			Status:    "rejected",
+			Reason:    truncateExecRunes(contextdata.RedactText(rejected.Rejected), maxObjectiveRunes),
+			Attempt:   int(rejected.Attempt),
+		})
+	}
 
 	// 2. Process rejected history first: rejected attempts MUST NEVER enter
 	// ConfirmedDecisions or AcceptedOutcomes!
@@ -251,24 +271,7 @@ func deriveFromWorkAndSupervision(
 				continue
 			}
 			rejectedForTask++
-			if int(rej.Attempt) > maxAttempt {
-				maxAttempt = int(rej.Attempt)
-			}
-			summary := formatRejectedAttempt(rej)
-			state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, summary)
-			if rej.ID != "" {
-				state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "node:"+rej.ID)
-			}
-			if rej.ChildID != "" {
-				state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "child:"+rej.ChildID)
-			}
-			state.History = appendClosedTaskHistory(state.History, summarizer.TaskHistoryEntry{
-				TaskID:    rej.TaskID,
-				Objective: truncateExecRunes(contextdata.RedactText(rej.Objective), maxObjectiveRunes),
-				Status:    "rejected",
-				Reason:    truncateExecRunes(contextdata.RedactText(rej.Rejected), maxObjectiveRunes),
-				Attempt:   int(rej.Attempt),
-			})
+			recordRejectedAttempt(rej)
 		}
 
 		// 3. Process current delegation plan nodes, distinguishing execution,
@@ -282,6 +285,16 @@ func deriveFromWorkAndSupervision(
 			}
 			if state.TaskID == "" && node.TaskID != "" {
 				state.TaskID = node.TaskID
+			}
+			for _, prior := range node.History {
+				if prior.State != "rejected" {
+					continue
+				}
+				rejected := node
+				rejected.Attempt = prior.Attempt
+				rejected.ChildID = prior.ChildID
+				rejected.Rejected = prior.Rejected
+				recordRejectedAttempt(rejected)
 			}
 			if deliv := strings.TrimSpace(contextdata.RedactText(node.Deliverable)); deliv != "" {
 				state.AcceptanceCriteria = appendUniqueExecString(state.AcceptanceCriteria, truncateExecRunes(deliv, maxObjectiveRunes))

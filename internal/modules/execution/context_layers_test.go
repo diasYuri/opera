@@ -152,6 +152,50 @@ func TestDeriveTaskStateFromWorkTasksAndSupervisionDistinguishesRejectedReviewAc
 	}
 }
 
+func TestDeriveTaskStatePreservesSupersededRejectionsWithoutSynthesizingThem(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		Revision: 5,
+		Nodes: []DelegationNode{{
+			ID: "repair", TaskID: "task-repair", Objective: "Repair the parser", Deliverable: "Verified parser repair",
+			Owner: "parent", State: "accepted", Attempt: 3, Evidence: "Parent verified the repair.",
+			History: []DelegationAttempt{
+				{Attempt: 1, Owner: "child", State: "rejected", ChildID: "child-1", Rejected: "first delivery was inadequate"},
+				{Attempt: 2, Owner: "child", State: "rejected", ChildID: "child-2", Rejected: "second delivery was inadequate"},
+			},
+		}},
+	}
+	work := WorkSnapshot{RunID: "root", Plan: plan, Revision: plan.Revision}
+	supervision := SupervisionProjection{
+		Plan: plan,
+		Snapshot: SupervisionSnapshot{Assignments: []SupervisionAssignment{
+			{NodeID: "repair", RunID: "child-1", State: "rejected", Attempt: 1, Archived: true},
+			{NodeID: "repair", RunID: "child-2", State: "rejected", Attempt: 2, Archived: true},
+			{NodeID: "repair", AssignmentOwner: "parent", State: "accepted", Attempt: 3},
+		}},
+	}
+	task := DeriveTaskState(work, supervision, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 6)
+	if task.Status != "accepted" || task.Attempt != 3 || len(task.AcceptedOutcomes) != 1 || !strings.Contains(task.AcceptedOutcomes[0], "Verified parser repair") {
+		t.Fatalf("current accepted attempt projection = %+v", task)
+	}
+	if len(task.RejectedAttempts) != 2 {
+		t.Fatalf("superseded rejections were not preserved in task state: %+v", task.RejectedAttempts)
+	}
+	for i, evidence := range []string{"first delivery was inadequate", "second delivery was inadequate"} {
+		if !strings.Contains(task.RejectedAttempts[i], evidence) {
+			t.Fatalf("rejected attempt %d missing from task state: %+v", i+1, task.RejectedAttempts)
+		}
+	}
+	for _, value := range append(slices.Clone(task.AcceptedOutcomes), task.ConfirmedDecisions...) {
+		if strings.Contains(value, "inadequate") || strings.Contains(value, "child-1") || strings.Contains(value, "child-2") {
+			t.Fatalf("superseded delivery leaked into accepted synthesis: %q", value)
+		}
+	}
+	if len(task.History) != 2 || task.History[0].Status != "rejected" || task.History[0].Attempt != 1 || task.History[1].Status != "rejected" || task.History[1].Attempt != 2 {
+		t.Fatalf("task history omitted superseded rejected attempts: %+v", task.History)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
