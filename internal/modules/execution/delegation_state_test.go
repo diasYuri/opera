@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
@@ -275,6 +276,76 @@ func TestReviewRejectsAggregateEvidenceBeforeCommittingAcceptance(t *testing.T) 
 	if _, err := delegationBrief(ready, target); err == nil {
 		t.Fatal("multi-dependency fixture did not exceed the dispatch evidence budget")
 	}
+}
+
+func TestConcurrentReviewsCannotCommitOverBudgetDependencyEvidence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store := &delegationReviewBarrierRecords{delegationMemoryRecords: newDelegationMemoryRecords(), release: make(chan struct{})}
+	plan := DelegationPlan{
+		Workspace: t.TempDir(), RootID: "root", ParentID: "root", Revision: 1, Decision: "delegate", Reason: "review both prerequisites concurrently",
+		Nodes: []DelegationNode{
+			{ID: "first", Objective: "Review first result", Deliverable: "Record first evidence", Owner: "parent", State: "running"},
+			{ID: "second", Objective: "Review second result", Deliverable: "Record second evidence", Owner: "parent", State: "running"},
+			{ID: "target", Objective: "Inspect parser", Deliverable: "Confirm parser behavior", Owner: "child", DependsOn: []string{"first", "second"}},
+		},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 2, 1)
+	results := make(chan error, 2)
+	for _, review := range []struct{ node, evidence string }{{"first", strings.Repeat("a", 8192)}, {"second", strings.Repeat("b", 8192)}} {
+		review := review
+		go func() {
+			_, err := work.ReviewDelegationNode(ctx, "root", review.node, "accept", review.evidence, 0)
+			results <- err
+		}()
+	}
+	var failures int
+	for range 2 {
+		if err := <-results; err != nil {
+			failures++
+		}
+	}
+	current, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted []string
+	for _, id := range []string{"first", "second"} {
+		if node, found := delegationNodeByID(current, id); found && node.State == "accepted" {
+			accepted = append(accepted, id)
+		}
+	}
+	if failures == 0 || len(accepted) != 1 {
+		t.Fatalf("concurrent review results committed dependencies %v with %d errors", accepted, failures)
+	}
+}
+
+type delegationReviewBarrierRecords struct {
+	*delegationMemoryRecords
+	mu      sync.Mutex
+	arrived int
+	release chan struct{}
+}
+
+func (s *delegationReviewBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if bucket == delegationPlanKind && key == "root" {
+		s.mu.Lock()
+		s.arrived++
+		if s.arrived == 2 {
+			close(s.release)
+		}
+		release := s.release
+		s.mu.Unlock()
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
 }
 
 func TestAdHocSpawnRejectsIdempotencyKeyPayloadReuse(t *testing.T) {

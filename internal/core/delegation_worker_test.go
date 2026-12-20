@@ -419,6 +419,72 @@ func TestParentRecoveryReconcilesLegacyQueuedDelegationBeforeLaunching(t *testin
 	}
 }
 
+func TestParentRecoveryChecksInDoubtSiblingBeforeLaunchingQueuedChild(t *testing.T) {
+	cfg := configuration(t)
+	ctx := context.Background()
+	script := &parentRecoveryScript{childStarted: make(chan struct{}), parentResumed: make(chan struct{})}
+	openRuntime := func(resumeID string) *core.Runtime {
+		runtime, err := core.Open(ctx, cfg, core.Options{ResumeID: resumeID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return parentRecoveryProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runtime
+	}
+	runtime := openRuntime("")
+	seed, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Persist a parent checkpoint for in-doubt recovery."}, nil)
+	if err != nil || seed.ExitCode != 0 {
+		t.Fatalf("seed parent run = %+v, %v", seed, err)
+	}
+	state, err := runtime.Service.Store.Load(ctx, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Status = agent.RunRecoverable
+	state.Agent.State = agent.StateIdle
+	state.Agent.Transcript = nil
+	state.Owner = ""
+	state.Result = nil
+	if err := runtime.Service.Store.Save(ctx, seed.ID, state.Version, state); err != nil {
+		t.Fatal(err)
+	}
+	queuedID := coreAdmissionChildID(seed.ID, "review")
+	if err := seedLegacyQueuedDelegation(ctx, runtime, seed.ID, queuedID, cfg.Paths.Workspace); err != nil {
+		t.Fatal(err)
+	}
+	inDoubt := execmod.Child{
+		ID: "sibling-in-doubt-" + seed.ID, ParentID: seed.ID, Depth: 1, Name: "Reconcile sibling operation", Mode: "durable", Status: execmod.ChildFailed,
+		Outcome: execmod.Result{ID: "sibling-in-doubt-" + seed.ID, State: "in_doubt", ExitCode: 4},
+	}
+	if err := runtime.Service.Work.Store.Put(ctx, "children", inDoubt.ID, inDoubt); err != nil {
+		t.Fatal(err)
+	}
+	closeRuntime(t, runtime)
+
+	resumed := openRuntime(seed.ID)
+	defer closeRuntime(t, resumed)
+	_, err = resumed.Service.Execute(ctx, execmod.Request{ID: seed.ID}, nil)
+	if !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Fatalf("parent resume error = %v, want unresolved sibling operation", err)
+	}
+	children, err := resumed.Service.Work.Children(ctx, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range children {
+		if child.ID == queuedID && child.Status != execmod.ChildQueued {
+			t.Fatalf("queued child was dispatched before in-doubt check: status %q", child.Status)
+		}
+	}
+	script.mu.Lock()
+	childCalls := script.childCalls
+	script.mu.Unlock()
+	if childCalls != 0 {
+		t.Fatalf("queued child provider started %d times before in-doubt recovery", childCalls)
+	}
+}
+
 func TestResumedChildUsesDurableAssignmentForSkillActivation(t *testing.T) {
 	cfg := configuration(t)
 	ctx := context.Background()
@@ -535,6 +601,105 @@ func (p skillResumeProvider) Stream(ctx context.Context, request providers.Strea
 	}
 	p.script.mu.Unlock()
 	return fakeEvents(ctx, request, ai.TextDelta{Text: "Parent result."})
+}
+
+func TestLegacySpawnKeepsExplicitSkillActivation(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	script := &legacySpawnSkillScript{parentStarted: make(chan struct{}), childStarted: make(chan struct{})}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return legacySpawnSkillProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	parentDone := make(chan error, 1)
+	go func() {
+		_, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Keep this parent active for a direct child spawn."}, nil)
+		parentDone <- runErr
+	}()
+	select {
+	case <-script.parentStarted:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("parent execution did not become active")
+	}
+	assignment := "Use $opera to inspect parser behavior."
+	child, err := runtime.Service.Work.Spawn(ctx, script.rootID, "legacy parser review", assignment, "")
+	if err != nil {
+		cancel()
+		t.Fatalf("legacy child spawn: %v", err)
+	}
+	select {
+	case <-script.childStarted:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("legacy child did not reach the provider")
+	}
+	script.mu.Lock()
+	request := script.childRequest
+	script.mu.Unlock()
+	if request.Options.RunID != child.ID || !strings.Contains(request.Context.SystemPrompt, "references/develop.md") {
+		cancel()
+		t.Fatalf("legacy child request did not activate its direct assignment skill: run=%q system prompt has skill=%v", request.Options.RunID, strings.Contains(request.Context.SystemPrompt, "references/develop.md"))
+	}
+	metadata, err := runtime.Service.Metadata(ctx, child.ID)
+	if err != nil || metadata.SkillPrompt != assignment {
+		cancel()
+		t.Fatalf("legacy child skill activation metadata = %q, %v", metadata.SkillPrompt, err)
+	}
+	cancel()
+	select {
+	case err := <-parentDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("parent stop error = %v, want cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent did not stop after cancellation")
+	}
+}
+
+type legacySpawnSkillScript struct {
+	mu            sync.Mutex
+	rootID        string
+	childRequest  providers.StreamRequest
+	parentStarted chan struct{}
+	childStarted  chan struct{}
+}
+
+type legacySpawnSkillProvider struct {
+	*providertest.FakeProvider
+	script *legacySpawnSkillScript
+}
+
+func (legacySpawnSkillProvider) ID() string { return "openai" }
+
+func (p legacySpawnSkillProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID == rootID {
+		p.script.mu.Unlock()
+		select {
+		case <-p.script.parentStarted:
+		default:
+			close(p.script.parentStarted)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	p.script.childRequest = request
+	p.script.mu.Unlock()
+	select {
+	case <-p.script.childStarted:
+	default:
+		close(p.script.childStarted)
+	}
+	return fakeEvents(ctx, request, ai.TextDelta{Text: "Legacy child finished."})
 }
 
 func seedLegacyQueuedDelegation(ctx context.Context, runtime *core.Runtime, parent, childID, workspace string) error {

@@ -121,7 +121,7 @@ func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (
 // parent/key and payload returns the original child; reusing the key for a
 // different payload is an error.
 func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID, idempotencyKey string) (Child, error) {
-	return w.spawnIdempotent(ctx, parent, name, prompt, "", taskID, idempotencyKey)
+	return w.spawnIdempotent(ctx, parent, name, prompt, prompt, taskID, idempotencyKey)
 }
 
 func (w *Work) spawnIdempotent(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string) (Child, error) {
@@ -481,6 +481,64 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	return ctx.Err()
 }
 func (w *Work) Recover(ctx context.Context, parent string) error {
+	children, err := w.Children(ctx, parent)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if child.Depth > w.MaxDepth {
+			return errors.New("persisted child exceeds current depth limit")
+		}
+		if child.Outcome.ExitCode == 4 {
+			return agent.ErrOperationInDoubt
+		}
+		pending, err := w.pendingChildOperation(ctx, child.ID)
+		if err != nil {
+			return fmt.Errorf("inspect child operation before dispatch recovery: %w", err)
+		}
+		if pending {
+			if child.Status == ChildRunning {
+				w.mu.Lock()
+				old := w.jobs[child.ID]
+				active := false
+				if old != nil {
+					select {
+					case <-old.done:
+						delete(w.jobs, child.ID)
+					default:
+						active = true
+					}
+				}
+				w.mu.Unlock()
+				if active {
+					return ErrChildrenPending
+				}
+				lockRelease, locked, lockErr := w.tryChildProcessLock(ctx, child.ID)
+				if lockErr != nil {
+					return fmt.Errorf("acquire child process lock before dispatch recovery: %w", lockErr)
+				}
+				if !locked {
+					if !w.hasChildProcessLocker() {
+						return errors.New("safe child recovery requires a process-lock-capable persistence adapter")
+					}
+					return ErrChildrenPending
+				}
+				completed, reconcileErr := w.reconcileStoppedChild(ctx, child)
+				lockRelease()
+				if errors.Is(reconcileErr, agent.ErrOperationInDoubt) {
+					return reconcileErr
+				}
+				if reconcileErr != nil {
+					return reconcileErr
+				}
+				if !completed {
+					return ErrChildrenPending
+				}
+				return agent.ErrOperationInDoubt
+			}
+			return w.pendingChildRecoveryResult(ctx, child)
+		}
+	}
 	if w.Service != nil && w.delegationModeForRun(parent) == delegationPlanned {
 		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
 			if plan.Decision == "delegate" {
@@ -492,7 +550,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			return fmt.Errorf("load delegation plan before recovery: %w", err)
 		}
 	}
-	children, err := w.Children(ctx, parent)
+	children, err = w.Children(ctx, parent)
 	if err != nil {
 		return err
 	}
