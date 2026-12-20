@@ -155,7 +155,7 @@ func TestGuardedEffectsLockSymlinkAliasesTogether(t *testing.T) {
 
 func TestGuardedEffectsResolveRelativeSymlinkTargetsFromCanonicalParent(t *testing.T) {
 	workspace := t.TempDir()
-	for _, directory := range []string{"real/dir", "real/new-dir", "new-dir"} {
+	for _, directory := range []string{"real/dir/new-dir", "real/new-dir", "new-dir", "routed/deep", "routed/new-dir"} {
 		if err := os.MkdirAll(filepath.Join(workspace, directory), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -166,8 +166,23 @@ func TestGuardedEffectsResolveRelativeSymlinkTargetsFromCanonicalParent(t *testi
 	if err := os.WriteFile(filepath.Join(workspace, "sibling.go"), []byte("decoy"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(workspace, "real", "dir", "sibling.go"), []byte("decoy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "routed", "sibling.go"), []byte("target"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "real", "dir", "absolute-sibling.go"), []byte("decoy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "routed", "absolute-sibling.go"), []byte("target"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(filepath.Join(workspace, "real", "dir"), filepath.Join(workspace, "alias")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(workspace, "routed", "deep"), filepath.Join(workspace, "real", "dir", "redirect")); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Symlink("../sibling.go", filepath.Join(workspace, "alias", "existing-link.go")); err != nil {
 		t.Fatal(err)
@@ -175,17 +190,72 @@ func TestGuardedEffectsResolveRelativeSymlinkTargetsFromCanonicalParent(t *testi
 	if err := os.Symlink("../new-dir", filepath.Join(workspace, "alias", "new-dir-link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("redirect/../sibling.go", filepath.Join(workspace, "alias", "nested-existing-link.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("redirect/../new-dir", filepath.Join(workspace, "alias", "nested-new-dir-link")); err != nil {
+		t.Fatal(err)
+	}
+	absoluteExistingTarget := filepath.Join(workspace, "real", "dir", "redirect") + string(filepath.Separator) + ".." + string(filepath.Separator) + "absolute-sibling.go"
+	if err := os.Symlink(absoluteExistingTarget, filepath.Join(workspace, "alias", "absolute-existing-link.go")); err != nil {
+		t.Fatal(err)
+	}
+	absoluteMissingTarget := filepath.Join(workspace, "real", "dir", "redirect") + string(filepath.Separator) + ".." + string(filepath.Separator) + "new-dir"
+	if err := os.Symlink(absoluteMissingTarget, filepath.Join(workspace, "alias", "absolute-new-dir-link")); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name      string
 		canonical string
 		alias     string
+		missing   bool
 	}{
 		{name: "existing target", canonical: "real/sibling.go", alias: "alias/existing-link.go"},
-		{name: "missing leaf", canonical: "real/new-dir/missing.go", alias: "alias/new-dir-link/missing.go"},
+		{name: "missing leaf", canonical: "real/new-dir/missing.go", alias: "alias/new-dir-link/missing.go", missing: true},
+		{name: "existing target through symlink and parent", canonical: "routed/sibling.go", alias: "alias/nested-existing-link.go"},
+		{name: "missing leaf through symlink and parent", canonical: "routed/new-dir/missing.go", alias: "alias/nested-new-dir-link/missing.go", missing: true},
+		{name: "absolute existing target through symlink and parent", canonical: "routed/absolute-sibling.go", alias: "alias/absolute-existing-link.go"},
+		{name: "absolute missing leaf through symlink and parent", canonical: "routed/new-dir/missing.go", alias: "alias/absolute-new-dir-link/missing.go", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			canonicalPath := filepath.Join(workspace, tc.canonical)
+			aliasPath := filepath.Join(workspace, tc.alias)
+			if tc.missing {
+				canonicalPath = filepath.Dir(canonicalPath)
+				aliasPath = filepath.Dir(aliasPath)
+			}
+			canonicalTarget, err := filepath.EvalSymlinks(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliasTarget, err := filepath.EvalSymlinks(aliasPath)
+			if err != nil || aliasTarget != canonicalTarget {
+				t.Fatalf("filesystem alias target = %q, want %q: %v", aliasTarget, canonicalTarget, err)
+			}
 			assertGuardedEffectAliasConflict(t, workspace, tc.canonical, tc.alias)
 		})
+	}
+}
+
+func TestGuardedEffectsRejectSymlinkCycles(t *testing.T) {
+	workspace := t.TempDir()
+	if err := os.Symlink("cycle-b", filepath.Join(workspace, "cycle-a")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink("cycle-a", filepath.Join(workspace, "cycle-b")); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	request := fileEffect("read_file", "cycle-a")
+	request.RunID = "root"
+	called := false
+	if _, err := guard.Middleware(context.Background(), request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("read through a symlink cycle was allowed: called=%v err=%v", called, err)
 	}
 }
 
@@ -217,6 +287,52 @@ func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("git_blame did not proceed after the overlapping write released")
+	}
+}
+
+func TestGuardedEffectsLockWhitespaceOnlyGitPathsAtWorkspaceScope(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{name: "git_show", args: `{"cwd":"internal","path":"   "}`},
+		{name: "git_history", args: `{"cwd":"internal","path":"   "}`},
+		{name: "git_blame", args: `{"cwd":"internal","path":"   "}`},
+		{name: "git_search_history", args: `{"cwd":"internal","path":"   ","query":"needle"}`},
+		{name: "git_diff", args: `{"cwd":"internal","paths":["   "]}`},
+		{name: "git_log", args: `{"cwd":"internal","paths":["   "]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			work := NewWork(newDelegationMemoryRecords(), 1, 1)
+			guard := &Guard{Workspace: workspace, Work: work}
+			work.Service = &Service{Workspace: workspace, Guard: guard}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			releaseWrite, err := work.acquireGuardedEffect(ctx, workspace, fileEffect("write_file", "docs/shared.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer releaseWrite()
+			readDone := make(chan error, 1)
+			go func() {
+				request := tools.ToolRequest{RunID: "parent", Name: tc.name, Arguments: json.RawMessage(tc.args)}
+				_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+					return tools.ToolResponse{}, nil
+				})
+				readDone <- err
+			}()
+			waitForEffectWaiters(t, work, 1)
+			releaseWrite()
+			select {
+			case err := <-readDone:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("unfiltered Git read did not proceed after the workspace write released")
+			}
+		})
 	}
 }
 
