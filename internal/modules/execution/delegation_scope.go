@@ -343,60 +343,78 @@ func workspaceRelativePath(workspace, value string) (string, error) {
 }
 
 func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error) {
-	value = filepath.Clean(value)
-	if _, exists := seen[value]; exists {
-		return "", fmt.Errorf("resolve workspace path %q: symlink cycle", value)
-	}
-	seen[value] = struct{}{}
-	defer delete(seen, value)
-	current := value
-	var missing []string
-	for {
-		info, err := os.Lstat(current)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				target, err := os.Readlink(current)
-				if err != nil {
-					return "", err
-				}
-				if !filepath.IsAbs(target) {
-					parent, err := resolveWorkspacePath(filepath.Dir(current), seen)
-					if err != nil {
-						return "", err
-					}
-					target = filepath.Join(parent, target)
-				}
-				resolved, err := resolveWorkspacePath(target, seen)
-				if err != nil {
-					return "", err
-				}
-				for i := len(missing) - 1; i >= 0; i-- {
-					resolved = filepath.Join(resolved, missing[i])
-				}
-				return filepath.Clean(resolved), nil
-			}
-			resolved, err := filepath.EvalSymlinks(current)
-			if err != nil {
-				return "", err
-			}
-			for i := len(missing) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, missing[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
+	if !filepath.IsAbs(value) {
+		absolute, err := filepath.Abs(value)
+		if err != nil {
 			return "", err
 		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			for i := len(missing) - 1; i >= 0; i-- {
-				current = filepath.Join(current, missing[i])
-			}
-			return filepath.Clean(current), nil
-		}
-		missing = append(missing, filepath.Base(current))
-		current = parent
+		value = absolute
 	}
+	return resolveWorkspacePathFrom("", value, seen)
+}
+
+func resolveWorkspacePathFrom(base, value string, seen map[string]struct{}) (string, error) {
+	current := base
+	components := value
+	if filepath.IsAbs(value) {
+		current = workspacePathRoot(value)
+		components = strings.TrimPrefix(value, filepath.VolumeName(value))
+	} else if current == "" {
+		absolute, err := filepath.Abs(".")
+		if err != nil {
+			return "", err
+		}
+		current = absolute
+	}
+	for _, component := range strings.FieldsFunc(components, func(r rune) bool {
+		return r == rune(filepath.Separator) || filepath.Separator == '\\' && r == '/'
+	}) {
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			continue
+		}
+		candidate := filepath.Join(current, component)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			current = candidate
+			continue
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			current = candidate
+			continue
+		}
+		if _, exists := seen[candidate]; exists {
+			return "", fmt.Errorf("resolve workspace path %q: symlink cycle", candidate)
+		}
+		seen[candidate] = struct{}{}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			delete(seen, candidate)
+			return "", err
+		}
+		resolved, err := resolveWorkspacePathFrom(current, target, seen)
+		delete(seen, candidate)
+		if err != nil {
+			return "", err
+		}
+		current = resolved
+	}
+	return filepath.Clean(current), nil
+}
+
+func workspacePathRoot(value string) string {
+	volume := filepath.VolumeName(value)
+	remainder := strings.TrimPrefix(value, volume)
+	if len(remainder) > 0 && os.IsPathSeparator(remainder[0]) {
+		return volume + string(remainder[0])
+	}
+	return volume
 }
 
 func scopedPaths(workspace, name string, raw json.RawMessage) ([]string, bool, error) {
@@ -466,7 +484,7 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 	values := input.Paths
 	if name != "git_diff" && name != "git_log" {
 		values = nil
-		if input.Path != "" {
+		if strings.TrimSpace(input.Path) != "" {
 			values = append(values, input.Path)
 		}
 	}
@@ -475,8 +493,8 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 	}
 	paths := make([]string, 0, len(values))
 	for _, value := range values {
-		if value == "" {
-			return []string{"."}, true, nil
+		if strings.TrimSpace(value) == "" {
+			continue
 		}
 		if filepath.IsAbs(value) {
 			return nil, true, errors.New("git paths must be relative to the working directory")
@@ -489,6 +507,9 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 			return []string{"."}, true, nil
 		}
 		paths = append(paths, filepath.Join(workingDirectory, value))
+	}
+	if len(paths) == 0 {
+		return []string{"."}, true, nil
 	}
 	return paths, true, nil
 }
