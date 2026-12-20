@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -259,6 +260,93 @@ func TestGuardedEffectsRejectSymlinkCycles(t *testing.T) {
 	}
 }
 
+func TestGuardedEffectsRejectAcyclicSymlinkChainOverHopLimit(t *testing.T) {
+	workspace := t.TempDir()
+	const hops = 256
+	if err := os.WriteFile(filepath.Join(workspace, "target.go"), []byte("target"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < hops; i++ {
+		name := fmt.Sprintf("hop-%03d", i)
+		target := fmt.Sprintf("hop-%03d", i+1)
+		if i == hops-1 {
+			target = "target.go"
+		}
+		if err := os.Symlink(target, filepath.Join(workspace, name)); err != nil {
+			if i == 0 {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	request := fileEffect("read_file", "hop-000")
+	request.RunID = "root"
+	called := false
+	if _, err := guard.Middleware(context.Background(), request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("read through an acyclic symlink chain over the hop limit was allowed: called=%v err=%v", called, err)
+	}
+}
+
+func TestGuardedEffectsLockCaseAliasesTogether(t *testing.T) {
+	workspace := t.TempDir()
+	canonical := filepath.Join(workspace, "CaseFile.go")
+	alias := filepath.Join(workspace, "casefile.go")
+	if err := os.WriteFile(canonical, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalInfo, err := os.Stat(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Stat(alias)
+	if err != nil || !os.SameFile(canonicalInfo, aliasInfo) {
+		t.Skip("workspace filesystem is case-sensitive")
+	}
+	canonicalKey, err := workspaceRelativePath(workspace, "CaseFile.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasKey, err := workspaceRelativePath(workspace, "casefile.go")
+	if err != nil || aliasKey != canonicalKey {
+		t.Fatalf("case alias lock keys = %q and %q: %v", canonicalKey, aliasKey, err)
+	}
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	releaseWrite, err := work.acquireGuardedEffect(ctx, workspace, fileEffect("write_file", "CaseFile.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseWrite()
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", "casefile.go")
+		request.RunID = "parent"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	releaseWrite()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("case-aliased read did not proceed after the write released")
+	}
+}
+
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 	workspace := t.TempDir()
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
@@ -296,11 +384,10 @@ func TestGuardedEffectsLockWhitespaceOnlyGitPathsAtWorkspaceScope(t *testing.T) 
 		args string
 	}{
 		{name: "git_show", args: `{"cwd":"internal","path":"   "}`},
+		{name: "git_history empty", args: `{"cwd":"internal","path":""}`},
 		{name: "git_history", args: `{"cwd":"internal","path":"   "}`},
 		{name: "git_blame", args: `{"cwd":"internal","path":"   "}`},
 		{name: "git_search_history", args: `{"cwd":"internal","path":"   ","query":"needle"}`},
-		{name: "git_diff", args: `{"cwd":"internal","paths":["   "]}`},
-		{name: "git_log", args: `{"cwd":"internal","paths":["   "]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workspace := t.TempDir()
@@ -331,6 +418,38 @@ func TestGuardedEffectsLockWhitespaceOnlyGitPathsAtWorkspaceScope(t *testing.T) 
 				}
 			case <-ctx.Done():
 				t.Fatal("unfiltered Git read did not proceed after the workspace write released")
+			}
+		})
+	}
+}
+
+func TestGuardedEffectsRejectGitPathArraysContainingBlankElements(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tool string
+		args string
+	}{
+		{name: "git_diff all blank", tool: "git_diff", args: `{"cwd":"internal","paths":["   "]}`},
+		{name: "git_diff mixed", tool: "git_diff", args: `{"cwd":"internal","paths":["main.go","   "]}`},
+		{name: "git_diff empty element", tool: "git_diff", args: `{"cwd":"internal","paths":[""]}`},
+		{name: "git_diff mixed empty", tool: "git_diff", args: `{"cwd":"internal","paths":["main.go",""]}`},
+		{name: "git_log all blank", tool: "git_log", args: `{"cwd":"internal","paths":[" \t "]}`},
+		{name: "git_log mixed", tool: "git_log", args: `{"cwd":"internal","paths":["main.go"," \t "]}`},
+		{name: "git_log empty element", tool: "git_log", args: `{"cwd":"internal","paths":[""]}`},
+		{name: "git_log mixed empty", tool: "git_log", args: `{"cwd":"internal","paths":["main.go",""]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			work := NewWork(newDelegationMemoryRecords(), 1, 1)
+			guard := &Guard{Workspace: workspace, Work: work}
+			work.Service = &Service{Workspace: workspace, Guard: guard}
+			request := tools.ToolRequest{RunID: "parent", Name: tc.tool, Arguments: json.RawMessage(tc.args)}
+			called := false
+			if _, err := guard.Middleware(context.Background(), request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+				called = true
+				return tools.ToolResponse{}, nil
+			}); err == nil || called {
+				t.Fatalf("Git path array with blank element was accepted: called=%v err=%v", called, err)
 			}
 		})
 	}

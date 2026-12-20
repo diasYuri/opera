@@ -171,6 +171,12 @@ func TestDelegationScopeWorktreeScopes(t *testing.T) {
 		{"part", "git_search_history", `{"cwd":"internal","path":"   ","query":"needle"}`, false},
 		{"part", "git_diff", `{"cwd":"internal","paths":["   "]}`, false},
 		{"part", "git_log", `{"cwd":"internal","paths":["   "]}`, false},
+		{"part", "git_diff", `{"cwd":"internal","paths":["main.go","   "]}`, false},
+		{"part", "git_log", `{"cwd":"internal","paths":["main.go","   "]}`, false},
+		{"part", "git_diff", `{"cwd":"internal","paths":[""]}`, false},
+		{"part", "git_log", `{"cwd":"internal","paths":["main.go",""]}`, false},
+		{"part", "git_diff", `{"cwd":"internal","paths":[]}`, false},
+		{"part", "git_log", `{"cwd":"internal","paths":[]}`, false},
 		{"part", "git_diff", `{"cwd":"elsewhere","paths":["internal"]}`, false},
 		{"part", "git_diff", `{"paths":["internal","private"]}`, false},
 		{"part", "git_diff", `{"paths":["internal/../:(top)private"]}`, false},
@@ -178,7 +184,9 @@ func TestDelegationScopeWorktreeScopes(t *testing.T) {
 		{"part", "git_diff", `{"cwd":"internal"}`, false},
 		{"all", "git_status", `{"cwd":` + string(cwd) + `}`, true},
 		{"all", "git_diff", `{"cwd":` + string(cwd) + `,"max_output_bytes":20000}`, true},
+		{"all", "git_diff", `{"cwd":` + string(cwd) + `,"paths":[]}`, true},
 		{"all", "git_log", `{}`, true},
+		{"all", "git_log", `{"paths":[]}`, true},
 		{"all", "write_file", `{"path":"internal/main.go"}`, false},
 	} {
 		err := guard.validateDelegationScope(ctx, tools.ToolRequest{RunID: tc.id, Name: tc.name, Arguments: json.RawMessage(tc.args)})
