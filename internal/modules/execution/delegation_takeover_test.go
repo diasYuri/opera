@@ -521,6 +521,147 @@ func TestSupervisionDoesNotRecommendTakeoverForParentOwnedRejection(t *testing.T
 	t.Fatalf("current assignment missing from supervision: %+v", snapshot.Assignments)
 }
 
+func TestCompletionPreservesTakeoverGuidanceForRejectedSibling(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir(), Store: &supervisorExecutionStore{}}
+	plan := DelegationPlan{ParentID: "root", RootID: "root", Revision: 4, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "failed-sibling", Owner: "child", State: "blocked", ChildID: "failed-child", Attempt: 1, Rejected: "child did not finish"},
+		{ID: "rejected-node", Owner: "child", State: "rejected", ChildID: "rejected-child", Attempt: 3, Rejected: "invalid result", History: []DelegationAttempt{
+			{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+			{Attempt: 2, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+		}},
+	}}
+	for _, child := range []Child{
+		{ID: "failed-child", ParentID: "root", Status: ChildFailed, Outcome: Result{ID: "failed-child", State: "failed", ExitCode: 1}},
+		{ID: "rejected-child", ParentID: "root", Status: ChildCompleted, Outcome: Result{ID: "rejected-child", State: "completed"}},
+	} {
+		if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	supervision, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rejectedAssignment SupervisionAssignment
+	for _, assignment := range supervision.Assignments {
+		if assignment.NodeID == "rejected-node" && !assignment.Archived {
+			rejectedAssignment = assignment
+		}
+	}
+	if rejectedAssignment.NextAction != "takeover_preferred_or_change_retry_strategy" {
+		t.Fatalf("supervision did not prefer takeover for rejected node: %+v", rejectedAssignment)
+	}
+
+	a := agent.New(nil, nil)
+	decision, err := work.beforeDelegationComplete(ctx, a, "root")
+	if err != nil || decision != agent.CompletionContinue {
+		t.Fatalf("completion decision=%v err=%v", decision, err)
+	}
+	steering := a.Snapshot().PendingSteering
+	if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 {
+		t.Fatalf("completion guidance was not published: %+v", steering)
+	}
+	text := steering[len(steering)-1].Content[0].Text
+	if !strings.Contains(text, "rejected-node") || !strings.Contains(text, "prefer subagent_takeover") {
+		t.Fatalf("failed sibling suppressed rejected-node takeover guidance: %q", text)
+	}
+}
+
+func TestCompletionSteersEligibleCanceledChildTakeover(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "blocked", "failed", nil)
+	plan.Nodes[0].History = []DelegationAttempt{
+		{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+		{Attempt: 2, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+	}
+	child, err := work.child(ctx, plan.Nodes[0].ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Status = ChildCanceled
+	child.Outcome = Result{ID: child.ID, State: "canceled"}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	supervision, err := work.Supervision(ctx, "root")
+	var current SupervisionAssignment
+	for _, assignment := range supervision.Assignments {
+		if assignment.NodeID == "repair" && !assignment.Archived {
+			current = assignment
+		}
+	}
+	if err != nil || current.NextAction != "takeover_preferred_or_change_retry_strategy" {
+		t.Fatalf("supervision did not prefer takeover for canceled child: %+v err=%v", supervision.Assignments, err)
+	}
+	a := agent.New(nil, nil)
+	decision, err := work.beforeDelegationComplete(ctx, a, "root")
+	if err != nil || decision != agent.CompletionContinue {
+		t.Fatalf("completion did not steer eligible canceled child: decision=%v err=%v", decision, err)
+	}
+	steering := a.Snapshot().PendingSteering
+	if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 || !strings.Contains(steering[len(steering)-1].Content[0].Text, "subagent_takeover") {
+		t.Fatalf("eligible canceled child takeover guidance missing: %+v", steering)
+	}
+	currentPlan, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.TakeoverDelegationNode(ctx, "root", "repair", currentPlan.Revision, currentPlan.Nodes[0].Attempt); err != nil {
+		t.Fatalf("handler rejected the same canceled child: %v", err)
+	}
+}
+
+func TestParentOwnedRejectionCompletionUsesConsistentReplanGuidance(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "rejected", "completed", nil)
+	plan.Nodes[0].Attempt = 2
+	plan.Nodes[0].DeliveryState = "invalid"
+	plan.Nodes[0].History = []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	child, err := work.child(ctx, plan.Nodes[0].ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.attempt = 2
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	taken, err := work.TakeoverDelegationNode(ctx, "root", "repair", plan.Revision, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "repair", "reject", "parent attempt needs a new plan", taken.Nodes[0].Attempt); err != nil {
+		t.Fatal(err)
+	}
+
+	a := agent.New(nil, nil)
+	decision, err := work.beforeDelegationComplete(ctx, a, "root")
+	if err != nil || decision != agent.CompletionContinue {
+		t.Fatalf("completion decision=%v err=%v", decision, err)
+	}
+	steering := a.Snapshot().PendingSteering
+	if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 {
+		t.Fatalf("completion guidance was not published: %+v", steering)
+	}
+	text := steering[len(steering)-1].Content[0].Text
+	if strings.Contains(text, "only when changing scope") || !strings.Contains(text, "review or replan") || !strings.Contains(text, "fresh assignment ID") {
+		t.Fatalf("parent-owned rejection guidance conflicts with its replan requirement: %q", text)
+	}
+}
+
 func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	ctx := context.Background()
 	t.Run("legacy recorded close replay", func(t *testing.T) {

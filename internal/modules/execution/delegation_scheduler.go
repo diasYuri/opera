@@ -996,7 +996,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			if err := settledChildError(child); err != nil {
 				return agent.CompletionAllow, err
 			}
-			if child.Status != ChildFailed || child.ExplicitCancel {
+			if child.Status != ChildFailed && child.Status != ChildCanceled {
 				return agent.CompletionAllow, fmt.Errorf("delegation assignment %q is %s; inspect its evidence before replanning", node.ID, node.State)
 			}
 			reason := strings.TrimSpace(node.Rejected)
@@ -1038,7 +1038,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		return agent.CompletionAllow, err
 	}
 	if len(rejected) > 0 {
-		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Submit a revised subagent_plan with a fresh ID when changing scope or replacing an assignment. Keep other committed nodes and dependencies unchanged. Verify prior effects before recovery.", strings.Join(rejected, ", "))
 		if len(repeatedRejected) > 0 {
 			text += fmt.Sprintf(" Assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If you choose subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt.", strings.Join(repeatedRejected, ", "))
 		} else if len(eligibleRejected) > 0 {
@@ -1056,15 +1056,17 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	if len(failed) > 0 {
-		text = fmt.Sprintf("Failed child assignments: %s. Inspect the current attempt for each assignment with subagent_list or subagent_wait. Use a revised plan with a new node ID only when changing scope. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		text = fmt.Sprintf("Failed child assignments: %s. Inspect the current attempt for each assignment with subagent_list or subagent_wait. Use a revised plan with a new node ID when changing scope or replacing an assignment. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
 		if len(eligibleBlocked) > 0 {
-			text += fmt.Sprintf(" After rejecting a completed delivery, use subagent_retry with the current plan revision and attempt plus a concise correction to delegate a new child run, or call subagent_takeover for eligible child-owned assignments %s with their current plan revision and attempt to continue as the parent.", strings.Join(eligibleBlocked, ", "))
+			text += fmt.Sprintf(" Call subagent_takeover for eligible child-owned assignments %s with their current plan revision and attempt to continue as the parent. If you reject a completed result, use subagent_retry with the current plan revision and attempt plus a concise correction to delegate a new child run.", strings.Join(eligibleBlocked, ", "))
+		}
+		if len(repeatedRejected) > 0 {
+			text += fmt.Sprintf(" Rejected assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If choosing subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt.", strings.Join(repeatedRejected, ", "))
+		} else if len(eligibleRejected) > 0 {
+			text += fmt.Sprintf(" For eligible child-owned rejected assignments %s, use subagent_retry with a concise correction or subagent_takeover to continue as the parent.", strings.Join(eligibleRejected, ", "))
 		}
 		if len(readinessGuidance) > 0 {
 			text += " " + strings.Join(readinessGuidance, " ")
-		}
-		if len(rejected) > 0 {
-			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}
 		text += blockedHint
 		snapshot := a.Snapshot()
@@ -1107,7 +1109,7 @@ func (w *Work) completionTakeoverGuidance(ctx context.Context, parent string, no
 			}
 		case takeoverChildIneligible:
 			if node.Owner == "parent" {
-				guidance = append(guidance, fmt.Sprintf("Parent-owned assignment %s cannot be taken over or correction-retried; revise the plan with a fresh assignment ID.", node.ID))
+				guidance = append(guidance, fmt.Sprintf("Parent-owned assignment %s cannot be correction-retried or taken over; review or replan it with a fresh assignment ID.", node.ID))
 			} else {
 				guidance = append(guidance, fmt.Sprintf("Assignment %s is not a blocked or rejected child-owned assignment; review or replan it.", node.ID))
 			}
