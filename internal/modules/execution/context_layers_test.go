@@ -196,6 +196,39 @@ func TestDeriveTaskStatePreservesSupersededRejectionsWithoutSynthesizingThem(t *
 	}
 }
 
+func TestDeriveTaskStateIncludesAttemptsFromRejectedHistoryNodes(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		Revision: 5,
+		Nodes: []DelegationNode{{
+			ID: "repair-v2", TaskID: "task-repair", Objective: "Repair the parser", Deliverable: "Verified parser repair",
+			Owner: "child", State: "pending", Attempt: 1,
+		}},
+		RejectedHistory: []DelegationNode{{
+			ID: "repair-v1", TaskID: "task-repair", Objective: "Repair the parser", Deliverable: "Verified parser repair",
+			Owner: "child", State: "rejected", Attempt: 2, ChildID: "child-2", Rejected: "second delivery was inadequate",
+			History: []DelegationAttempt{
+				{Attempt: 1, Owner: "child", State: "rejected", ChildID: "child-1", Rejected: "first delivery was inadequate"},
+				{Attempt: 2, Owner: "child", State: "rejected", ChildID: "child-2", Rejected: "second delivery was inadequate"},
+			},
+		}},
+	}
+	work := WorkSnapshot{RunID: "root", Plan: plan, Revision: plan.Revision}
+	supervision := SupervisionProjection{Plan: plan}
+	task := DeriveTaskState(work, supervision, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 6)
+	if len(task.RejectedAttempts) != 2 || !strings.Contains(task.RejectedAttempts[0], "first delivery") || !strings.Contains(task.RejectedAttempts[1], "second delivery") {
+		t.Fatalf("rejected plan history omitted an earlier attempt or duplicated the current rejection: %+v", task.RejectedAttempts)
+	}
+	if len(task.History) != 2 || task.History[0].Attempt != 1 || task.History[1].Attempt != 2 {
+		t.Fatalf("task audit history omitted or duplicated rejected attempts: %+v", task.History)
+	}
+	for _, outcome := range append(slices.Clone(task.AcceptedOutcomes), task.ConfirmedDecisions...) {
+		if strings.Contains(outcome, "delivery") || strings.Contains(outcome, "repair-v1") {
+			t.Fatalf("rejected history entered accepted synthesis: %q", outcome)
+		}
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{

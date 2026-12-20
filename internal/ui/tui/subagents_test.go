@@ -139,9 +139,10 @@ func TestCorrectionRetryActionIsReadableInAgentsView(t *testing.T) {
 
 func TestNoProgressDiagnosticIsVisibleInAgentsView(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","state":"blocked","next_action":"review_or_replan"},"assignments":[],"no_progress":{"kind":"repeated_error","count":2,"threshold":2,"next_action":"inspect_current_supervision_and_change_strategy"}}`)
+	m.width, m.height = 160, 24
+	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","state":"blocked","next_action":"review_or_replan"},"assignments":[],"no_progress":{"kind":"repeated_error","count":2,"threshold":2,"next_action":"inspect_current_supervision_and_change_strategy","available_actions":["inspect_current_supervision_and_change_strategy","continue_parent_work"]}}`)
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "repeated error") || !strings.Contains(view, "inspect and change strategy") {
+	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "repeated error") || !strings.Contains(view, "inspect and change strategy") || !strings.Contains(view, "actions: inspect_current_supervision_and_change_strategy, continue_parent_work") {
 		t.Fatalf("no-progress recovery diagnostic missing from agents view:\n%s", view)
 	}
 }

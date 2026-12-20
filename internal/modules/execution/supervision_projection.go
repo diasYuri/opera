@@ -174,6 +174,9 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 		}
 		view.Assignments = append(view.Assignments, projectLegacyChild(child, now))
 	}
+	if view.NoProgress != nil {
+		view.NoProgress.AvailableActions = preferredNoProgressActions(noProgressActionsForAssignments(view.Assignments), view.NoProgress.NextAction)
+	}
 	return view, nil
 }
 

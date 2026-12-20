@@ -86,6 +86,61 @@ func TestSubagentListReplaysPersistedProgressRecoveryActions(t *testing.T) {
 	}
 }
 
+func TestSupervisionAndSubagentListShareNoProgressRecoveryActions(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir(), Guard: &Guard{}}
+	work.Service.Guard.SetDelegationMode("root", delegationPlanned)
+	plan := DelegationPlan{
+		Workspace: work.Service.Workspace, RootID: "root", ParentID: "root", Revision: 2, Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "integration", Owner: "parent", State: "running", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := work.recordDelegationNoProgress(ctx, "root", "repeated_error", "same error", 2, "change_strategy_or_continue_useful_work"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonical.NoProgress == nil || strings.Join(canonical.NoProgress.AvailableActions, ",") != "change_strategy_or_continue_useful_work,inspect_current_supervision,continue_useful_work,change_strategy,continue_parent_work" {
+		t.Fatalf("canonical no-progress recovery actions = %+v", canonical.NoProgress)
+	}
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed SupervisionSnapshot
+	for _, block := range response.Content {
+		var candidate SupervisionSnapshot
+		if json.Unmarshal([]byte(block.Text), &candidate) == nil && candidate.Plan != nil {
+			listed = candidate
+		}
+	}
+	if listed.NoProgress == nil || strings.Join(listed.NoProgress.AvailableActions, ",") != strings.Join(canonical.NoProgress.AvailableActions, ",") {
+		t.Fatalf("subagent_list no-progress projection diverged from canonical supervision: %+v", listed.NoProgress)
+	}
+	var details struct {
+		NoProgress NoProgressDiagnostic `json:"no_progress"`
+	}
+	if err := json.Unmarshal(response.Details, &details); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(details.NoProgress.AvailableActions, ",") != strings.Join(canonical.NoProgress.AvailableActions, ",") {
+		t.Fatalf("subagent_list details recovery actions diverged from canonical supervision: %+v", details.NoProgress)
+	}
+}
+
 func TestThreeRepeatedReviewsWithoutAdvancementProduceDiagnostic(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()

@@ -261,6 +261,18 @@ func deriveFromWorkAndSupervision(
 			Attempt:   int(rejected.Attempt),
 		})
 	}
+	recordRejectedHistory := func(node DelegationNode) {
+		for _, prior := range node.History {
+			if prior.State != "rejected" {
+				continue
+			}
+			rejected := node
+			rejected.Attempt = prior.Attempt
+			rejected.ChildID = prior.ChildID
+			rejected.Rejected = prior.Rejected
+			recordRejectedAttempt(rejected)
+		}
+	}
 
 	// 2. Process rejected history first: rejected attempts MUST NEVER enter
 	// ConfirmedDecisions or AcceptedOutcomes!
@@ -270,6 +282,7 @@ func deriveFromWorkAndSupervision(
 			if state.TaskID != "" && rej.TaskID != "" && rej.TaskID != state.TaskID {
 				continue
 			}
+			recordRejectedHistory(rej)
 			rejectedForTask++
 			recordRejectedAttempt(rej)
 		}
@@ -286,16 +299,7 @@ func deriveFromWorkAndSupervision(
 			if state.TaskID == "" && node.TaskID != "" {
 				state.TaskID = node.TaskID
 			}
-			for _, prior := range node.History {
-				if prior.State != "rejected" {
-					continue
-				}
-				rejected := node
-				rejected.Attempt = prior.Attempt
-				rejected.ChildID = prior.ChildID
-				rejected.Rejected = prior.Rejected
-				recordRejectedAttempt(rejected)
-			}
+			recordRejectedHistory(node)
 			if deliv := strings.TrimSpace(contextdata.RedactText(node.Deliverable)); deliv != "" {
 				state.AcceptanceCriteria = appendUniqueExecString(state.AcceptanceCriteria, truncateExecRunes(deliv, maxObjectiveRunes))
 			}
