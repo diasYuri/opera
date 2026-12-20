@@ -97,7 +97,7 @@ func (w *Work) validateCloseChild(ctx context.Context, parent string, node Deleg
 		}
 		return fmt.Errorf("load assignment child before abandonment: %w", err)
 	}
-	if child.ParentID != parent || child.attempt != node.Attempt {
+	if child.ID != node.ChildID || child.ParentID != parent {
 		return ErrDelegationPlanConflict
 	}
 	if child.Outcome.State == "in_doubt" || child.Outcome.ExitCode == 4 {

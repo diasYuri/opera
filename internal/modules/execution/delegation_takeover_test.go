@@ -413,6 +413,38 @@ func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	}
 }
 
+func TestCloseSettledOptionalChildUsesLogicalAttemptAfterLeaseReclaim(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "blocked", "failed", nil)
+	plan.Nodes[0].Optional = true
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	child, err := work.child(ctx, plan.Nodes[0].ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.attempt = 2
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	reason := "The settled optional assignment is no longer needed."
+	if _, err := work.CloseDelegationNode(ctx, "root", "repair", plan.Revision, 2, reason); err == nil || !strings.Contains(err.Error(), "current attempt is 1") {
+		t.Fatalf("close with reclaimed lease count did not report logical attempt 1: %v", err)
+	}
+	closed, err := work.CloseDelegationNode(ctx, "root", "repair", plan.Revision, 1, reason)
+	if err != nil {
+		t.Fatalf("close with logical attempt 1 failed after lease reclaim: %v", err)
+	}
+	if node := closed.Nodes[0]; node.State != "abandoned" || node.Attempt != 1 || node.ChildID != child.ID {
+		t.Fatalf("close changed logical attempt or child identity: %+v", node)
+	}
+	replayed, err := work.CloseDelegationNode(ctx, "root", "repair", plan.Revision, 1, reason)
+	if err != nil || replayed.Revision != closed.Revision || replayed.Nodes[0].ChildID != child.ID {
+		t.Fatalf("identical logical close replay failed: plan=%+v err=%v", replayed, err)
+	}
+}
+
 func takeoverFixture(t *testing.T, state, outcomeState string, operations []agent.OperationRecord) (*Work, *delegationMemoryRecords, DelegationPlan) {
 	t.Helper()
 	ctx := context.Background()
