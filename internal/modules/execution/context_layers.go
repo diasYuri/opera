@@ -774,14 +774,40 @@ func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry) 
 		matchedPending[pendingIndex] = true
 		matchedUnique[incomingIndex] = true
 	}
-	lastMatchedIncoming := -1
-	for i, matched := range matchedUnique {
-		if matched {
-			lastMatchedIncoming = i
+	ambiguousLegacy := make(map[int]struct{})
+	for legacyIndex := range legacyMatches {
+		if legacyMatchCounts[legacyIndex] > 1 {
+			ambiguousLegacy[legacyIndex] = struct{}{}
 		}
 	}
+	historyAtCap := len(history) >= maxTaskHistoryItems
+	retainedAfter := func(uniqueIndex int) int {
+		count := 0
+		for i := uniqueIndex + 1; i < len(unique); i++ {
+			if matchedUnique[i] {
+				count++
+			}
+		}
+		for legacyIndex := range ambiguousLegacy {
+			legacy := history[legacyIndex]
+			legacyReason := strings.TrimSpace(legacy.Reason)
+			for i := uniqueIndex + 1; i < len(unique); i++ {
+				entry := unique[i]
+				if entry.NodeID == "" || entry.Status != "rejected" || entry.TaskID != legacy.TaskID || entry.Attempt != legacy.Attempt {
+					continue
+				}
+				incomingReason := strings.TrimSpace(entry.Reason)
+				if legacyReason != "" && incomingReason != "" && legacyReason != incomingReason {
+					continue
+				}
+				count++
+				break
+			}
+		}
+		return count
+	}
 	for i, entry := range pending {
-		if matchedPending[i] || pendingUniqueIndices[i] < lastMatchedIncoming {
+		if matchedPending[i] || (historyAtCap && retainedAfter(pendingUniqueIndices[i]) >= maxTaskHistoryItems) {
 			continue
 		}
 		history = appendClosedTaskHistory(history, entry)
