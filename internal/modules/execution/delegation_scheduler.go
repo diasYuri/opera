@@ -239,105 +239,119 @@ func validateQueuedDelegationIdentity(child Child, parent string, node Delegatio
 	if child.ID != id || child.ParentID != parent || child.Request.ParentID != parent || child.Name != node.Objective || child.TaskID != node.TaskID {
 		return errors.New("queued child admission conflicts with the delegation assignment identity")
 	}
-	assignment := delegationAssignmentSection(child.Request.Prompt)
-	for _, section := range []struct {
-		label       string
-		value       string
-		legacyLimit int
-	}{
-		{label: "Assignment", value: node.ID},
-		{label: "Objective", value: node.Objective, legacyLimit: 2048},
-		{label: "Acceptance criteria", value: node.Deliverable, legacyLimit: 2048},
-	} {
-		if !delegationPromptFieldMatches(assignment, section.label, section.value, section.legacyLimit) {
-			return errors.New("queued child admission conflicts with the delegation assignment identity")
-		}
-	}
-	if len(node.ReadScope) > 0 && !delegationPromptFieldMatches(assignment, "Declared read scope", strings.Join(node.ReadScope, ", "), 1024) {
-		return errors.New("queued child admission conflicts with the delegation assignment scope")
-	}
-	if len(node.WriteScope) > 0 && !delegationPromptFieldMatches(assignment, "Declared write scope", strings.Join(node.WriteScope, ", "), 1024) {
-		return errors.New("queued child admission conflicts with the delegation assignment scope")
-	}
-	if len(node.ReadScope) == 0 && delegationPromptHasField(assignment, "Declared read scope") ||
-		len(node.WriteScope) == 0 && delegationPromptHasField(assignment, "Declared write scope") {
-		return errors.New("queued child admission conflicts with the delegation assignment scope")
-	}
-	if len(node.ReadScope)+len(node.WriteScope) == 0 {
-		if !delegationPromptFieldMatches(assignment, "Declared scope", "unknown; do not assume parallel safety", 0) {
-			return errors.New("queued child admission conflicts with the delegation assignment scope")
-		}
-	} else if delegationPromptHasField(assignment, "Declared scope") {
-		return errors.New("queued child admission conflicts with the delegation assignment scope")
+	if !delegationAssignmentMatches(child.Request.Prompt, node) {
+		return errors.New("queued child admission conflicts with the delegation assignment identity or scope")
 	}
 	return nil
 }
 
-func delegationAssignmentSection(prompt string) string {
-	end := len(prompt)
-	for _, label := range []string{"Available tools:", "Authority:", "Evidence handling:", "Accepted dependency evidence ", "Delivery:"} {
-		if index := strings.Index(prompt, "\n"+label); index >= 0 && index < end {
-			end = index + 1
+func delegationAssignmentMatches(prompt string, node DelegationNode) bool {
+	type field struct {
+		label            string
+		value            string
+		legacyLimit      int
+		allowLeadingText bool
+	}
+	fields := []field{
+		{label: "Assignment", value: node.ID},
+		{label: "Objective", value: node.Objective, legacyLimit: 2048, allowLeadingText: true},
+		{label: "Acceptance criteria", value: node.Deliverable, legacyLimit: 2048},
+	}
+	if len(node.ReadScope) > 0 {
+		fields = append(fields, field{label: "Declared read scope", value: strings.Join(node.ReadScope, ", "), legacyLimit: 1024})
+	}
+	if len(node.WriteScope) > 0 {
+		fields = append(fields, field{label: "Declared write scope", value: strings.Join(node.WriteScope, ", "), legacyLimit: 1024})
+	}
+	if len(node.ReadScope)+len(node.WriteScope) == 0 {
+		fields = append(fields, field{label: "Declared scope", value: "unknown; do not assume parallel safety"})
+	}
+	cursor := 0
+	for _, field := range fields {
+		next, found := delegationPromptFieldEnd(prompt, cursor, field.label, field.value, field.legacyLimit, field.allowLeadingText)
+		if !found {
+			return false
+		}
+		cursor = next
+	}
+	for _, label := range []string{"Declared read scope", "Declared write scope", "Declared scope"} {
+		if strings.HasPrefix(prompt[cursor:], label+": ") {
+			return false
 		}
 	}
-	return prompt[:end]
+	return true
 }
 
-func delegationPromptFieldMatches(prompt, label, value string, legacyLimit int) bool {
-	expected := strings.TrimSpace(value)
-	expectedValues := []string{expected}
-	switch label {
-	case "Assignment", "Objective", "Acceptance criteria":
-		expected = strings.TrimSpace(sanitizeBoardText(value))
-		expectedValues = []string{expected}
-	case "Declared read scope", "Declared write scope":
-		legacySanitized := strings.TrimSpace(sanitizeBoardText(value))
-		if legacySanitized != expected {
-			expectedValues = append(expectedValues, legacySanitized)
+func delegationPromptFieldEnd(prompt string, from int, label, value string, legacyLimit int, allowLeadingText bool) (int, bool) {
+	marker := label + ": "
+	if !allowLeadingText {
+		if !strings.HasPrefix(prompt[from:], marker) {
+			return 0, false
 		}
+		valueStart := from + len(marker)
+		for _, candidate := range delegationPromptFieldCandidates(label, value, legacyLimit) {
+			if strings.HasPrefix(prompt[valueStart:], candidate+"\n") {
+				return valueStart + len(candidate) + 1, true
+			}
+		}
+		return 0, false
 	}
-	for _, candidate := range expectedValues {
-		if delegationPromptHasValue(prompt, label, candidate) {
-			return true
+	for search := from; search < len(prompt); {
+		relative := strings.Index(prompt[search:], marker)
+		if relative < 0 {
+			return 0, false
 		}
-		if legacyLimit <= 0 || len(candidate) <= legacyLimit {
-			continue
+		start := search + relative
+		if start == 0 || prompt[start-1] == '\n' {
+			if delegationHasSectionHeader(prompt, from, start) {
+				return 0, false
+			}
+			valueStart := start + len(marker)
+			for _, candidate := range delegationPromptFieldCandidates(label, value, legacyLimit) {
+				if strings.HasPrefix(prompt[valueStart:], candidate+"\n") {
+					return valueStart + len(candidate) + 1, true
+				}
+			}
 		}
-		clipped := candidate[:legacyLimit]
-		for len(clipped) > 0 && !utf8.ValidString(clipped) {
-			clipped = clipped[:len(clipped)-1]
-		}
-		if delegationPromptHasValue(prompt, label, clipped) {
+		search = start + len(marker)
+	}
+	return 0, false
+}
+
+func delegationHasSectionHeader(prompt string, start, end int) bool {
+	for _, label := range []string{"Available tools:", "Authority:", "Evidence handling:", "Accepted dependency evidence ", "Delivery:"} {
+		if index := strings.Index(prompt[start:end], "\n"+label); index >= 0 {
 			return true
 		}
 	}
 	return false
 }
 
-func delegationPromptHasField(prompt, label string) bool {
-	_, found := delegationPromptFieldStart(prompt, label)
-	return found
-}
-
-func delegationPromptHasValue(prompt, label, expected string) bool {
-	start, found := delegationPromptFieldStart(prompt, label)
-	return found && strings.HasPrefix(prompt[start:], expected+"\n")
-}
-
-func delegationPromptFieldStart(prompt, label string) (int, bool) {
-	marker := label + ": "
-	for from := 0; from < len(prompt); {
-		relative := strings.Index(prompt[from:], marker)
-		if relative < 0 {
-			return 0, false
+func delegationPromptFieldCandidates(label, value string, legacyLimit int) []string {
+	expected := strings.TrimSpace(value)
+	candidates := []string{expected}
+	switch label {
+	case "Assignment", "Objective", "Acceptance criteria":
+		candidates = []string{strings.TrimSpace(sanitizeBoardText(value))}
+	case "Declared read scope", "Declared write scope":
+		legacySanitized := strings.TrimSpace(sanitizeBoardText(value))
+		if legacySanitized != expected {
+			candidates = append(candidates, legacySanitized)
 		}
-		start := from + relative
-		if start == 0 || prompt[start-1] == '\n' {
-			return start + len(marker), true
-		}
-		from = start + len(marker)
 	}
-	return 0, false
+	if legacyLimit > 0 {
+		for _, candidate := range append([]string(nil), candidates...) {
+			if len(candidate) <= legacyLimit {
+				continue
+			}
+			clipped := candidate[:legacyLimit]
+			for len(clipped) > 0 && !utf8.ValidString(clipped) {
+				clipped = clipped[:len(clipped)-1]
+			}
+			candidates = append(candidates, clipped)
+		}
+	}
+	return candidates
 }
 
 func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent string, child Child, node DelegationNode, prompt string) error {

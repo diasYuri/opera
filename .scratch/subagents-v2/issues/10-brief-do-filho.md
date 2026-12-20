@@ -14,4 +14,4 @@ Spec: [Supervisão e recuperação de subagentes](../spec.md)
 
 > A identidade da sessão de execução do Opera e o vínculo das aprovações ao run foram verificados. O isolamento de páginas e cookies por agente e o ciclo de vida das sessões de navegador permanecem pendentes no ADR 015. O ID da sessão de execução do Opera, por si só, é insuficiente para verificar o isolamento do navegador.
 
-Referência: [docs/adr/015-browser-session-ownership.md](../../docs/adr/015-browser-session-ownership.md)
+Referência: [docs/adr/015-browser-session-ownership.md](../../../docs/adr/015-browser-session-ownership.md)
