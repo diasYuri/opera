@@ -64,6 +64,22 @@ func (w *Work) GetDelegationPlan(ctx context.Context, parent string) (Delegation
 	return plan, nil
 }
 
+func (w *Work) skillActivationPrompt(ctx context.Context, parent, childID string) (string, error) {
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, node := range plan.Nodes {
+		if node.Owner == "child" && node.ChildID == childID {
+			return node.Objective + "\n" + node.Deliverable, nil
+		}
+	}
+	return "", nil
+}
+
 // SubmitDelegationPlan validates the entire proposal, commits one revision by
 // CAS, and only then dispatches ready assignments. Invalid batches never leave
 // partially admitted children.

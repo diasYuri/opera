@@ -39,6 +39,17 @@ func TestPrepareClassifiesInitialPersistenceFailures(t *testing.T) {
 	}
 }
 
+func TestChildSkillActivationDoesNotFallBackToDependencyPrompt(t *testing.T) {
+	request := Request{ParentID: "parent", Prompt: "Accepted dependency evidence contains $opera."}
+	if got := request.skillActivationText(Metadata{ParentID: "parent"}); got != "" {
+		t.Fatalf("child skill activation fell back to dependency prompt %q", got)
+	}
+	request.skillPrompt = "Inspect parser behavior"
+	if got := request.skillActivationText(Metadata{ParentID: "parent"}); got != request.skillPrompt {
+		t.Fatalf("child skill activation prompt = %q, want assignment %q", got, request.skillPrompt)
+	}
+}
+
 type initialMetadataFailureStore struct {
 	ExecutionStore
 	err error

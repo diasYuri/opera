@@ -53,6 +53,22 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 				}
 			}
 		}
+		if metadata.SkillPrompt == "" {
+			if request.skillPrompt != "" {
+				metadata.SkillPrompt = request.skillPrompt
+			} else if metadata.ParentID != "" && s.Work != nil {
+				assignmentPrompt, err := s.Work.skillActivationPrompt(ctx, metadata.ParentID, id)
+				if err != nil {
+					return agent.Snapshot{}, metadata, false, fmt.Errorf("load child assignment for skill activation: %w", err)
+				}
+				metadata.SkillPrompt = assignmentPrompt
+			}
+			if metadata.SkillPrompt != "" {
+				if err := s.saveMetadata(ctx, id, metadata); err != nil {
+					return agent.Snapshot{}, metadata, false, fmt.Errorf("persist child skill activation prompt: %w", err)
+				}
+			}
+		}
 		state, err := s.Store.Load(ctx, id)
 		if errors.Is(err, agent.ErrStateNotFound) {
 			return agent.NewSnapshot(id, agent.AgentSnapshot{RunID: id}), metadata, true, nil
@@ -84,7 +100,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 	}
 	skillActivations := []string(nil)
 	if s.Skills != nil {
-		skillActivations = s.Skills.ExplicitNames(id, request.skillActivationText())
+		skillActivations = s.Skills.ExplicitNames(id, request.skillActivationText(Metadata{}))
 	}
 	mode, err := ResolveRuntimeMode(request.RuntimeMode)
 	if err != nil {
@@ -94,7 +110,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 	if err != nil {
 		return agent.Snapshot{}, Metadata{}, false, err
 	}
-	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
+	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, SkillPrompt: request.skillPrompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
 	if metadata.SessionID == "" {
 		metadata.SessionID = id
 	}
