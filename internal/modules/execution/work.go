@@ -522,7 +522,11 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 func (w *Work) Recover(ctx context.Context, parent string) error {
 	children, err := w.Children(ctx, parent)
 	if err != nil {
-		return err
+		return recoveryPersistenceError("list child assignments before recovery", err)
+	}
+	superseded, err := w.supersededDelegationChildren(ctx, parent)
+	if err != nil {
+		return recoveryPersistenceError("load active delegation assignments before recovery", err)
 	}
 	for _, child := range children {
 		if child.Depth > w.MaxDepth {
@@ -533,7 +537,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 		}
 		pending, err := w.pendingChildOperation(ctx, child.ID)
 		if err != nil {
-			return fmt.Errorf("inspect child operation before dispatch recovery: %w", err)
+			return recoveryPersistenceError("inspect child operation before dispatch recovery", err)
 		}
 		if pending {
 			if child.Status == ChildRunning {
@@ -591,7 +595,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 	}
 	children, err = w.Children(ctx, parent)
 	if err != nil {
-		return err
+		return recoveryPersistenceError("reload child assignments during recovery", err)
 	}
 	for _, child := range children {
 		if child.Depth > w.MaxDepth {
@@ -600,7 +604,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 		if child.Status != ChildRunning {
 			pending, err := w.pendingChildOperation(ctx, child.ID)
 			if err != nil {
-				return fmt.Errorf("inspect child operation before recovery: %w", err)
+				return recoveryPersistenceError("inspect child operation before recovery", err)
 			}
 			if pending {
 				return w.pendingChildRecoveryResult(ctx, child)
@@ -608,6 +612,9 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 		}
 		if child.Outcome.ExitCode == 4 {
 			return agent.ErrOperationInDoubt
+		}
+		if _, archived := superseded[child.ID]; archived {
+			continue
 		}
 		if child.ExplicitCancel || child.Status == ChildCompleted || child.Status == ChildWaitingApproval || child.Status == ChildFailed || child.Status == ChildCanceled {
 			continue
