@@ -598,10 +598,12 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 		}
 	}
 	for _, assignment := range assignments {
+		if !assignment.Archived && assignment.State == "review" && (assignment.DeliveryState == "invalid" || assignment.DeliveryState == "refused") {
+			return "review", assignment.NextAction
+		}
+	}
+	for _, assignment := range assignments {
 		if !assignment.Archived && assignment.State == "review" {
-			if assignment.DeliveryState == "invalid" {
-				return "review", assignment.NextAction
-			}
 			return "review", "inspect_evidence_and_review"
 		}
 	}
