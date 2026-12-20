@@ -916,26 +916,19 @@ func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map
 		if fullCounts[summary] > 1 {
 			continue
 		}
-		suffixCount := 0
-		var suffixKey rejectedEntryKey
-		bareCount := 0
-		var bareKey rejectedEntryKey
+		matchCount := 0
+		var matchKey rejectedEntryKey
 		for key, meta := range entrySummaries {
 			if !meta.hasSuperseded {
 				continue
 			}
-			if matchesSupersededSummarySuffix(summary, meta.base) {
-				suffixCount++
-				suffixKey = key
-			} else if summary == meta.base {
-				bareCount++
-				bareKey = key
+			if matchesSupersededSummarySuffix(summary, meta.base) || summary == meta.base {
+				matchCount++
+				matchKey = key
 			}
 		}
-		if suffixCount == 1 {
-			mark(suffixKey)
-		} else if suffixCount == 0 && bareCount == 1 {
-			mark(bareKey)
+		if matchCount == 1 {
+			mark(matchKey)
 		}
 	}
 	return resolved

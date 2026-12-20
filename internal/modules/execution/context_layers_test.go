@@ -1048,40 +1048,68 @@ func TestDeriveTaskStateLegacyUpgradeMatchesFirstArchivalSupersededBy(t *testing
 	}
 }
 
-func TestDeriveTaskStateLegacyUpgradePrefersSupersededSuffixOverBareFallback(t *testing.T) {
-	firstPlan := &DelegationPlan{
-		Decision: "delegate",
-		RejectedHistory: []DelegationNode{
-			{
+func TestDeriveTaskStateLegacyUpgradeNeverSuppressesAmbiguousSuffixAndBareCollision(t *testing.T) {
+	cases := []struct {
+		name     string
+		evicted  DelegationNode
+		archived DelegationNode
+		added    DelegationNode
+		wantTail string
+	}{
+		{
+			name: "suffix_updated_then_literal_marker_added",
+			evicted: DelegationNode{
 				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
 				Attempt: 1, Rejected: "needs evidence", SupersededBy: "draft",
 			},
+			archived: DelegationNode{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence", SupersededBy: "notes",
+			},
+			added: DelegationNode{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence [archived; superseded by draft]", SupersededBy: "later",
+			},
+			wantTail: "needs evidence [archived; superseded by draft]",
+		},
+		{
+			name: "literal_marker_archived_then_suffix_candidate_added",
+			evicted: DelegationNode{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence [archived; superseded by draft]",
+			},
+			archived: DelegationNode{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence [archived; superseded by draft]", SupersededBy: "later",
+			},
+			added: DelegationNode{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence", SupersededBy: "notes",
+			},
+			wantTail: "needs evidence",
 		},
 	}
-	for i := 1; i <= 10; i++ {
-		id := fmt.Sprintf("node-%02d", i)
-		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, DelegationNode{
-			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			firstPlan := &DelegationPlan{Decision: "delegate", RejectedHistory: []DelegationNode{tc.evicted}}
+			for i := 1; i <= 10; i++ {
+				id := fmt.Sprintf("node-%02d", i)
+				firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, DelegationNode{
+					ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+				})
+			}
+			legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+			legacy.ObservedRejectedHistory = nil
+			secondPlan := &DelegationPlan{Decision: "delegate", RejectedHistory: append([]DelegationNode{tc.archived}, firstPlan.RejectedHistory[1:]...)}
+			secondPlan.RejectedHistory = append(secondPlan.RejectedHistory, tc.added)
+			got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+			if len(got.History) != 10 {
+				t.Fatalf("expected capped history of 10, got %+v", got.History)
+			}
+			if got.History[9].Reason != tc.wantTail {
+				t.Fatalf("expected new rejection %q preserved at tail, got %+v", tc.wantTail, got.History)
+			}
 		})
-	}
-	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
-	legacy.ObservedRejectedHistory = nil
-	updated := append([]DelegationNode{}, firstPlan.RejectedHistory...)
-	updated[0].SupersededBy = "notes"
-	updated = append(updated, DelegationNode{
-		ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
-		Attempt: 1, Rejected: "needs evidence [archived; superseded by draft]", SupersededBy: "later",
-	})
-	secondPlan := &DelegationPlan{Decision: "delegate", RejectedHistory: updated}
-	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
-	if len(got.History) != 10 {
-		t.Fatalf("expected capped history of 10, got %+v", got.History)
-	}
-	if got.History[0].NodeID != "node-02" {
-		t.Fatalf("expected node-02 retained at head, got %+v", got.History)
-	}
-	if !strings.Contains(got.History[9].Reason, "superseded by draft") {
-		t.Fatalf("expected new literal-marker rejection at tail, got %+v", got.History)
 	}
 }
 
