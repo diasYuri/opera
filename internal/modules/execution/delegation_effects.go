@@ -24,7 +24,9 @@ type effectWaiter struct {
 type effectPathIdentity struct {
 	info              os.FileInfo
 	targetInfo        os.FileInfo
-	fullPath          string
+	deepestInfo       os.FileInfo
+	deepestPath       string
+	deepestSuffix     string
 	suffix            string
 	hasOpaqueAncestor bool
 	deepest           bool
@@ -82,6 +84,9 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 	suffix := "."
 	deepestFound := false
 	opaqueAncestor := false
+	var deepestInfo os.FileInfo
+	var deepestPath string
+	var deepestSuffix string
 	var identities []effectPathIdentity
 	for {
 		if info, err := os.Stat(current); err == nil {
@@ -91,10 +96,14 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 					opaqueAncestor = true
 				}
 			}
+			if !deepestFound {
+				deepestInfo = info
+				deepestPath = current
+				deepestSuffix = filepath.ToSlash(suffix)
+			}
 			identities = append(identities, effectPathIdentity{
 				info:              info,
 				targetInfo:        targetInfo,
-				fullPath:          target,
 				suffix:            filepath.ToSlash(suffix),
 				hasOpaqueAncestor: opaqueAncestor,
 				deepest:           !deepestFound,
@@ -120,6 +129,11 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 		for i := range identities {
 			identities[i].hasOpaqueAncestor = true
 		}
+	}
+	for i := range identities {
+		identities[i].deepestInfo = deepestInfo
+		identities[i].deepestPath = deepestPath
+		identities[i].deepestSuffix = deepestSuffix
 	}
 	return identities
 }
@@ -241,23 +255,67 @@ func effectRequestsConflict(left, right *effectWaiter) bool {
 			if bothMissingAtDeepestAncestor {
 				return true
 			}
-			if a.deepest && a.targetMissing && left.write && sameFileAfterCreation(a.fullPath, b.targetInfo) {
-				return true
+			if a.targetMissing && left.write {
+				if _, matched := createdPrefixRemainder(a.deepestPath, a.deepestSuffix, b.targetInfo); matched {
+					return true
+				}
+				if b.targetMissing {
+					remaining, matched := createdPrefixRemainder(a.deepestPath, a.deepestSuffix, b.deepestInfo)
+					if matched && effectSuffixesOverlap(remaining, b.deepestSuffix) {
+						return true
+					}
+				}
 			}
-			if b.deepest && b.targetMissing && right.write && sameFileAfterCreation(b.fullPath, a.targetInfo) {
-				return true
+			if b.targetMissing && right.write {
+				if _, matched := createdPrefixRemainder(b.deepestPath, b.deepestSuffix, a.targetInfo); matched {
+					return true
+				}
+				if a.targetMissing {
+					remaining, matched := createdPrefixRemainder(b.deepestPath, b.deepestSuffix, a.deepestInfo)
+					if matched && effectSuffixesOverlap(remaining, a.deepestSuffix) {
+						return true
+					}
+				}
 			}
 		}
 	}
 	return false
 }
 
-func sameFileAfterCreation(path string, target os.FileInfo) bool {
+func createdPrefixRemainder(ancestorPath, suffix string, target os.FileInfo) (string, bool) {
 	if target == nil {
-		return false
+		return "", false
 	}
-	info, err := os.Stat(path)
-	return err == nil && os.SameFile(info, target)
+	components := strings.FieldsFunc(filepath.FromSlash(suffix), func(r rune) bool {
+		return r == rune(filepath.Separator) || filepath.Separator == '\\' && r == '/'
+	})
+	current := ancestorPath
+	for i, component := range components {
+		if component == "" || component == "." {
+			continue
+		}
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", false
+		}
+		if os.SameFile(info, target) {
+			if i+1 == len(components) {
+				return ".", true
+			}
+			return filepath.ToSlash(filepath.Join(components[i+1:]...)), true
+		}
+	}
+	return "", false
+}
+
+func effectSuffixesOverlap(left, right string) bool {
+	if scopesOverlap(left, right) {
+		return true
+	}
+	left = filepath.ToSlash(filepath.Clean(filepath.FromSlash(left)))
+	right = filepath.ToSlash(filepath.Clean(filepath.FromSlash(right)))
+	return strings.EqualFold(left, right)
 }
 
 func (g *Guard) acquireToolEffect(ctx context.Context, request tools.ToolRequest) (func(), error) {
