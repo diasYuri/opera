@@ -61,7 +61,7 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "7f04f7136d22b27cad56e82e3e7594d6355566dacdb286cfc53adcf0eee57c10" {
+			if got := r.Extensions.ToolGeneration(); got != "47d8f6ed4ed0aeacd2cb11f079d89c9798b8a3b121b7632cf4607d2564236bfd" {
 				t.Errorf("default tool generation = %s", got)
 			}
 			if got := r.Extensions.PreTakeoverGeneration(); got != "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456" {
@@ -81,6 +81,11 @@ func TestDefaultCompositionContracts(t *testing.T) {
 				{name: "pre-close", removed: map[string]bool{"subagent_close": true}, wantHash: "d8a88199a82ec13ae82153314b1213939ad98b724715c2a75279fb652d8e0f9a"},
 			} {
 				priorTools := slices.DeleteFunc(slices.Clone(currentTools), func(tool tools.ToolDescriptor) bool { return historical.removed[tool.Name] })
+				for i := range priorTools {
+					if priorTools[i].Name == "subagent_plan" {
+						priorTools[i].InputSchema = json.RawMessage(historicalSubagentPlanSchema)
+					}
+				}
 				for name := range historical.removed {
 					if slices.ContainsFunc(priorTools, func(tool tools.ToolDescriptor) bool { return tool.Name == name }) {
 						t.Fatalf("%s registry still contains %s", historical.name, name)

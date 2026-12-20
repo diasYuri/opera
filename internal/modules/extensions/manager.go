@@ -55,24 +55,25 @@ func preOptionalSubagentPlanDescriptors(descriptors []tools.ToolDescriptor) []to
 }
 
 type Manager struct {
-	safePoint         func(context.Context, string, func() error) error
-	PreDelegationView func(context.Context, string, string) bool
-	PreTakeoverView   func(context.Context, string, string) bool
-	PreRetryView      func(context.Context, string, string) bool
-	PreCloseView      func(context.Context, string, string) bool
-	LegacyContextView func(context.Context, string, string) bool
-	IsChildRun        func(context.Context, string) bool
-	Host              *extensionhost.Host
-	Registry          *tools.Registry
-	WASM              wasm.Manager
-	Memory            *memoryext.Extension
-	Settings          Settings
-	Config            config.Resolved
-	Secret            SecretLookup
-	DiscoveryError    string
-	Offline           bool
-	mu                sync.Mutex
-	grants            map[string]map[wasm.Capability]bool
+	safePoint           func(context.Context, string, func() error) error
+	PreDelegationView   func(context.Context, string, string) bool
+	PreTakeoverView     func(context.Context, string, string) bool
+	PreOptionalPlanView func(context.Context, string, string) bool
+	PreRetryView        func(context.Context, string, string) bool
+	PreCloseView        func(context.Context, string, string) bool
+	LegacyContextView   func(context.Context, string, string) bool
+	IsChildRun          func(context.Context, string) bool
+	Host                *extensionhost.Host
+	Registry            *tools.Registry
+	WASM                wasm.Manager
+	Memory              *memoryext.Extension
+	Settings            Settings
+	Config              config.Resolved
+	Secret              SecretLookup
+	DiscoveryError      string
+	Offline             bool
+	mu                  sync.Mutex
+	grants              map[string]map[wasm.Capability]bool
 }
 
 func New(ctx context.Context, cfg config.Resolved, registry *tools.Registry, secret SecretLookup, offline bool) (*Manager, error) {
@@ -343,6 +344,12 @@ func (m *Manager) PreCloseGeneration() string {
 	return m.preCloseLocked(m.Registry.List())
 }
 
+func (m *Manager) PreOptionalPlanGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preOptionalPlanLocked(m.Registry.List())
+}
+
 func (m *Manager) PreRetryGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -370,6 +377,17 @@ func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
 		return ""
 	}
 	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
+}
+
+func (m *Manager) preOptionalPlanLocked(descriptors []tools.ToolDescriptor) string {
+	if m.PreOptionalPlanView == nil || !slices.ContainsFunc(descriptors, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_close" }) {
+		return ""
+	}
+	historical := m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(descriptors))
+	if historical == m.toolGenerationLocked(descriptors) {
+		return ""
+	}
+	return historical
 }
 
 func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
@@ -622,6 +640,7 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	generation := m.toolGenerationLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
 	preTakeover := m.preTakeoverLocked(descriptors)
+	preOptionalPlan := m.preOptionalPlanLocked(descriptors)
 	preRetry := m.preRetryLocked(descriptors)
 	preClose := m.preCloseLocked(descriptors)
 	preDelegation := m.preDelegationLocked(descriptors)
@@ -629,6 +648,7 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
 	preTakeoverView := m.PreTakeoverView
+	preOptionalPlanView := m.PreOptionalPlanView
 	preRetryView := m.PreRetryView
 	preCloseView := m.PreCloseView
 	preDelegationView := m.PreDelegationView
@@ -636,7 +656,10 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 
 	historicalPlanSchema := false
 	if identity.RunID != "" {
-		if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
+		if preOptionalPlan != "" && preOptionalPlanView != nil && preOptionalPlanView(ctx, identity.RunID, preOptionalPlan) {
+			generation = preOptionalPlan
+			historicalPlanSchema = true
+		} else if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
 			generation = preContextRead
 			historicalPlanSchema = true
 		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {

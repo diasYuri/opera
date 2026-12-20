@@ -576,6 +576,59 @@ func TestPreCloseCheckpointResumesApprovedWriteAndDelegationTools(t *testing.T) 
 	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
 }
 
+func TestPreOptionalPlanWithCloseCheckpointResumesApprovedWrite(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"pre-optional-close.txt","content":"approved"}`))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-pre-optional-close")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_close"); !ok {
+		t.Fatal("pre-optional composition omitted subagent_close")
+	}
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write approved pre-optional file"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial pre-optional execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	assertHistoricalSubagentPlanSchema(t, firstProvider.Requests())
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumedRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: first.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resumedRuntime.Close(context.Background()) })
+	result, err := resumedRuntime.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("pre-optional close resume result=%+v err=%v", result, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "pre-optional-close.txt"))
+	if err != nil || string(data) != "approved" {
+		t.Fatalf("approved write_file did not execute after pre-optional close resume: %q %v", data, err)
+	}
+	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"}, nil)
+	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
+}
+
 func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -673,7 +726,7 @@ func TestHistoricalDelegationCheckpointRejectsUnrelatedToolMismatch(t *testing.T
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
 		DisabledToolPacks: []string{"work"},
-		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-missing-task-list", "subagent_close", "task_list")},
+		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-missing-task-list", "task_list")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{oldProvider}, nil
 		},
