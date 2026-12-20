@@ -457,7 +457,7 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		if current.Outcome.ExitCode == 4 {
 			return agent.ErrOperationInDoubt
 		}
-		if current.Status == ChildCanceled && current.ExplicitCancel {
+		if current.Status == ChildCanceled && current.ExplicitCancel && (waitErr == nil || errors.Is(waitErr, context.Canceled)) {
 			continue
 		}
 		if waitErr != nil {
