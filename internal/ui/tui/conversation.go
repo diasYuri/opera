@@ -446,6 +446,10 @@ func (m *model) setConversationActivity(event *execution.Event, text string, kin
 	if runID == "" && m.run.stream != nil {
 		runID = m.run.stream.RunID()
 	}
+	activity := m.conversation.activity
+	if toolIdentity != "" && activity.toolIdentity == toolIdentity && activity.ownerRunID == runID {
+		sequence = max(sequence, activity.ownerSequence)
+	}
 	m.conversation.activity = conversationActivity{
 		text: text, kind: kind, ownerRunID: runID, ownerSequence: sequence, toolIdentity: toolIdentity,
 	}

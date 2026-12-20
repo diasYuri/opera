@@ -124,6 +124,39 @@ func TestDelayedCompletionUpdatesActivityWhenOnlyCheckpointWasNewer(t *testing.T
 	}
 }
 
+func TestSameToolCompletionPreservesNewerActivitySequence(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("run-a")
+	deliver := func(sequence uint64, kind, data string) {
+		t.Helper()
+		event := execution.Event{RunID: "run-a", Sequence: sequence, Type: kind, Data: []byte(data)}
+		next, _ := m.Update(runUpdateMsg{
+			runIdentity: m.run.identity(),
+			open:        true,
+			update:      execution.Update{Event: &event},
+		})
+		m = next.(model)
+	}
+	deliver(1, "tool_started", `{"tool_call":{"id":"edit-call","name":"edit"}}`)
+	deliver(2, "tool_started", `{"tool_call":{"id":"write-call","name":"write_file"}}`)
+	deliver(6, "tool_progress", `{"tool_progress":{"tool_call_id":"edit-call","tool_name":"edit","text":"still editing"}}`)
+	deliver(3, "tool_completed", `{"tool_result":{"tool_call_id":"edit-call","tool_name":"edit"}}`)
+	deliver(4, "tool_completed", `{"tool_result":{"tool_call_id":"write-call","tool_name":"write_file"}}`)
+
+	if got := m.statusLine(); got != "Completed · edit" {
+		t.Fatalf("older other-tool completion replaced the live activity: %q", got)
+	}
+	if m.conversation.activity.ownerSequence != 6 {
+		t.Fatalf("same-tool completion moved the activity sequence backward: got %d, want 6", m.conversation.activity.ownerSequence)
+	}
+	for _, id := range []string{"edit-call", "write-call"} {
+		entry := m.conversation.entries[m.conversation.entryIndexes[toolEntryIdentity("run-a", id)]]
+		if entry.state != "Completed" {
+			t.Errorf("tool %q state = %q, want Completed", id, entry.state)
+		}
+	}
+}
+
 func TestToolCallIdentityIncludesRunAndLateStartCannotEraseResult(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("run-a")
