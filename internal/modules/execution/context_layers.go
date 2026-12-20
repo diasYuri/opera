@@ -885,10 +885,7 @@ type legacyEntrySummary struct {
 	hasSuperseded bool
 }
 
-func matchesSupersededSummaryBase(summary, base string) bool {
-	if summary == base {
-		return true
-	}
+func matchesSupersededSummarySuffix(summary, base string) bool {
 	prefix := base + " [archived; superseded by "
 	if !strings.HasPrefix(summary, prefix) || !strings.HasSuffix(summary, "]") {
 		return false
@@ -919,19 +916,26 @@ func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map
 		if fullCounts[summary] > 1 {
 			continue
 		}
-		matchCount := 0
-		var matchKey rejectedEntryKey
+		suffixCount := 0
+		var suffixKey rejectedEntryKey
+		bareCount := 0
+		var bareKey rejectedEntryKey
 		for key, meta := range entrySummaries {
 			if !meta.hasSuperseded {
 				continue
 			}
-			if matchesSupersededSummaryBase(summary, meta.base) {
-				matchCount++
-				matchKey = key
+			if matchesSupersededSummarySuffix(summary, meta.base) {
+				suffixCount++
+				suffixKey = key
+			} else if summary == meta.base {
+				bareCount++
+				bareKey = key
 			}
 		}
-		if matchCount == 1 {
-			mark(matchKey)
+		if suffixCount == 1 {
+			mark(suffixKey)
+		} else if suffixCount == 0 && bareCount == 1 {
+			mark(bareKey)
 		}
 	}
 	return resolved
