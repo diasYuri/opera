@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Service) resumeChildren(ctx context.Context, id string, request Request) (Result, bool, error) {
-	children, err := s.Work.Children(ctx, id)
+	children, err := s.Work.approvalChildren(ctx, id)
 	if err != nil {
 		return Result{ID: id, ExitCode: 1}, true, err
 	}
@@ -45,6 +45,24 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 	}
 
 	return Result{}, false, nil
+}
+
+func (w *Work) approvalChildren(ctx context.Context, parent string) ([]Child, error) {
+	children, err := w.Children(ctx, parent)
+	if err != nil {
+		return nil, recoveryPersistenceError("list child assignments before approval routing", err)
+	}
+	superseded, err := w.supersededDelegationChildren(ctx, parent)
+	if err != nil {
+		return nil, recoveryPersistenceError("load active child assignments before approval routing", err)
+	}
+	active := make([]Child, 0, len(children))
+	for _, child := range children {
+		if _, historical := superseded[child.ID]; !historical {
+			active = append(active, child)
+		}
+	}
+	return active, nil
 }
 
 func pendingApprovalChildIndex(children []Child, decision string) (int, error) {
@@ -90,7 +108,7 @@ func (s *Service) recoverChildRuns(ctx context.Context, id string, request *Requ
 		decision = request.Deny
 	}
 	consumed := false
-	children, e := s.Work.Children(ctx, id)
+	children, e := s.Work.approvalChildren(ctx, id)
 	if e != nil {
 		return Result{ID: id, ExitCode: 1}, true, e
 	}

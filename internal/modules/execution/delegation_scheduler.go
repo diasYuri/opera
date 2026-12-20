@@ -210,10 +210,10 @@ func (w *Work) reconcileQueuedDelegationChild(ctx context.Context, parent string
 	for range 8 {
 		doc, err := w.Store.Get(ctx, "children", id)
 		if err != nil {
-			return Child{}, err
+			return Child{}, delegationPersistenceError("load queued child assignment", err)
 		}
 		if err := json.Unmarshal(doc.Data, &child); err != nil {
-			return Child{}, err
+			return Child{}, delegationPersistenceError("decode queued child assignment", err)
 		}
 		if err := validateQueuedDelegationIdentity(child, parent, node, id); err != nil {
 			return Child{}, err
@@ -232,7 +232,7 @@ func (w *Work) reconcileQueuedDelegationChild(ctx context.Context, parent string
 		if err := store.CAS(ctx, "children", id, doc.Version, storedChild{Child: child}); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
-			return Child{}, err
+			return Child{}, delegationPersistenceError("save queued child assignment", err)
 		}
 		resolved = true
 		break
