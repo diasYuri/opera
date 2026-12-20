@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -347,6 +348,71 @@ func TestGuardedEffectsLockCaseAliasesTogether(t *testing.T) {
 	}
 }
 
+func TestGuardedEffectsLockUnicodeCaseAliasesTogether(t *testing.T) {
+	workspace := t.TempDir()
+	canonicalName := "Caf\u00e9File.go"
+	aliasName := "cafe\u0301file.go"
+	canonical := filepath.Join(workspace, canonicalName)
+	alias := filepath.Join(workspace, aliasName)
+	if err := os.WriteFile(canonical, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalInfo, err := os.Stat(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Stat(alias)
+	if err != nil || !os.SameFile(canonicalInfo, aliasInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive")
+	}
+	canonicalKey, err := workspaceRelativePath(workspace, canonicalName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasKey, err := workspaceRelativePath(workspace, aliasName)
+	if err != nil || aliasKey != canonicalKey {
+		t.Fatalf("Unicode case alias lock keys = %q and %q: %v", canonicalKey, aliasKey, err)
+	}
+	assertGuardedEffectAliasConflict(t, workspace, canonicalName, aliasName)
+}
+
+func TestGuardedEffectsAllowReadableFileUnderSearchOnlyDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	directory := filepath.Join(workspace, "search-only")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(directory, "readable.go")
+	if err := os.WriteFile(file, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(directory, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(directory, 0700) })
+	if _, err := os.ReadDir(directory); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	request := fileEffect("read_file", "search-only/readable.go")
+	request.RunID = "reader"
+	called := false
+	if _, err := guard.Middleware(context.Background(), request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err != nil || !called {
+		t.Fatalf("readable file below a search-only directory was rejected: called=%v err=%v", called, err)
+	}
+}
+
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 	workspace := t.TempDir()
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
@@ -433,10 +499,12 @@ func TestGuardedEffectsRejectGitPathArraysContainingBlankElements(t *testing.T) 
 		{name: "git_diff mixed", tool: "git_diff", args: `{"cwd":"internal","paths":["main.go","   "]}`},
 		{name: "git_diff empty element", tool: "git_diff", args: `{"cwd":"internal","paths":[""]}`},
 		{name: "git_diff mixed empty", tool: "git_diff", args: `{"cwd":"internal","paths":["main.go",""]}`},
+		{name: "git_diff pathspec then blank", tool: "git_diff", args: `{"cwd":"internal","paths":["*.go"," "]}`},
 		{name: "git_log all blank", tool: "git_log", args: `{"cwd":"internal","paths":[" \t "]}`},
 		{name: "git_log mixed", tool: "git_log", args: `{"cwd":"internal","paths":["main.go"," \t "]}`},
 		{name: "git_log empty element", tool: "git_log", args: `{"cwd":"internal","paths":[""]}`},
 		{name: "git_log mixed empty", tool: "git_log", args: `{"cwd":"internal","paths":["main.go",""]}`},
+		{name: "git_log pathspec then blank", tool: "git_log", args: `{"cwd":"internal","paths":["*.go"," "]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workspace := t.TempDir()
