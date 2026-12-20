@@ -873,10 +873,19 @@ func (r observedRejectedRecord) valid() bool {
 }
 
 func stripSupersededSummarySuffix(summary string) string {
-	if idx := strings.Index(summary, " [archived; superseded by "); idx >= 0 {
-		return summary[:idx]
+	const marker = " [archived; superseded by "
+	if !strings.HasSuffix(summary, "]") {
+		return summary
 	}
-	return summary
+	idx := strings.LastIndex(summary, marker)
+	if idx < 0 {
+		return summary
+	}
+	inner := summary[idx+len(marker) : len(summary)-1]
+	if inner == "" || strings.ContainsRune(inner, ']') {
+		return summary
+	}
+	return summary[:idx]
 }
 
 func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map[rejectedEntryKey]string) map[rejectedEntryKey]struct{} {

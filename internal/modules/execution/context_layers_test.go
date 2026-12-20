@@ -907,6 +907,44 @@ func TestDeriveTaskStateKeepsEmptyNodeIDRejectionsWithDistinctReasons(t *testing
 	}
 }
 
+func TestDeriveTaskStateLegacyUpgradeIgnoresSupersededMarkerInsideReason(t *testing.T) {
+	firstPlan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{
+				ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence [archived; superseded by draft] please revise",
+			},
+		},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("node-%02d", i)
+		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	secondPlan := &DelegationPlan{
+		Decision:        "delegate",
+		RejectedHistory: append([]DelegationNode{}, firstPlan.RejectedHistory...),
+	}
+	secondPlan.RejectedHistory = append(secondPlan.RejectedHistory, DelegationNode{
+		ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+		Attempt: 1, Rejected: "needs evidence [archived; superseded by notes] please revise",
+	})
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	if len(got.History) != 10 {
+		t.Fatalf("expected capped history of 10, got %+v", got.History)
+	}
+	if got.History[0].NodeID != "node-02" {
+		t.Fatalf("expected node-02 retained at head without resurrecting evicted entry, got %+v", got.History)
+	}
+	if !strings.Contains(got.History[9].Reason, "superseded by notes") {
+		t.Fatalf("expected new rejection at tail, got %+v", got.History)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
