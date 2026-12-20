@@ -585,7 +585,7 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 			next = "blocked"
 			node.Rejected = "child did not complete successfully"
 		}
-		deliveryState := childDeliveryState(child)
+		deliveryState := classifyChildDelivery(child, node.DeliveryContractVersion)
 		if node.DeliveryState != deliveryState {
 			node.DeliveryState = deliveryState
 			changed = true

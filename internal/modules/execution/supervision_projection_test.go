@@ -388,6 +388,7 @@ func TestSupervisionPreservesRequiredRecoveryActionsForDeliveryStates(t *testing
 	now := time.Now().UTC()
 	tests := []struct {
 		name         string
+		planState    string
 		child        Child
 		wantDelivery string
 		wantReason   string
@@ -408,15 +409,52 @@ func TestSupervisionPreservesRequiredRecoveryActionsForDeliveryStates(t *testing
 			child:        Child{Status: ChildInterrupted, Outcome: Result{State: "interrupted", ExitCode: 130}, retryAt: now.Add(time.Minute)},
 			wantDelivery: "blocked", wantReason: "retry_scheduled", wantAction: "wait_for_retry",
 		},
+		{
+			name:         "interrupted without scheduled retry",
+			planState:    "running",
+			child:        Child{Status: ChildInterrupted, Outcome: Result{State: "interrupted", ExitCode: 130}},
+			wantDelivery: "blocked", wantReason: "execution_interrupted", wantAction: "resume_parent_explicitly",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			test.child.ID = "child"
-			assignment := projectDelegationAssignment(DelegationNode{ID: "task", Owner: "child", State: "blocked"}, test.child, true, true, now)
+			state := test.planState
+			if state == "" {
+				state = "blocked"
+			}
+			assignment := projectDelegationAssignment(DelegationNode{ID: "task", Owner: "child", State: state}, test.child, true, true, now)
 			if assignment.DeliveryState != test.wantDelivery || assignment.Reason != test.wantReason || assignment.NextAction != test.wantAction {
 				t.Fatalf("recovery projection = %+v, want delivery %q, reason %q, action %q", assignment, test.wantDelivery, test.wantReason, test.wantAction)
 			}
 		})
+	}
+}
+
+func TestVersionedReviewWithoutLinkedChildAdvisesRejectOrReplan(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	plan := DelegationPlan{
+		Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
+		Decision: "delegate", Nodes: []DelegationNode{{
+			ID: "task", Owner: "child", State: "review", DeliveryState: "ready_for_review", DeliveryContractVersion: 1,
+			ChildID: "missing-child", Attempt: 1,
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 1 {
+		t.Fatalf("assignments = %+v, want one missing-child assignment", view.Assignments)
+	}
+	assignment := view.Assignments[0]
+	if assignment.DeliveryState != "invalid" || assignment.Reason != "invalid_delivery" || assignment.NextAction != "reject_or_replan" {
+		t.Fatalf("missing linked child projection = %+v, want invalid delivery and reject_or_replan", assignment)
 	}
 }
 
@@ -438,6 +476,15 @@ func TestArchivedRejectedAttemptUsesLinkedLegacyChildDeliveryState(t *testing.T)
 				t.Fatalf("archived legacy attempt = %+v, want run %q and delivery %q", assignment, test.status, test.wantDelivery)
 			}
 		})
+	}
+}
+
+func TestArchivedRejectedDeliveryUsesAssignmentContractWhenClassificationIsMissing(t *testing.T) {
+	child := Child{ID: "legacy-child", Status: ChildCompleted, Outcome: Result{ID: "legacy-child", State: "completed", Text: "unstructured legacy text"}}
+	node := DelegationNode{ID: "rejected", Owner: "child", State: "rejected", ChildID: child.ID, DeliveryContractVersion: 1}
+	assignment := projectArchivedRejection(node, child, true, DelegationNode{}, false, SupervisionAssignment{}, time.Now())
+	if assignment.RunState != string(ChildCompleted) || assignment.DeliveryState != "invalid" {
+		t.Fatalf("archived versioned rejection = %+v, want completed run and invalid delivery", assignment)
 	}
 }
 

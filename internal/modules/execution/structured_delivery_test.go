@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *testing.T) {
@@ -197,6 +198,35 @@ func TestVersionedNodeValidatesLinkedChildWithNodeContract(t *testing.T) {
 	}
 }
 
+func TestRefreshClassifiesLinkedChildUsingAssignmentDeliveryContract(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{ID: "legacy-child", ParentID: "root", Status: ChildCompleted, Outcome: Result{ID: "legacy-child", State: "completed", Text: "unstructured legacy text"}}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
+		Decision: "delegate", Reason: "refresh versioned delivery classification",
+		Nodes: []DelegationNode{{ID: "review", Owner: "child", State: "running", DeliveryContractVersion: 1, ChildID: child.ID, Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed, err := work.refreshDelegationChildren(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := refreshed.Nodes[0].DeliveryState; got != "invalid" {
+		t.Fatalf("refreshed delivery state = %q, want invalid for uncontracted versioned output", got)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "review", "accept", "Inspected the child output.", 1); err == nil {
+		t.Fatal("accepted uncontracted versioned output after plan refresh")
+	}
+}
+
 func TestClaimClearsDeliveryClassificationAndStaleDiagnostics(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()
@@ -243,6 +273,51 @@ func TestCancelRefreshesBlockedDeliveryClassification(t *testing.T) {
 	}
 	if canceled.Status != ChildCanceled || canceled.DeliveryState != "canceled" || canceled.DeliveryContractVersion != 1 {
 		t.Fatalf("canceled attempt retained a stale delivery classification: %+v", canceled)
+	}
+}
+
+func TestCancelClearsScheduledRetry(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{
+		ID: "retry-child", ParentID: "root", Status: ChildInterrupted,
+		Outcome: Result{ID: "retry-child", State: "interrupted", ExitCode: 130},
+		retryAt: time.Now().UTC().Add(time.Minute), retryCount: 1,
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.CancelChild(ctx, "root", child.ID); err != nil {
+		t.Fatal(err)
+	}
+	canceled, err := work.child(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canceled.Status != ChildCanceled || !canceled.retryAt.IsZero() {
+		t.Fatalf("canceled child retained its scheduled retry: %+v", canceled)
+	}
+}
+
+func TestSupervisionOmitsStaleRetryForCanceledChild(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{
+		ID: "canceled-child", ParentID: "root", Status: ChildCanceled,
+		Outcome: Result{ID: "canceled-child", State: "canceled", ExitCode: 130},
+		retryAt: time.Now().UTC().Add(time.Minute), retryCount: 1,
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 1 || view.Assignments[0].RetryAt != nil || view.Assignments[0].Reason != "child_canceled" || view.Assignments[0].NextAction != "review_or_replan" {
+		t.Fatalf("canceled child supervision exposed stale retry: %+v", view.Assignments)
 	}
 }
 
