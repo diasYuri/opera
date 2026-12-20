@@ -11,6 +11,7 @@ import (
 
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func TestDelegationReviewRequiresEvidenceAndBindsAcceptance(t *testing.T) {
@@ -84,6 +85,102 @@ func TestCommittedDelegationNodeCannotBeReassignedOrRemoved(t *testing.T) {
 	}
 	if err := preserveDelegationNodeState(&changed, takeover); err == nil {
 		t.Fatal("reused rejected ID")
+	}
+}
+
+func TestRejectedReplacementRequiresUniqueTaskMapping(t *testing.T) {
+	tests := []struct {
+		name     string
+		current  DelegationPlan
+		proposed DelegationPlan
+	}{
+		{
+			name: "shared rejected task IDs",
+			current: DelegationPlan{Nodes: []DelegationNode{
+				{ID: "old-a", TaskID: "shared", Owner: "child", State: "rejected"},
+				{ID: "old-b", TaskID: "shared", Owner: "child", State: "rejected"},
+			}},
+			proposed: DelegationPlan{Nodes: []DelegationNode{
+				{ID: "new-a", TaskID: "shared", Owner: "child"},
+				{ID: "new-b", TaskID: "shared", Owner: "child"},
+			}},
+		},
+		{
+			name: "ambiguous missing task IDs",
+			current: DelegationPlan{Nodes: []DelegationNode{
+				{ID: "old-a", Owner: "child", State: "rejected"},
+				{ID: "old-b", Owner: "child", State: "rejected"},
+			}},
+			proposed: DelegationPlan{Nodes: []DelegationNode{
+				{ID: "new-a", Owner: "child"},
+				{ID: "new-b", Owner: "child"},
+			}},
+		},
+		{
+			name:    "multiple replacement candidates",
+			current: DelegationPlan{Nodes: []DelegationNode{{ID: "old", TaskID: "task", Owner: "child", State: "rejected"}}},
+			proposed: DelegationPlan{Nodes: []DelegationNode{
+				{ID: "new-a", TaskID: "task", Owner: "child"},
+				{ID: "new-b", TaskID: "task", Owner: "child"},
+			}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := preserveDelegationNodeState(&test.proposed, test.current); err == nil {
+				t.Fatal("ambiguous replacement was accepted")
+			}
+		})
+	}
+
+	current := DelegationPlan{Nodes: []DelegationNode{{ID: "old", TaskID: "task", Owner: "child", State: "rejected"}}}
+	proposed := DelegationPlan{Nodes: []DelegationNode{{ID: "new", TaskID: "task", Owner: "child"}}}
+	if err := preserveDelegationNodeState(&proposed, current); err != nil {
+		t.Fatal(err)
+	}
+	if len(proposed.RejectedHistory) != 1 || proposed.RejectedHistory[0].SupersededBy != "new" {
+		t.Fatalf("unique replacement was not durably linked: %+v", proposed.RejectedHistory)
+	}
+
+	missingTask := DelegationPlan{Nodes: []DelegationNode{{ID: "old", Owner: "child", State: "rejected"}}}
+	missingReplacement := DelegationPlan{Nodes: []DelegationNode{{ID: "new", Owner: "child"}}}
+	if err := preserveDelegationNodeState(&missingReplacement, missingTask); err != nil {
+		t.Fatalf("single replacement without a task ID was unambiguous but rejected: %v", err)
+	}
+	if missingReplacement.RejectedHistory[0].SupersededBy != "new" {
+		t.Fatalf("single missing-task replacement was not durably linked: %+v", missingReplacement.RejectedHistory)
+	}
+}
+
+func TestAmbiguousLegacyReplacementRemainsUnresolved(t *testing.T) {
+	tests := []struct {
+		name     string
+		archived DelegationNode
+		current  []DelegationNode
+	}{
+		{
+			name:     "missing task ID",
+			archived: DelegationNode{ID: "old"},
+			current:  []DelegationNode{{ID: "current"}},
+		},
+		{
+			name:     "shared task ID",
+			archived: DelegationNode{ID: "old", TaskID: "task"},
+			current:  []DelegationNode{{ID: "current-a", TaskID: "task"}, {ID: "current-b", TaskID: "task"}},
+		},
+		{
+			name:     "dangling explicit link",
+			archived: DelegationNode{ID: "old", TaskID: "task", SupersededBy: "missing"},
+			current:  []DelegationNode{{ID: "current", TaskID: "task"}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan := DelegationPlan{Nodes: test.current}
+			if _, ok := currentDelegationAttempt(plan, test.archived); ok {
+				t.Fatalf("ambiguous legacy mapping resolved to a current node: %+v", plan.Nodes)
+			}
+		})
 	}
 }
 
@@ -249,6 +346,89 @@ func TestArchivedReviewIsIdempotentAndStaleDecisionNamesCurrentAttempt(t *testin
 	}
 }
 
+func TestStaleArchivedReviewUsesSuccessorActionOrOffersInspection(t *testing.T) {
+	tests := []struct {
+		name       string
+		archived   DelegationNode
+		current    []DelegationNode
+		wantAction string
+	}{
+		{
+			name:       "running successor",
+			archived:   DelegationNode{ID: "old", TaskID: "task", Owner: "child", State: "rejected", Attempt: 1, SupersededBy: "current"},
+			current:    []DelegationNode{{ID: "current", TaskID: "task", Owner: "child", State: "running", Attempt: 2}},
+			wantAction: "monitor_child",
+		},
+		{
+			name:       "accepted successor",
+			archived:   DelegationNode{ID: "old", TaskID: "task", Owner: "child", State: "rejected", Attempt: 1, SupersededBy: "current"},
+			current:    []DelegationNode{{ID: "current", TaskID: "task", Owner: "child", State: "accepted", Attempt: 2}},
+			wantAction: "continue_dependent_work",
+		},
+		{
+			name:       "unresolved successor",
+			archived:   DelegationNode{ID: "old", TaskID: "task", Owner: "child", State: "rejected", Attempt: 1},
+			current:    []DelegationNode{{ID: "current-a", TaskID: "task", Owner: "child"}, {ID: "current-b", TaskID: "task", Owner: "child"}},
+			wantAction: "inspect",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newDelegationMemoryRecords()
+			work := NewWork(store, 2, 1)
+			plan := DelegationPlan{ParentID: "root", Decision: "delegate", RejectedHistory: []DelegationNode{test.archived}, Nodes: test.current}
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
+			_, err := work.ReviewDelegationNode(ctx, "root", "old", "accept", "stale evidence", 1)
+			if err == nil || !strings.Contains(err.Error(), test.wantAction) {
+				t.Fatalf("stale review error = %v, want action %q", err, test.wantAction)
+			}
+			if test.wantAction == "monitor_child" && strings.Contains(err.Error(), "review current") {
+				t.Fatalf("running successor was incorrectly recommended for review: %v", err)
+			}
+			if test.wantAction == "continue_dependent_work" && strings.Contains(err.Error(), "review current") {
+				t.Fatalf("accepted successor was incorrectly recommended for review: %v", err)
+			}
+		})
+	}
+}
+
+func TestArchivedParentRejectionWithoutAttemptIsIdempotentThroughTool(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir()}
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old", Owner: "parent", State: "rejected", Rejected: "missing check", SupersededBy: "current"}},
+		Nodes:           []DelegationNode{{ID: "current", Owner: "parent", State: "running"}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	registry := tools.NewRegistry()
+	if err := work.registerDelegationTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{
+		RunID: "root", Name: "subagent_review",
+		Arguments: json.RawMessage(`{"node_id":"old","decision":"reject","evidence":"missing check"}`),
+	})
+	if err != nil {
+		t.Fatalf("repeated parent-owned rejection with omitted attempt failed: %v", err)
+	}
+	var repeated DelegationPlan
+	if err := json.Unmarshal(response.Details, &repeated); err != nil {
+		t.Fatal(err)
+	}
+	if len(repeated.RejectedHistory) != 1 || repeated.RejectedHistory[0].ID != "old" || repeated.Nodes[0].ID != "current" {
+		t.Fatalf("idempotent parent rejection returned unexpected plan: %+v", repeated)
+	}
+}
+
 func TestParentIntegrationStartsOnlyAfterPrerequisiteAccepted(t *testing.T) {
 	ctx := context.Background()
 	w := NewWork(newDelegationMemoryRecords(), 2, 1)
@@ -293,5 +473,27 @@ func TestPlannedCompletionSurfacesPendingApprovalAndUncertainEffect(t *testing.T
 				t.Fatalf("completion error=%v want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestDelegationRefreshDoesNotReplanChildInfrastructureFailure(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := queuedChild("child-infrastructure-failure")
+	child.Status = ChildFailed
+	child.Error = "persist final execution boundary: disk unavailable"
+	child.Outcome = Result{ID: child.ID, State: childInfrastructureErrorState, ExitCode: 1}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: child.ParentID, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "assignment", Owner: "child", ChildID: child.ID, State: "running"},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, child.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.refreshDelegationChildren(ctx, child.ParentID); !errors.Is(err, ErrExecutionInfrastructure) {
+		t.Fatalf("refresh error = %v, want execution infrastructure failure", err)
 	}
 }

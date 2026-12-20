@@ -138,6 +138,10 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					}
 					for i := range children {
 						c := &children[i]
+						assignment, hasAssignment := byRun[c.ID]
+						if hasAssignment && assignment.Archived {
+							redactArchivedChild(c)
+						}
 						if c.Extra == nil {
 							c.Extra = make(map[string]json.RawMessage)
 						}
@@ -145,7 +149,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						if err != nil {
 							return tools.ToolResponse{}, err
 						}
-						if assignment, ok := byRun[c.ID]; ok {
+						if hasAssignment {
 							for key, value := range map[string]any{
 								"node_id": assignment.NodeID, "run_state": assignment.RunState,
 								"delivery_state": assignment.DeliveryState, "archived": assignment.Archived,
@@ -198,6 +202,21 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 		}
 	}
 	return nil
+}
+
+func redactArchivedChild(child *Child) {
+	child.Request.Prompt = ""
+	child.Request.Extra = nil
+	child.LegacyResult = nil
+	child.Error = ""
+	child.Outcome = Result{
+		ID:         child.Outcome.ID,
+		SessionID:  child.Outcome.SessionID,
+		State:      child.Outcome.State,
+		ExitCode:   child.Outcome.ExitCode,
+		Checkpoint: child.Outcome.Checkpoint,
+	}
+	child.Extra = nil
 }
 
 func (w *Work) checkTaskReview(ctx context.Context, parent, task string) error {

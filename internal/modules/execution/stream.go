@@ -98,8 +98,7 @@ func (s *Service) foregroundEvents(ctx context.Context, cancel context.CancelFun
 			}
 			parent = id
 		}
-		safeEnvelope, safeTools := safeEventEnvelope(envelope)
-		event := executionEvent(safeEnvelope, parent, sessionID)
+		event, safeTools := projectExecutionEvent(envelope, parent, sessionID)
 		if s.Work != nil && envelope.Type == "tool_completed" && isSupervisionMutation(safeTools) {
 			if snapshot, err := s.Work.Supervision(ctx, envelope.RunID); err == nil {
 				event.Supervision = &snapshot
@@ -122,15 +121,39 @@ func (s *Service) foregroundEvents(ctx context.Context, cancel context.CancelFun
 }
 
 func executionEvent(envelope agent.EventEnvelope, parent, sessionID string) Event {
-	envelope, _ = safeEventEnvelope(envelope)
+	event, _ := projectExecutionEvent(envelope, parent, sessionID)
+	return event
+}
+
+func projectExecutionEvent(envelope agent.EventEnvelope, parent, sessionID string) (Event, []string) {
+	event := Event{
+		ParentRunID: parent, SchemaVersion: 1, Type: string(envelope.Type), RunID: envelope.RunID,
+		SessionID: sessionID, Sequence: envelope.Sequence, Timestamp: envelope.Timestamp, Data: envelope.Payload,
+	}
+	return projectForegroundEvent(event)
+}
+
+// ProjectForegroundEvent sanitizes product event data for foreground display.
+// Subagent tool-call IDs become opaque stable keys so the TUI can correlate
+// calls and results without exposing provider identifiers.
+func ProjectForegroundEvent(event Event) Event {
+	projected, _ := projectForegroundEvent(event)
+	return projected
+}
+
+func projectForegroundEvent(event Event) (Event, []string) {
+	var tools []string
+	event.Data, tools = safeEventPayload(event.Data)
 	var payload struct {
 		Text string `json:"text_delta"`
 		Tool struct {
 			Name string `json:"name"`
 		} `json:"tool_call"`
 	}
-	_ = json.Unmarshal(envelope.Payload, &payload)
-	return Event{ParentRunID: parent, SchemaVersion: 1, Type: string(envelope.Type), RunID: envelope.RunID, SessionID: sessionID, Sequence: envelope.Sequence, Timestamp: envelope.Timestamp, Text: payload.Text, Tool: payload.Tool.Name, Data: envelope.Payload}
+	_ = json.Unmarshal(event.Data, &payload)
+	event.Text = payload.Text
+	event.Tool = payload.Tool.Name
+	return event, tools
 }
 
 type Control struct {

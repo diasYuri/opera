@@ -443,6 +443,50 @@ func TestChildToolDescriptorsKeepLegacyJSONContract(t *testing.T) {
 	}
 }
 
+func TestLegacySubagentListPreservesChildContentShape(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "child", ParentID: "root", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "root", Name: "legacy", Prompt: "legacy prompt"},
+		LegacyResult: json.RawMessage(`{"result":"legacy result"}`),
+		Outcome:      Result{ID: "child", State: "completed", Text: "legacy output"},
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Guard: &Guard{}}
+	work.Service.Guard.SetDelegationMode("root", delegationLegacy)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children []map[string]json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || len(children[0]["result"]) == 0 {
+		t.Fatalf("legacy child result shape changed: %s", response.Details)
+	}
+	var request ChildRequest
+	if err := json.Unmarshal(children[0]["request"], &request); err != nil {
+		t.Fatal(err)
+	}
+	var outcome Result
+	if err := json.Unmarshal(children[0]["outcome"], &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if request.Prompt != "legacy prompt" || outcome.Text != "legacy output" {
+		t.Fatalf("legacy child content changed: request=%+v outcome=%+v", request, outcome)
+	}
+}
+
 func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	ctx := context.Background()
 	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
@@ -470,6 +514,23 @@ func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	uncertain.Outcome = Result{ID: uncertain.ID, State: "in_doubt", ExitCode: 4}
 	if err := store.CAS(ctx, "children", uncertain.ID, 0, uncertain); err != nil {
 		t.Fatal(err)
+	}
+	if err := work.Wait(ctx, uncertain.ID); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("wait by id for in-doubt child returned %v", err)
+	}
+	registry := tools.NewRegistry()
+	defer func() {
+		if err := registry.Close(ctx); err != nil {
+			t.Errorf("close child tool registry: %v", err)
+		}
+	}()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Handle(ctx, tools.ToolRequest{
+		RunID: "parent", Name: "subagent_wait", Arguments: json.RawMessage(`{"id":"child-uncertain"}`),
+	}); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("subagent_wait for in-doubt child returned %v", err)
 	}
 	if err := work.WaitChildren(ctx, "parent"); !errors.Is(err, agent.ErrOperationInDoubt) {
 		t.Fatalf("in-doubt child returned %v", err)

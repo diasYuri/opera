@@ -21,6 +21,18 @@ import (
 
 var ErrChildrenPending = errors.New("child executions require explicit approval or recovery")
 
+// ErrExecutionInfrastructure marks a failure to persist or supervise an execution.
+var ErrExecutionInfrastructure = errors.New("execution infrastructure failure")
+
+const childInfrastructureErrorState = "infrastructure_error"
+
+func executionInfrastructureError(operation string, err error) error {
+	if err == nil || errors.Is(err, ErrExecutionInfrastructure) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrExecutionInfrastructure, operation, err)
+}
+
 type childJob struct {
 	reacquire func(context.Context) error
 	done      chan struct{}
@@ -348,12 +360,21 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 					delete(w.jobs, id)
 				}
 				w.mu.Unlock()
+				if errors.Is(job.err, ErrExecutionInfrastructure) {
+					return job.err
+				}
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
 		child, err := w.child(ctx, id)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return childSupervisionError("load child while waiting", err)
+		}
+		if err := settledChildError(child); err != nil {
 			return err
 		}
 		switch child.Status {
@@ -366,7 +387,7 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 			return nil
 		case ChildInterrupted, ChildQueued, ChildRunning:
 			if err := w.Recover(ctx, child.ParentID); err != nil {
-				return err
+				return childSupervisionError("recover child while waiting", err)
 			}
 			w.mu.Lock()
 			next := w.jobs[id]
@@ -374,10 +395,13 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 			if next == nil {
 				current, err := w.child(ctx, id)
 				if err != nil {
-					return err
+					if errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					return childSupervisionError("reload child after recovery", err)
 				}
 				if current.Status == ChildCompleted || current.Status == ChildFailed || current.Status == ChildCanceled || current.Status == ChildWaitingApproval {
-					return nil
+					return settledChildError(current)
 				}
 				return ErrChildOwned
 			}
@@ -386,6 +410,21 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 		}
 	}
 }
+
+func settledChildError(child Child) error {
+	if child.Outcome.ExitCode == 4 || child.Outcome.State == "in_doubt" {
+		return agent.ErrOperationInDoubt
+	}
+	if child.Outcome.State == childInfrastructureErrorState {
+		reason := child.Error
+		if reason == "" {
+			reason = "the child result could not be committed"
+		}
+		return executionInfrastructureError("child finalization failed", errors.New(reason))
+	}
+	return nil
+}
+
 func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	w.mu.Lock()
 	job := w.jobs[parent]
@@ -395,7 +434,7 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	w.mu.Unlock()
 	children, err := w.Children(ctx, parent)
 	if err != nil {
-		return err
+		return childSupervisionError("list children while waiting", err)
 	}
 	for _, child := range children {
 		waitErr := w.Wait(ctx, child.ID)
@@ -404,14 +443,17 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		}
 		current, err := w.child(ctx, child.ID)
 		if err != nil {
-			return err
+			return childSupervisionError("reload child while waiting", err)
 		}
 		if current.Status == ChildRunning && errors.Is(waitErr, ErrChildOwned) {
 			return ErrChildrenPending
 		}
+		if waitErr != nil {
+			return waitErr
+		}
 		pending, err := w.pendingChildOperation(ctx, child.ID)
 		if err != nil {
-			return err
+			return childSupervisionError("inspect pending child operations", err)
 		}
 		if pending {
 			return w.pendingChildRecoveryResult(ctx, current)

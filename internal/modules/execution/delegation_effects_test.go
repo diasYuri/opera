@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,6 +74,84 @@ func TestGuardedReadPairsCanShareAPath(t *testing.T) {
 	}
 	second()
 	first()
+}
+
+func TestGuardCoordinatesParentReadWithActiveChildWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	workspace := t.TempDir()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	child := Child{ID: "child", ParentID: "root", Depth: 1, Status: ChildRunning, attempt: 1, owner: "active-worker"}
+	if err := work.casChild(ctx, child, 0); err != nil {
+		t.Fatal(err)
+	}
+	work.setActiveClaim(child)
+	defer work.clearActiveClaim(child.ID, child.attempt, child.owner)
+	if err := store.Put(ctx, delegationPlanKind, "root", DelegationPlan{ParentID: "root", Nodes: []DelegationNode{
+		{ID: "child-work", Owner: "child", ChildID: child.ID, State: "running", ReadScope: []string{"internal"}, WriteScope: []string{"internal"}},
+		{ID: "parent-work", Owner: "parent", State: "running", ReadScope: []string{"internal"}, WriteScope: []string{"internal"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	childDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", "internal/shared.go")
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(writeEntered)
+			<-releaseWrite
+			return tools.ToolResponse{}, nil
+		})
+		childDone <- err
+	}()
+	select {
+	case <-writeEntered:
+	case <-ctx.Done():
+		t.Fatal("child write did not enter the guarded effect")
+	}
+
+	readEntered := make(chan struct{})
+	parentDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", "internal/shared.go")
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(readEntered)
+			return tools.ToolResponse{}, nil
+		})
+		parentDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	select {
+	case <-readEntered:
+		t.Fatal("parent read overlapped the active child's write")
+	default:
+	}
+
+	release()
+	select {
+	case err := <-childDone:
+		if err != nil {
+			t.Fatalf("child write: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("child write did not finish after release")
+	}
+	select {
+	case err := <-parentDone:
+		if err != nil {
+			t.Fatalf("parent read: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("parent read did not proceed after the child write released its path")
+	}
 }
 
 func fileEffect(name, path string) tools.ToolRequest {
