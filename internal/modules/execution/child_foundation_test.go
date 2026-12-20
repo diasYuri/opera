@@ -487,6 +487,57 @@ func TestLegacySubagentListPreservesChildContentShape(t *testing.T) {
 	}
 }
 
+func TestBoardOnlySubagentListRedactsArchivedPlannedHistory(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "archived-run", ParentID: "nested-parent", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "nested-parent", Name: "old", Prompt: "rejected prompt secret"},
+		LegacyResult: json.RawMessage(`{"text":"rejected result secret"}`),
+		Outcome:      Result{ID: "archived-run", State: "completed", Text: "rejected result secret"},
+		attempt:      1,
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "nested-parent", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{
+			ID: "old", TaskID: "task", Owner: "child", State: "rejected", ChildID: child.ID,
+			Attempt: 1, Rejected: "rejected result secret", SupersededBy: "current",
+		}},
+		Nodes: []DelegationNode{{ID: "current", TaskID: "task", Owner: "child", State: "accepted", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "nested-parent", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Guard: &Guard{}}
+	work.Service.Guard.SetDelegationMode("nested-parent", delegationBoardOnly)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "nested-parent", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(response.Details), "rejected prompt secret") || strings.Contains(string(response.Details), "rejected result secret") {
+		t.Fatalf("board-only listing exposed archived delivery content: %s", response.Details)
+	}
+	var children []Child
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || children[0].Request.Prompt != "" || len(children[0].LegacyResult) != 0 || children[0].Outcome.Text != "" {
+		t.Fatalf("board-only listing did not return metadata-only archived delivery: %+v", children)
+	}
+	if children[0].nodeID != "old" || string(children[0].Extra["archived"]) != "true" || string(children[0].Extra["current_node_id"]) != `"current"` {
+		t.Fatalf("board-only listing lost archive metadata: %+v", children[0].Extra)
+	}
+}
+
 func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	ctx := context.Background()
 	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))

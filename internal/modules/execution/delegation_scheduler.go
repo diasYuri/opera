@@ -458,6 +458,15 @@ func currentDelegationAttempt(plan DelegationPlan, archived DelegationNode) (Del
 	if archived.TaskID == "" {
 		return DelegationNode{}, false
 	}
+	archivedMatches := 0
+	for _, candidate := range plan.RejectedHistory {
+		if candidate.SupersededBy == "" && candidate.TaskID == archived.TaskID {
+			archivedMatches++
+		}
+	}
+	if archivedMatches != 1 {
+		return DelegationNode{}, false
+	}
 	var match DelegationNode
 	matches := 0
 	for _, node := range plan.Nodes {

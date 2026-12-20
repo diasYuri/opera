@@ -184,6 +184,38 @@ func TestAmbiguousLegacyReplacementRemainsUnresolved(t *testing.T) {
 	}
 }
 
+func TestLegacyReplacementFallbackRequiresUniqueArchivedAndCurrentTask(t *testing.T) {
+	archived := []DelegationNode{
+		{ID: "old-a", TaskID: "shared", Owner: "child", State: "rejected"},
+		{ID: "old-b", TaskID: "shared", Owner: "child", State: "rejected"},
+	}
+	plan := DelegationPlan{
+		RejectedHistory: archived,
+		Nodes:           []DelegationNode{{ID: "current", TaskID: "shared", Owner: "child", State: "accepted", Attempt: 1}},
+	}
+	for _, node := range archived {
+		if _, ok := currentDelegationAttempt(plan, node); ok {
+			t.Fatalf("legacy archive %q resolved through a competing archive: %+v", node.ID, plan)
+		}
+	}
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	plan.ParentID = "root"
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	_, err := work.ReviewDelegationNode(ctx, "root", "old-a", "accept", "stale evidence", 1)
+	if err == nil || !strings.Contains(err.Error(), "inspect") || strings.Contains(err.Error(), "continue_dependent_work") {
+		t.Fatalf("ambiguous legacy review guidance = %v, want history inspection", err)
+	}
+
+	plan.RejectedHistory = archived[:1]
+	if current, ok := currentDelegationAttempt(plan, archived[0]); !ok || current.ID != "current" {
+		t.Fatalf("unique legacy archive and successor did not resolve: current=%+v ok=%v", current, ok)
+	}
+}
+
 func TestInvalidDelegationTaskReferenceWritesNoPlan(t *testing.T) {
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 2, 1)
