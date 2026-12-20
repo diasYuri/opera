@@ -24,6 +24,7 @@ type delegationRunScope struct {
 
 type gitScopeArguments struct {
 	CWD   string   `json:"cwd"`
+	Path  string   `json:"path"`
 	Paths []string `json:"paths"`
 }
 
@@ -108,7 +109,7 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 		}
 		return nil
 	}
-	paths, recognized, err := scopedPaths(request.Name, request.Arguments)
+	paths, recognized, err := scopedPaths(g.Workspace, request.Name, request.Arguments)
 	if err != nil {
 		return err
 	}
@@ -184,7 +185,7 @@ func workspaceScopePath(workspace, scope string) (string, error) {
 }
 
 func (g *Guard) validateWorkspaceRead(request tools.ToolRequest) error {
-	paths, recognized, err := scopedPaths(request.Name, request.Arguments)
+	paths, recognized, err := scopedPaths(g.Workspace, request.Name, request.Arguments)
 	if err != nil {
 		return err
 	}
@@ -236,26 +237,61 @@ func (w *Work) validateNestedDelegationScopes(ctx context.Context, parent string
 		return err
 	}
 	outer, err := w.delegationScopeForRun(ctx, parent)
-	if err != nil || !outer.constrained {
+	if err != nil || !outer.constrained && !outer.localWriteRestricted {
 		return err
 	}
-	outerRead := append(append([]string(nil), outer.node.ReadScope...), outer.node.WriteScope...)
+	if w.Service == nil || w.Service.Workspace == "" {
+		return errors.New("nested delegation scope validation requires an active workspace")
+	}
+	workspace := w.Service.Workspace
+	var outerRead, outerWrite []string
+	if outer.constrained {
+		outerRead, err = canonicalScopePaths(workspace, append(append([]string(nil), outer.node.ReadScope...), outer.node.WriteScope...))
+		if err != nil {
+			return fmt.Errorf("resolve supervising read scope: %w", err)
+		}
+		outerWrite, err = canonicalScopePaths(workspace, outer.node.WriteScope)
+		if err != nil {
+			return fmt.Errorf("resolve supervising write scope: %w", err)
+		}
+	}
+	localWrite, err := canonicalScopePaths(workspace, outer.localWriteScope)
+	if err != nil {
+		return fmt.Errorf("resolve local supervising write scope: %w", err)
+	}
 	for _, node := range plan.Nodes {
 		if len(node.ReadScope)+len(node.WriteScope) == 0 {
 			return fmt.Errorf("nested node %q must declare a scope inside its parent assignment", node.ID)
 		}
-		for _, scope := range node.ReadScope {
-			if !scopeWithinAny(scope, outerRead) {
+		for _, declared := range node.ReadScope {
+			if !outer.constrained {
+				continue
+			}
+			scope, err := workspaceScopePath(workspace, declared)
+			if err != nil || !scopeWithinAny(scope, outerRead) {
 				return fmt.Errorf("nested node %q read scope exceeds its parent assignment", node.ID)
 			}
 		}
-		for _, scope := range node.WriteScope {
-			if !scopeWithinAny(scope, outer.node.WriteScope) {
+		for _, declared := range node.WriteScope {
+			scope, err := workspaceScopePath(workspace, declared)
+			if err != nil || outer.constrained && !scopeWithinAny(scope, outerWrite) || outer.localWriteRestricted && !scopeWithinAny(scope, localWrite) {
 				return fmt.Errorf("nested node %q write scope exceeds its parent assignment", node.ID)
 			}
 		}
 	}
 	return nil
+}
+
+func canonicalScopePaths(workspace string, scopes []string) ([]string, error) {
+	paths := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		canonical, err := workspaceScopePath(workspace, scope)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, canonical)
+	}
+	return paths, nil
 }
 
 func scopeWithinAny(scope string, allowed []string) bool {
@@ -324,7 +360,11 @@ func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error
 					return "", err
 				}
 				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(current), target)
+					parent, err := resolveWorkspacePath(filepath.Dir(current), seen)
+					if err != nil {
+						return "", err
+					}
+					target = filepath.Join(parent, target)
 				}
 				resolved, err := resolveWorkspacePath(target, seen)
 				if err != nil {
@@ -359,12 +399,13 @@ func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error
 	}
 }
 
-func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
+func scopedPaths(workspace, name string, raw json.RawMessage) ([]string, bool, error) {
 	if !isWorkspaceScopeTool(name) {
 		return nil, false, nil
 	}
-	if name == "git_status" || name == "git_diff" || name == "git_log" {
-		return gitReadPaths(name, raw)
+	switch name {
+	case "git_status", "git_diff", "git_log", "git_show", "git_history", "git_blame", "git_search_history":
+		return gitReadPaths(workspace, name, raw)
 	}
 	var values map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &values); err != nil {
@@ -404,27 +445,50 @@ func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 	return paths, true, nil
 }
 
-func gitReadPaths(name string, raw json.RawMessage) ([]string, bool, error) {
+func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, error) {
 	var input gitScopeArguments
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &input); err != nil {
 			return nil, true, err
 		}
 	}
-	if name == "git_status" || len(input.Paths) == 0 {
+	if name == "git_status" {
 		return []string{"."}, true, nil
 	}
-	for i, value := range input.Paths {
+	workingDirectory := "."
+	if input.CWD != "" {
+		var err error
+		workingDirectory, err = workspaceRelativePath(workspace, input.CWD)
+		if err != nil {
+			return nil, true, err
+		}
+	}
+	values := input.Paths
+	if name != "git_diff" && name != "git_log" {
+		values = nil
+		if input.Path != "" {
+			values = append(values, input.Path)
+		}
+	}
+	if len(values) == 0 {
+		return []string{"."}, true, nil
+	}
+	paths := make([]string, 0, len(values))
+	for _, value := range values {
 		if value == "" {
-			return []string{""}, true, nil
+			return []string{"."}, true, nil
 		}
 		if filepath.IsAbs(value) {
-			return nil, true, errors.New("git paths must be relative to the workspace")
+			return nil, true, errors.New("git paths must be relative to the working directory")
+		}
+		clean := filepath.Clean(value)
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return nil, true, errors.New("git path escapes the working directory")
 		}
 		if strings.ContainsAny(value, `:*?[\`) {
 			return []string{"."}, true, nil
 		}
-		input.Paths[i] = filepath.Join(input.CWD, value)
+		paths = append(paths, filepath.Join(workingDirectory, value))
 	}
-	return input.Paths, true, nil
+	return paths, true, nil
 }

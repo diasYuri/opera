@@ -134,7 +134,7 @@ func toolNames(tools []ai.Tool) string {
 	return strings.Join(names, ",")
 }
 
-func TestDelegationWorktreeScopes(t *testing.T) {
+func TestDelegationScopeWorktreeScopes(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 2, 1)
@@ -161,6 +161,10 @@ func TestDelegationWorktreeScopes(t *testing.T) {
 		{"part", "read_file", `{"path":"docs/validation-05.md"}`, true},
 		{"part", "read_file", `{"path":"docs/other.md"}`, false},
 		{"part", "git_diff", `{"cwd":"internal","paths":["main.go"]}`, true},
+		{"part", "git_show", `{"cwd":"internal","path":"main.go"}`, true},
+		{"part", "git_history", `{"cwd":"internal","path":"main.go"}`, true},
+		{"part", "git_blame", `{"cwd":"internal","path":"main.go"}`, true},
+		{"part", "git_search_history", `{"cwd":"internal","path":"main.go","query":"needle"}`, true},
 		{"part", "git_diff", `{"cwd":"elsewhere","paths":["internal"]}`, false},
 		{"part", "git_diff", `{"paths":["internal","private"]}`, false},
 		{"part", "git_diff", `{"paths":["internal/../:(top)private"]}`, false},

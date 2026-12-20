@@ -153,6 +153,130 @@ func TestGuardedEffectsLockSymlinkAliasesTogether(t *testing.T) {
 	}
 }
 
+func TestGuardedEffectsResolveRelativeSymlinkTargetsFromCanonicalParent(t *testing.T) {
+	workspace := t.TempDir()
+	for _, directory := range []string{"real/dir", "real/new-dir", "new-dir"} {
+		if err := os.MkdirAll(filepath.Join(workspace, directory), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "real", "sibling.go"), []byte("target"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "sibling.go"), []byte("decoy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(workspace, "real", "dir"), filepath.Join(workspace, "alias")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink("../sibling.go", filepath.Join(workspace, "alias", "existing-link.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../new-dir", filepath.Join(workspace, "alias", "new-dir-link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		canonical string
+		alias     string
+	}{
+		{name: "existing target", canonical: "real/sibling.go", alias: "alias/existing-link.go"},
+		{name: "missing leaf", canonical: "real/new-dir/missing.go", alias: "alias/new-dir-link/missing.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertGuardedEffectAliasConflict(t, workspace, tc.canonical, tc.alias)
+		})
+	}
+}
+
+func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
+	workspace := t.TempDir()
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx := context.Background()
+	releaseWrite, err := work.acquireGuardedEffect(ctx, workspace, fileEffect("write_file", "internal/shared.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseWrite()
+	readDone := make(chan error, 1)
+	go func() {
+		request := tools.ToolRequest{RunID: "parent", Name: "git_blame", Arguments: json.RawMessage(`{"cwd":"internal","path":"shared.go"}`)}
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	releaseWrite()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("git_blame did not proceed after the overlapping write released")
+	}
+}
+
+func assertGuardedEffectAliasConflict(t *testing.T, workspace, canonicalPath, aliasPath string) {
+	t.Helper()
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	writeDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", canonicalPath)
+		request.RunID = "writer"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(writeEntered)
+			<-releaseWrite
+			return tools.ToolResponse{}, nil
+		})
+		writeDone <- err
+	}()
+	select {
+	case <-writeEntered:
+	case <-ctx.Done():
+		t.Fatal("write did not enter guarded effects")
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", aliasPath)
+		request.RunID = "reader"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	release()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("symlink-aliased read did not proceed after the write released")
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("write did not finish after it was released")
+	}
+}
+
 func TestGuardCoordinatesParentReadWithActiveChildWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

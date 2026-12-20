@@ -1530,6 +1530,21 @@ func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
 		}
 		t.Fatalf("parent could not inspect both authorized Git paths during the transition after rejection: details=%s results=%s", details, toolResults)
 	}
+	snapshot, err := runtime.Service.Store.Load(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterRejectDiff *ai.ToolResult
+	for _, message := range snapshot.Agent.Transcript {
+		if message.ToolResult != nil && message.ToolResult.ToolCallID == "integration-diff-after-reject" {
+			result := *message.ToolResult
+			afterRejectDiff = &result
+			break
+		}
+	}
+	if afterRejectDiff == nil || afterRejectDiff.IsError || !strings.Contains(fmt.Sprintf("%#v", afterRejectDiff.Content), "+replacement review") || !strings.Contains(fmt.Sprintf("%#v", afterRejectDiff.Content), "+replacement guide") {
+		t.Fatalf("post-rejection Git diff result = %+v", afterRejectDiff)
+	}
 }
 
 func TestServiceExecuteSerializesParentReadBehindChildWrite(t *testing.T) {
@@ -1611,8 +1626,15 @@ func TestServiceExecuteSerializesParentReadBehindChildWrite(t *testing.T) {
 		result execmod.Result
 		err    error
 	}, 1)
+	parentReadStarted := make(chan string, 1)
+	var parentReadOnce sync.Once
 	go func() {
-		result, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Coordinate a child write and parent read"}, nil)
+		result, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Coordinate a child write and parent read"}, func(event execmod.Event) error {
+			if event.Type == "tool_started" && event.Tool == "read_file" {
+				parentReadOnce.Do(func() { parentReadStarted <- event.RunID })
+			}
+			return nil
+		})
 		completed <- struct {
 			result execmod.Result
 			err    error
@@ -1628,11 +1650,15 @@ func TestServiceExecuteSerializesParentReadBehindChildWrite(t *testing.T) {
 		provider.mu.Unlock()
 		t.Fatalf("parent did not reach its scripted read: root=%s child=%s available=%s root tools=%s child tools=%s", rootID, childID, available, runToolErrors(context.Background(), runtime, rootID), runToolErrors(context.Background(), runtime, childID))
 	}
+	var parentReadRunID string
 	select {
-	case runID := <-provider.readEntered:
-		t.Fatalf("parent read %s entered while the child write was active", runID)
-	case <-time.After(time.Second):
+	case parentReadRunID = <-parentReadStarted:
+	case outcome := <-completed:
+		t.Fatalf("run ended before the parent read started: %+v %v", outcome.result, outcome.err)
+	case <-ctx.Done():
+		t.Fatal("parent read did not start through Service.Execute")
 	}
+	waitForEffectWaiter(t, ctx, runtime.Service.Work, parentReadRunID, provider.readEntered)
 	releaseWrite()
 	select {
 	case outcome := <-completed:
@@ -1655,6 +1681,29 @@ func TestServiceExecuteSerializesParentReadBehindChildWrite(t *testing.T) {
 	provider.mu.Unlock()
 	if writeRunID == "" || readRunID != rootID || writeRunID != childID || writeRunID == readRunID {
 		t.Fatalf("tool run IDs: root=%q child=%q write=%q read=%q", rootID, childID, writeRunID, readRunID)
+	}
+}
+
+func waitForEffectWaiter(t *testing.T, ctx context.Context, work *execmod.Work, runID string, readEntered <-chan string) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if work.EffectWaiterCount(runID) > 0 {
+			select {
+			case runID := <-readEntered:
+				t.Fatalf("parent read %s entered while the child write was active", runID)
+			default:
+			}
+			return
+		}
+		select {
+		case runID := <-readEntered:
+			t.Fatalf("parent read %s entered without waiting for the child write", runID)
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("parent read did not wait in the guarded effect queue")
+		}
 	}
 }
 
