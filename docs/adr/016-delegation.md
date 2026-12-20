@@ -40,11 +40,11 @@ aceita com essa revisão exata; qualquer outra é rejeitada, inclusive depois qu
 o pai aceita a tentativa. Registros legados sem o campo (`takeover_revision`
 zero) não preservam a chave original. Enquanto o nó está `running`, só a
 revisão `plan.Revision-1` pode repetir a transferência. Depois do aceite, a
-compatibilidade permite `plan.Revision-3` ou `plan.Revision-2` na revisão
-aceita; se o aceite avançou o plano de 5 para 6, os candidatos são 3 e 4
-(`plan.Revision-2` e `plan.Revision-1` da revisão imediatamente anterior ao
-aceite). Não é possível distinguir esses candidatos nos dados antigos. Esse é
-um compromisso explícito para repetição idempotente somente de leitura, sem
+compatibilidade permite `plan.Revision-1` ou `plan.Revision-2`. `ReviewDelegationNode`
+não incrementa `plan.Revision`: no aceite normal, a revisão continua em 5 e os
+candidatos são 4 e 3. Se o plano avançar para 6 depois do aceite, os candidatos
+são 5 e 4. Não é possível distinguir esses candidatos nos dados antigos. Esse
+é um compromisso explícito para repetição idempotente somente de leitura, sem
 mutação; revisões fora da janela são rejeitadas. Quando o pai precisa alterar escopo
 ou delegar uma nova execução, pode revisar o plano com um novo ID por entrega
 rejeitada, preservando a task e os demais nós comprometidos. Nesse caso, o
