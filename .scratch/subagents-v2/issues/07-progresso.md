@@ -4,10 +4,10 @@
 
 **Blocked by:** 05 · Solicitar correção e iniciar nova tentativa
 
-**Status:** ready-for-agent
+**Status:** done
 
 Spec: [Supervisão e recuperação de subagentes](../spec.md)
 
-- [ ] Reproduzir repetição do mesmo erro, revisão obsoleta, replanejamento equivalente e entregas inválidas. Aplicar os parâmetros iniciais da spec e apresentar ações válidas.
-- [ ] Espera por filho ativo é orientada por evento, preserva capacidade e cancela corretamente. Aprovação pendente ou progresso verificável evita falsa detecção.
-- [ ] Expor diagnóstico recuperável pelas superfícies operacionais e cobrir a política com provider roteirizado e controle determinístico de eventos.
+- [x] Reproduzir repetição do mesmo erro, revisão obsoleta, replanejamento equivalente e entregas inválidas. Aplicar os parâmetros iniciais da spec e apresentar ações válidas.
+- [x] Espera por filho ativo é orientada por evento, preserva capacidade e cancela corretamente. Aprovação pendente ou progresso verificável evita falsa detecção.
+- [x] Expor diagnóstico recuperável pelas superfícies operacionais e cobrir a política com provider roteirizado e controle determinístico de eventos.
