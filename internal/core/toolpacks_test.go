@@ -24,6 +24,8 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
+const historicalSubagentPlanSchema = `{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`
+
 type fakeSearchProvider struct{ calls int }
 
 func (*fakeSearchProvider) Capabilities() search.Capabilities { return search.Capabilities{} }
@@ -338,6 +340,7 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if hasTakeover || !hasPlan || !hasReview {
 		t.Fatalf("resumed pre-context-read checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
 	}
+	assertHistoricalSubagentPlanSchema(t, reqs)
 	_ = ai.RoleAssistant
 }
 
@@ -395,6 +398,10 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
 		t.Fatalf("resume result=%+v err=%v", result, err)
 	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "takeover.txt"))
+	if err != nil || string(data) != "legacy ok" {
+		t.Fatalf("approved write_file did not execute after pre-takeover resume: %q %v", data, err)
+	}
 	requests := resumeProvider.Requests()
 	if len(requests) == 0 {
 		t.Fatal("resume provider received no request")
@@ -419,6 +426,7 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	if hasTakeover || hasRetry || !hasPlan || !hasReview {
 		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v retry=%v plan=%v review=%v", hasTakeover, hasRetry, hasPlan, hasReview)
 	}
+	assertHistoricalSubagentPlanSchema(t, requests)
 }
 
 func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.T) {
@@ -445,6 +453,7 @@ func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.
 	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
 		t.Fatal("pre-retry composition registered subagent_retry")
 	}
+	oldGeneration := oldRuntime.Extensions.ToolGeneration()
 	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
 		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
@@ -467,6 +476,9 @@ func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.
 	result, err := resumed.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
 	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
 		t.Fatalf("pre-retry pending approval resume result=%+v err=%v", result, err)
+	}
+	if resumed.Extensions.PreRetryGeneration() != oldGeneration {
+		t.Fatalf("pre-retry generation = %q, want %q", resumed.Extensions.PreRetryGeneration(), oldGeneration)
 	}
 	writePath := filepath.Join(cfg.Paths.Workspace, "retry-generation.txt")
 	if contents, readErr := os.ReadFile(writePath); readErr != nil || string(contents) != "legacy ok" {
@@ -499,6 +511,7 @@ func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.
 	if !hasTakeover || hasRetry || hasClose {
 		t.Fatalf("resumed pre-retry checkpoint tools takeover=%v retry=%v close=%v", hasTakeover, hasRetry, hasClose)
 	}
+	assertHistoricalSubagentPlanSchema(t, requests)
 }
 
 func TestPreCloseCheckpointResumesApprovedWriteAndDelegationTools(t *testing.T) {
@@ -560,6 +573,7 @@ func TestPreCloseCheckpointResumesApprovedWriteAndDelegationTools(t *testing.T) 
 		t.Fatalf("approved write_file did not execute after pre-close resume: %q %v", data, err)
 	}
 	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"}, []string{"subagent_close"})
+	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
 }
 
 func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
@@ -634,6 +648,7 @@ func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
 				t.Fatalf("%s resume result=%+v err=%v", test.name, result, err)
 			}
 			assertScriptProviderTools(t, resumeProvider.Requests(), test.present, test.absent)
+			assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
 		})
 	}
 }
@@ -702,6 +717,9 @@ func compatibilityWorkPack(id string, excluded ...string) ToolPack {
 			if omitted[descriptor.Name] {
 				continue
 			}
+			if descriptor.Name == "subagent_plan" {
+				descriptor.InputSchema = json.RawMessage(historicalSubagentPlanSchema)
+			}
 			_, handler, ok := legacy.Get(descriptor.Name)
 			if !ok {
 				return errors.New("legacy work handler disappeared during composition")
@@ -715,26 +733,7 @@ func compatibilityWorkPack(id string, excluded ...string) ToolPack {
 }
 
 func preRetryWorkPack(id string) ToolPack {
-	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
-		legacy := tools.NewRegistry()
-		defer func() { _ = legacy.Close(ctx) }()
-		if err := pack.Work.Register(legacy); err != nil {
-			return err
-		}
-		for _, descriptor := range legacy.List() {
-			if descriptor.Name == "subagent_retry" || descriptor.Name == "subagent_close" {
-				continue
-			}
-			_, handler, ok := legacy.Get(descriptor.Name)
-			if !ok {
-				return errors.New("legacy work handler disappeared during composition")
-			}
-			if err := registry.Add(descriptor, handler); err != nil {
-				return err
-			}
-		}
-		return nil
-	}}
+	return compatibilityWorkPack(id, "subagent_retry", "subagent_close")
 }
 
 func assertScriptProviderTools(t *testing.T, requests []providers.StreamRequest, present, absent []string) {
@@ -756,6 +755,22 @@ func assertScriptProviderTools(t *testing.T, requests []providers.StreamRequest,
 			t.Errorf("resumed provider request unexpectedly included %s", name)
 		}
 	}
+}
+
+func assertHistoricalSubagentPlanSchema(t *testing.T, requests []providers.StreamRequest) {
+	t.Helper()
+	if len(requests) == 0 {
+		t.Fatal("expected at least one provider request on resume")
+	}
+	for _, tool := range requests[0].Context.Tools {
+		if tool.Name == "subagent_plan" {
+			if string(tool.InputSchema) != historicalSubagentPlanSchema {
+				t.Fatalf("resumed subagent_plan schema = %s, want historical schema without optional", tool.InputSchema)
+			}
+			return
+		}
+	}
+	t.Fatal("resumed provider request omitted subagent_plan")
 }
 
 func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs ToolPackContext, custom []ToolPack, disabled []string) error {

@@ -26,6 +26,34 @@ import (
 )
 
 type SecretLookup func(context.Context, string) (string, error)
+
+const optionalSubagentPlanSchemaField = `,"optional":{"type":"boolean","default":false}`
+
+type historicalRuntimeTools struct {
+	agent.ToolRegistry
+	descriptors []tools.ToolDescriptor
+}
+
+func (r historicalRuntimeTools) List() []tools.ToolDescriptor {
+	descriptors := slices.Clone(r.descriptors)
+	for i := range descriptors {
+		descriptors[i].InputSchema = append(json.RawMessage(nil), descriptors[i].InputSchema...)
+		descriptors[i].Capabilities = slices.Clone(descriptors[i].Capabilities)
+	}
+	return descriptors
+}
+
+func preOptionalSubagentPlanDescriptors(descriptors []tools.ToolDescriptor) []tools.ToolDescriptor {
+	historical := slices.Clone(descriptors)
+	for i := range historical {
+		if historical[i].Name == "subagent_plan" {
+			schema := strings.Replace(string(historical[i].InputSchema), optionalSubagentPlanSchemaField, "", 1)
+			historical[i].InputSchema = json.RawMessage(schema)
+		}
+	}
+	return historical
+}
+
 type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
 	PreDelegationView func(context.Context, string, string) bool
@@ -321,7 +349,6 @@ func (m *Manager) PreRetryGeneration() string {
 	return m.preRetryLocked(m.Registry.List())
 }
 
-
 func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	if m.PreTakeoverView == nil {
 		return ""
@@ -332,7 +359,7 @@ func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	if len(previous) == len(descriptors) {
 		return ""
 	}
-	return m.toolGenerationLocked(previous)
+	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
 }
 
 func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
@@ -342,7 +369,7 @@ func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
 	if len(previous) == len(descriptors) {
 		return ""
 	}
-	return m.toolGenerationLocked(previous)
+	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
 }
 
 func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
@@ -352,7 +379,7 @@ func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
 	if len(previous) == len(descriptors) {
 		return ""
 	}
-	return m.toolGenerationLocked(previous)
+	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
 }
 
 func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) string {
@@ -365,7 +392,7 @@ func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) strin
 	if len(previous) == len(descriptors) {
 		return ""
 	}
-	return m.toolGenerationLocked(previous)
+	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
 }
 
 // PreDelegationGeneration retains every other descriptor and the extension digest.
@@ -588,7 +615,8 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	}
 	info := view.Info()
 	identity, _ := agent.RuntimeIdentityFromContext(ctx)
-	descriptors := view.Tools().List()
+	runtimeTools := view.Tools()
+	descriptors := runtimeTools.List()
 
 	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
@@ -606,15 +634,20 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	preDelegationView := m.PreDelegationView
 	m.mu.Unlock()
 
+	historicalPlanSchema := false
 	if identity.RunID != "" {
 		if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
 			generation = preContextRead
+			historicalPlanSchema = true
 		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {
 			generation = preTakeover
+			historicalPlanSchema = true
 		} else if preRetry != "" && preRetryView != nil && preRetryView(ctx, identity.RunID, preRetry) {
 			generation = preRetry
+			historicalPlanSchema = true
 		} else if preClose != "" && preCloseView != nil && preCloseView(ctx, identity.RunID, preClose) {
 			generation = preClose
+			historicalPlanSchema = true
 		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
 			generation = preDelegation
 		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {
@@ -623,8 +656,14 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 			generation = withoutContext
 		}
 	}
+	if historicalPlanSchema {
+		runtimeTools = historicalRuntimeTools{
+			ToolRegistry: runtimeTools,
+			descriptors:  preOptionalSubagentPlanDescriptors(descriptors),
+		}
+	}
 	info.ID = "opera:" + identity.RunID + ":" + generation
-	wrapped, err := agent.NewRuntimeView(info, view.Tools(), view.ContextResolver(), view.Hooks(), view.Close)
+	wrapped, err := agent.NewRuntimeView(info, runtimeTools, view.ContextResolver(), view.Hooks(), view.Close)
 	if err != nil {
 		_ = view.Close()
 	}

@@ -46,7 +46,6 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
-			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
 			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preClose(metadata.ToolGeneration) &&

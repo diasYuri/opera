@@ -964,7 +964,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	var needsReview, pending bool
-	var rejected, failed, blockedDependencies []string
+	var rejected, failed, blockedRequired, blockedOptional []string
 	allAccepted := true
 	for _, node := range plan.Nodes {
 		switch node.State {
@@ -977,7 +977,11 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			allAccepted = false
 		case "pending":
 			if hasAbandonedDependency(node, plan.Nodes) {
-				blockedDependencies = append(blockedDependencies, node.ID)
+				if node.Optional {
+					blockedOptional = append(blockedOptional, node.ID)
+				} else {
+					blockedRequired = append(blockedRequired, node.ID)
+				}
 			} else {
 				pending = true
 			}
@@ -1022,8 +1026,15 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
 	}
 	blockedHint := ""
-	if len(blockedDependencies) > 0 {
-		blockedHint = fmt.Sprintf(" Assignments %s are blocked because a required prerequisite was abandoned. Revise the plan or close each dependent assignment with subagent_close and an explicit reason.", strings.Join(blockedDependencies, ", "))
+	var blockedGuidance []string
+	if len(blockedRequired) > 0 {
+		blockedGuidance = append(blockedGuidance, fmt.Sprintf("Required assignments %s are blocked because a prerequisite was abandoned. Revise the plan to resolve them.", strings.Join(blockedRequired, ", ")))
+	}
+	if len(blockedOptional) > 0 {
+		blockedGuidance = append(blockedGuidance, fmt.Sprintf("Optional assignments %s are blocked because a prerequisite was abandoned. Revise the plan or close each optional assignment with subagent_close and an explicit reason.", strings.Join(blockedOptional, ", ")))
+	}
+	if len(blockedGuidance) > 0 {
+		blockedHint = " " + strings.Join(blockedGuidance, " ")
 	}
 	if len(rejected) > 0 {
 		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_retry with the existing node ID, current attempt, plan revision, and a concise correction to start a new child run under the same assignment, or call subagent_takeover to continue as the parent. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))

@@ -113,6 +113,7 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 			{ID: "optional", Owner: "parent", Optional: true, State: "abandoned", AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 1},
 			{ID: "dependent", Owner: "child", State: "pending", DependsOn: []string{"optional"}},
 			{ID: "dependent-chain", Owner: "child", State: "pending", DependsOn: []string{"dependent"}},
+			{ID: "optional-dependent", Owner: "child", Optional: true, State: "pending", DependsOn: []string{"optional"}},
 			{ID: "cycle-one", Owner: "child", State: "pending", DependsOn: []string{"cycle-two"}},
 			{ID: "cycle-two", Owner: "child", State: "pending", DependsOn: []string{"cycle-one"}},
 		},
@@ -124,7 +125,7 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Assignments) != 5 {
+	if len(view.Assignments) != 6 {
 		t.Fatalf("assignments = %+v", view.Assignments)
 	}
 	byID := make(map[string]SupervisionAssignment, len(view.Assignments))
@@ -136,12 +137,16 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 		t.Fatalf("abandonment was projected as acceptance or omitted: %+v", closed)
 	}
 	blocked := byID["dependent"]
-	if blocked.State != "blocked_dependency" || blocked.Reason != "required_dependency_abandoned" || blocked.NextAction != "revise_or_close_assignment" || blocked.DeliveryState != "blocked" {
+	if blocked.State != "blocked_dependency" || blocked.Reason != "required_dependency_abandoned" || blocked.NextAction != "revise_plan" || blocked.DeliveryState != "blocked" {
 		t.Fatalf("required dependent was not observably blocked: %+v", blocked)
 	}
 	chained := byID["dependent-chain"]
-	if chained.State != "blocked_dependency" || chained.Reason != "required_dependency_abandoned" || chained.NextAction != "revise_or_close_assignment" {
+	if chained.State != "blocked_dependency" || chained.Reason != "required_dependency_abandoned" || chained.NextAction != "revise_plan" {
 		t.Fatalf("transitive dependent was not observably blocked: %+v", chained)
+	}
+	optionalDependent := byID["optional-dependent"]
+	if optionalDependent.State != "blocked_dependency" || optionalDependent.Reason != "required_dependency_abandoned" || optionalDependent.NextAction != "revise_or_close_assignment" {
+		t.Fatalf("optional dependent did not expose its close action: %+v", optionalDependent)
 	}
 	for _, id := range []string{"cycle-one", "cycle-two"} {
 		if cycle := byID[id]; cycle.State != "pending" {
@@ -152,40 +157,58 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 
 func TestBlockedDependencyHintPreservesRepeatedSteeringDedup(t *testing.T) {
 	for _, state := range []string{"rejected", "failed"} {
-		t.Run(state, func(t *testing.T) {
-			ctx := context.Background()
-			store := newDelegationMemoryRecords()
-			work := NewWork(store, 2, 1)
-			plan := DelegationPlan{
-				ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 2,
-				Decision: "delegate",
-				Nodes: []DelegationNode{
-					{ID: "abandoned", Owner: "parent", Optional: true, State: "abandoned"},
-					{ID: "blocked-dependent", Owner: "child", State: "pending", DependsOn: []string{"abandoned"}},
-				},
+		for _, optional := range []bool{false, true} {
+			name := state + "/required"
+			if optional {
+				name = state + "/optional"
 			}
-			if state == "rejected" {
-				plan.Nodes = append(plan.Nodes, DelegationNode{ID: "rejected", Owner: "child", State: "rejected", Rejected: "missing verification", Attempt: 1})
-			} else {
-				child := Child{ID: "failed-child", ParentID: "root", Status: ChildFailed, Outcome: Result{ID: "failed-child", State: "failed", ExitCode: 1}, attempt: 1}
-				if err := store.Put(ctx, "children", child.ID, child); err != nil {
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				store := newDelegationMemoryRecords()
+				work := NewWork(store, 2, 1)
+				plan := DelegationPlan{
+					ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 2,
+					Decision: "delegate",
+					Nodes: []DelegationNode{
+						{ID: "abandoned", Owner: "parent", Optional: true, State: "abandoned"},
+						{ID: "blocked-dependent", Owner: "child", Optional: optional, State: "pending", DependsOn: []string{"abandoned"}},
+					},
+				}
+				if state == "rejected" {
+					plan.Nodes = append(plan.Nodes, DelegationNode{ID: "rejected", Owner: "child", State: "rejected", Rejected: "missing verification", Attempt: 1})
+				} else {
+					child := Child{ID: "failed-child", ParentID: "root", Status: ChildFailed, Outcome: Result{ID: "failed-child", State: "failed", ExitCode: 1}, attempt: 1}
+					if err := store.Put(ctx, "children", child.ID, child); err != nil {
+						t.Fatal(err)
+					}
+					plan.Nodes = append(plan.Nodes, DelegationNode{ID: "failed", Owner: "child", ChildID: child.ID, State: "blocked", Rejected: "child did not complete successfully", Attempt: 1})
+				}
+				if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
 					t.Fatal(err)
 				}
-				plan.Nodes = append(plan.Nodes, DelegationNode{ID: "failed", Owner: "child", ChildID: child.ID, State: "blocked", Rejected: "child did not complete successfully", Attempt: 1})
-			}
-			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
-				t.Fatal(err)
-			}
-			a := agent.New(nil, nil)
-			decision, err := work.beforeDelegationComplete(ctx, a, "root")
-			if err != nil || decision != agent.CompletionContinue {
-				t.Fatalf("initial completion decision=%v err=%v", decision, err)
-			}
-			decision, err = work.beforeDelegationComplete(ctx, a, "root")
-			if decision != agent.CompletionAllow || err == nil {
-				t.Fatalf("repeated completion decision=%v err=%v", decision, err)
-			}
-		})
+				a := agent.New(nil, nil)
+				decision, err := work.beforeDelegationComplete(ctx, a, "root")
+				if err != nil || decision != agent.CompletionContinue {
+					t.Fatalf("initial completion decision=%v err=%v", decision, err)
+				}
+				steering := a.Snapshot().PendingSteering
+				if len(steering) == 0 || len(steering[len(steering)-1].Content) != 1 {
+					t.Fatalf("completion steering omitted blocked dependency guidance: %+v", steering)
+				}
+				text := steering[len(steering)-1].Content[0].Text
+				if optional {
+					if !strings.Contains(text, "Optional assignments blocked-dependent") || !strings.Contains(text, "close each optional assignment") {
+						t.Fatalf("optional dependent steering = %q", text)
+					}
+				} else if !strings.Contains(text, "Required assignments blocked-dependent") || !strings.Contains(text, "Revise the plan to resolve them") || strings.Contains(text, "close each required assignment") {
+					t.Fatalf("required dependent steering = %q", text)
+				}
+				decision, err = work.beforeDelegationComplete(ctx, a, "root")
+				if decision != agent.CompletionAllow || err == nil {
+					t.Fatalf("repeated completion decision=%v err=%v", decision, err)
+				}
+			})
+		}
 	}
 }
 
