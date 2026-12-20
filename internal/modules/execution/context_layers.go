@@ -250,6 +250,7 @@ func deriveFromWorkAndSupervision(
 		reason string
 	}
 	rejectedAttemptRecords := make(map[rejectedAttemptIdentity]rejectedAttemptRecord)
+	var rejectedTaskHistory []summarizer.TaskHistoryEntry
 	recordRejectedAttempt := func(rejected DelegationNode) {
 		if int(rejected.Attempt) > maxAttempt {
 			maxAttempt = int(rejected.Attempt)
@@ -272,7 +273,7 @@ func deriveFromWorkAndSupervision(
 		if rejected.ChildID != "" {
 			state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "child:"+rejected.ChildID)
 		}
-		state.History = appendClosedTaskHistory(state.History, summarizer.TaskHistoryEntry{
+		rejectedTaskHistory = append(rejectedTaskHistory, summarizer.TaskHistoryEntry{
 			TaskID:    rejected.TaskID,
 			NodeID:    rejected.ID,
 			Objective: truncateExecRunes(contextdata.RedactText(rejected.Objective), maxObjectiveRunes),
@@ -442,6 +443,7 @@ func deriveFromWorkAndSupervision(
 		}
 	}
 
+	state.History = appendRejectedTaskHistory(state.History, rejectedTaskHistory)
 	state.Attempt = maxAttempt
 
 	// 4. Derive authoritative status and next step distinguishing execution,
@@ -664,6 +666,107 @@ func appendClosedTaskHistory(history []summarizer.TaskHistoryEntry, entry summar
 	history = append(history, entry)
 	if len(history) > maxTaskHistoryItems {
 		history = history[len(history)-maxTaskHistoryItems:]
+	}
+	return history
+}
+
+func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry) []summarizer.TaskHistoryEntry {
+	type rejectedIdentity struct {
+		nodeID  string
+		attempt int
+	}
+	type taskAttempt struct {
+		taskID  string
+		attempt int
+	}
+	unique := make([]summarizer.TaskHistoryEntry, 0, len(incoming))
+	uniqueByIdentity := make(map[rejectedIdentity]int)
+	for _, entry := range incoming {
+		if entry.NodeID == "" {
+			unique = append(unique, entry)
+			continue
+		}
+		identity := rejectedIdentity{nodeID: entry.NodeID, attempt: entry.Attempt}
+		if index, ok := uniqueByIdentity[identity]; ok {
+			if strings.TrimSpace(unique[index].Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
+				unique[index].Reason = entry.Reason
+			}
+			continue
+		}
+		uniqueByIdentity[identity] = len(unique)
+		unique = append(unique, entry)
+	}
+
+	pending := make([]summarizer.TaskHistoryEntry, 0, len(unique))
+	for _, entry := range unique {
+		matched := false
+		if entry.NodeID != "" {
+			for i := range history {
+				if history[i].NodeID == entry.NodeID && history[i].Attempt == entry.Attempt {
+					if strings.TrimSpace(history[i].Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
+						history[i].Reason = entry.Reason
+					}
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			pending = append(pending, entry)
+		}
+	}
+
+	legacyByTaskAttempt := make(map[taskAttempt][]int)
+	for i := range history {
+		entry := history[i]
+		if entry.NodeID == "" && entry.Status == "rejected" {
+			key := taskAttempt{taskID: entry.TaskID, attempt: entry.Attempt}
+			legacyByTaskAttempt[key] = append(legacyByTaskAttempt[key], i)
+		}
+	}
+	incomingByTaskAttempt := make(map[taskAttempt][]int)
+	for i := range pending {
+		entry := pending[i]
+		if entry.NodeID != "" && entry.Status == "rejected" {
+			key := taskAttempt{taskID: entry.TaskID, attempt: entry.Attempt}
+			incomingByTaskAttempt[key] = append(incomingByTaskAttempt[key], i)
+		}
+	}
+	legacyMatches := make(map[int]int)
+	legacyMatchCounts := make(map[int]int)
+	incomingMatchCounts := make(map[int]int)
+	for key, legacyIndices := range legacyByTaskAttempt {
+		incomingIndices := incomingByTaskAttempt[key]
+		for _, legacyIndex := range legacyIndices {
+			legacyReason := strings.TrimSpace(history[legacyIndex].Reason)
+			for _, incomingIndex := range incomingIndices {
+				incomingReason := strings.TrimSpace(pending[incomingIndex].Reason)
+				if legacyReason != "" && incomingReason != "" && legacyReason != incomingReason {
+					continue
+				}
+				legacyMatches[legacyIndex] = incomingIndex
+				legacyMatchCounts[legacyIndex]++
+				incomingMatchCounts[incomingIndex]++
+			}
+		}
+	}
+	matchedIncoming := make(map[int]bool)
+	for legacyIndex, incomingIndex := range legacyMatches {
+		if legacyMatchCounts[legacyIndex] != 1 || incomingMatchCounts[incomingIndex] != 1 {
+			continue
+		}
+		entry := pending[incomingIndex]
+		history[legacyIndex].NodeID = entry.NodeID
+		if strings.TrimSpace(history[legacyIndex].Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
+			history[legacyIndex].Reason = entry.Reason
+		}
+		matchedIncoming[incomingIndex] = true
+	}
+	for i, entry := range pending {
+		if matchedIncoming[i] {
+			continue
+		}
+		history = appendClosedTaskHistory(history, entry)
 	}
 	return history
 }

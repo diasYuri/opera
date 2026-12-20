@@ -293,6 +293,83 @@ func TestDeriveTaskStateMergesDuplicateRejectedAttemptReasons(t *testing.T) {
 	}
 }
 
+func TestDeriveTaskStateReconcilesLegacyRejectedHistoryOnReplay(t *testing.T) {
+	var prior summarizer.TaskState
+	legacyManifest := []byte(`{"task_id":"task-repair","objective":"Repair the parser","history":[{"task_id":"task-old","objective":"Earlier objective","status":"closed","attempt":1},{"task_id":"task-repair","objective":"Repair the parser","status":"rejected","attempt":1,"reason":""},{"task_id":"task-tail","objective":"Later objective","status":"closed","attempt":2}]}`)
+	if err := json.Unmarshal(legacyManifest, &prior); err != nil {
+		t.Fatalf("decode legacy manifest: %v", err)
+	}
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{{
+			ID: "repair-v1", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "recorded durable rejection",
+		}},
+	}
+	task := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	if len(task.RejectedAttempts) != 1 || !strings.Contains(task.RejectedAttempts[0], "recorded durable rejection") {
+		t.Fatalf("durable replay produced unexpected rejection summaries: %+v", task.RejectedAttempts)
+	}
+	if len(task.History) != 3 || task.History[1].NodeID != "repair-v1" || task.History[1].Reason != "recorded durable rejection" || task.History[1].Attempt != 1 {
+		t.Fatalf("legacy rejection was not reconciled in place: %+v", task.History)
+	}
+}
+
+func TestDeriveTaskStateKeepsSameTaskAttemptForDistinctNodes(t *testing.T) {
+	prior := summarizer.TaskState{History: []summarizer.TaskHistoryEntry{{
+		TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected", Attempt: 1,
+	}}}
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "repair-a", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected", Attempt: 1, Rejected: "node A rejection"},
+			{ID: "repair-b", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected", Attempt: 1, Rejected: "node B rejection"},
+		},
+	}
+	task := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	if len(task.RejectedAttempts) != 2 || len(task.History) != 3 {
+		t.Fatalf("distinct nodes sharing task and attempt were collapsed: summaries=%+v history=%+v", task.RejectedAttempts, task.History)
+	}
+	if task.History[0].NodeID != "" || task.History[0].Reason != "" || task.History[1].NodeID != "repair-a" || task.History[1].Reason != "node A rejection" || task.History[2].NodeID != "repair-b" || task.History[2].Reason != "node B rejection" {
+		t.Fatalf("distinct node rejections were not preserved: %+v", task.History)
+	}
+}
+
+func TestDeriveTaskStateLeavesAmbiguousLegacyRejectedHistoryUnchanged(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		legacyReasons []string
+		incoming      string
+	}{
+		{name: "multiple empty candidates", legacyReasons: []string{"", ""}, incoming: "new rejection"},
+		{name: "mismatched nonempty candidates", legacyReasons: []string{"older rejection A", "older rejection B"}, incoming: "new rejection"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			prior := summarizer.TaskState{History: []summarizer.TaskHistoryEntry{
+				{TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected", Reason: test.legacyReasons[0], Attempt: 1},
+				{TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected", Reason: test.legacyReasons[1], Attempt: 1},
+			}}
+			plan := &DelegationPlan{
+				Decision: "delegate",
+				RejectedHistory: []DelegationNode{{
+					ID: "repair-current", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+					Attempt: 1, Rejected: test.incoming,
+				}},
+			}
+			task := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+			if len(task.History) != 3 {
+				t.Fatalf("ambiguous legacy history was merged: %+v", task.History)
+			}
+			if task.History[0].NodeID != "" || task.History[0].Reason != test.legacyReasons[0] || task.History[1].NodeID != "" || task.History[1].Reason != test.legacyReasons[1] {
+				t.Fatalf("ambiguous legacy entries were changed: %+v", task.History)
+			}
+			if task.History[2].NodeID != "repair-current" || task.History[2].Reason != test.incoming {
+				t.Fatalf("incoming rejection did not remain separate: %+v", task.History)
+			}
+		})
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
