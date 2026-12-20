@@ -29,6 +29,10 @@ func (s *Service) preClose(generation string) bool {
 	return generation != "" && s.PreCloseGenerationSource != nil && generation == s.PreCloseGenerationSource()
 }
 
+func (s *Service) preOptionalPlan(generation string) bool {
+	return generation != "" && s.PreOptionalPlanGenerationSource != nil && generation == s.PreOptionalPlanGenerationSource()
+}
+
 func (s *Service) preRetry(generation string) bool {
 	return generation != "" && s.PreRetryGenerationSource != nil && generation == s.PreRetryGenerationSource()
 }
@@ -47,6 +51,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
+			!s.preOptionalPlan(metadata.ToolGeneration) &&
 			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preClose(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&

@@ -56,6 +56,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
 		service.PreTakeoverGenerationSource = extensions.PreTakeoverGeneration
 		service.PreContextReadGenerationSource = extensions.PreContextReadGeneration
+		service.PreOptionalPlanGenerationSource = extensions.PreOptionalPlanGeneration
 		service.PreRetryGenerationSource = extensions.PreRetryGeneration
 		service.PreCloseGenerationSource = extensions.PreCloseGeneration
 		if !opts.Management {
