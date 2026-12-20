@@ -20,6 +20,7 @@ import (
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func TestDelegationPlanRunsIndependentNodesReviewsBeforeDependentAndKeepsParentProductive(t *testing.T) {
@@ -1338,14 +1339,14 @@ func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
 		t.Fatalf("supervised run = %+v, %v; tool results: %s", result, err, runToolErrors(ctx, runtime, result.ID))
 	}
 	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
-	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "integration" || plan.Nodes[0].State != "accepted" {
+	if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].ID != "integration-retry" || plan.Nodes[0].State != "accepted" {
 		t.Fatalf("replacement plan = %+v, %v", plan, err)
 	}
-	if len(plan.RejectedHistory) != 1 || plan.RejectedHistory[0].ID != "review" || plan.RejectedHistory[0].State != "rejected" {
+	if len(plan.RejectedHistory) != 2 || plan.RejectedHistory[0].ID != "review" || plan.RejectedHistory[0].State != "rejected" || plan.RejectedHistory[1].ID != "integration" || plan.RejectedHistory[1].State != "rejected" {
 		t.Fatalf("rejected assignment was not archived before parent review: %+v", plan.RejectedHistory)
 	}
 	toolResults := runToolErrors(ctx, runtime, result.ID)
-	if !strings.Contains(toolResults, "git_diff: error=false") || !strings.Contains(toolResults, "+replacement review") || !strings.Contains(toolResults, "+replacement guide") {
+	if !strings.Contains(toolResults, "git_diff: error=false") || !strings.Contains(toolResults, "+replacement review") || !strings.Contains(toolResults, "+replacement guide") || !strings.Contains(toolResults, "session_context_read: error=false") {
 		snapshot, _ := runtime.Service.Store.Load(ctx, result.ID)
 		var details string
 		for _, message := range snapshot.Agent.Transcript {
@@ -1353,7 +1354,202 @@ func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
 				details = string(message.ToolResult.Details)
 			}
 		}
-		t.Fatalf("parent could not inspect both authorized Git paths after replacement: details=%s results=%s", details, toolResults)
+		t.Fatalf("parent could not inspect both authorized Git paths during the transition after rejection: details=%s results=%s", details, toolResults)
+	}
+}
+
+func TestServiceExecuteSerializesParentReadBehindChildWrite(t *testing.T) {
+	cfg := configuration(t)
+	cfg.Values["policy"] = config.Value{Value: "trusted", Source: "test"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	provider := &serializedEffectProvider{
+		FakeProvider:       providertest.NewFakeProvider(),
+		writeEntered:       make(chan struct{}),
+		releaseWrite:       make(chan struct{}),
+		parentReadReturned: make(chan struct{}),
+		readEntered:        make(chan string, 1),
+	}
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(provider.releaseWrite) }) }
+	defer releaseWrite()
+	toolPack := core.ToolPack{ID: "serialized-effect-fixture", Register: func(_ context.Context, registry *tools.Registry, _ core.ToolPackContext) error {
+		if err := registry.Add(tools.ToolDescriptor{Name: "write_file", InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`)}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+			var input struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(request.Arguments, &input); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			provider.mu.Lock()
+			provider.writeRunID = request.RunID
+			provider.mu.Unlock()
+			close(provider.writeEntered)
+			select {
+			case <-provider.releaseWrite:
+				absolute := filepath.Join(cfg.Paths.Workspace, filepath.FromSlash(input.Path))
+				if err := os.MkdirAll(filepath.Dir(absolute), 0700); err != nil {
+					return tools.ToolResponse{}, err
+				}
+				if err := os.WriteFile(absolute, []byte(input.Content), 0600); err != nil {
+					return tools.ToolResponse{}, err
+				}
+				return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: "written"}}}, nil
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+		})); err != nil {
+			return err
+		}
+		if err := registry.Add(tools.ToolDescriptor{Name: "read_file", InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}`)}, tools.ToolHandlerFunc(func(_ context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+			var input struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(request.Arguments, &input); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			provider.mu.Lock()
+			provider.readRunID = request.RunID
+			provider.mu.Unlock()
+			provider.readEntered <- request.RunID
+			absolute := filepath.Join(cfg.Paths.Workspace, filepath.FromSlash(input.Path))
+			content, err := os.ReadFile(absolute)
+			if err != nil {
+				return tools.ToolResponse{}, err
+			}
+			return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(content)}}}, nil
+		})); err != nil {
+			return err
+		}
+		return nil
+	}}
+	runtime, err := core.Open(ctx, cfg, core.Options{
+		ProviderFactory:   func(context.Context, config.Resolved) (providers.Provider, error) { return provider, nil },
+		DisabledToolPacks: []string{"filesystem"},
+		ToolPacks:         []core.ToolPack{toolPack},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	completed := make(chan struct {
+		result execmod.Result
+		err    error
+	}, 1)
+	go func() {
+		result, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Coordinate a child write and parent read"}, nil)
+		completed <- struct {
+			result execmod.Result
+			err    error
+		}{result: result, err: runErr}
+	}()
+	select {
+	case <-provider.parentReadReturned:
+	case outcome := <-completed:
+		t.Fatalf("run ended before the parent read: %+v %v", outcome.result, outcome.err)
+	case <-ctx.Done():
+		provider.mu.Lock()
+		rootID, childID, available := provider.rootID, provider.childRunID, provider.childAvailable
+		provider.mu.Unlock()
+		t.Fatalf("parent did not reach its scripted read: root=%s child=%s available=%s root tools=%s child tools=%s", rootID, childID, available, runToolErrors(context.Background(), runtime, rootID), runToolErrors(context.Background(), runtime, childID))
+	}
+	select {
+	case runID := <-provider.readEntered:
+		t.Fatalf("parent read %s entered while the child write was active", runID)
+	case <-time.After(time.Second):
+	}
+	releaseWrite()
+	select {
+	case outcome := <-completed:
+		if outcome.err != nil || outcome.result.ExitCode != 0 {
+			t.Fatalf("run = %+v, %v; tool results: %s", outcome.result, outcome.err, runToolErrors(ctx, runtime, outcome.result.ID))
+		}
+		toolResults := runToolErrors(ctx, runtime, outcome.result.ID)
+		if !strings.Contains(toolResults, "read_file: error=false") || !strings.Contains(toolResults, "child update") {
+			t.Fatalf("parent read did not observe the child's write: %s", toolResults)
+		}
+		plan, err := runtime.Service.Work.GetDelegationPlan(ctx, outcome.result.ID)
+		if err != nil || len(plan.Nodes) != 1 || plan.Nodes[0].State != "accepted" {
+			t.Fatalf("child plan = %+v, %v", plan, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serialized parent and child tool calls did not complete")
+	}
+	provider.mu.Lock()
+	writeRunID, readRunID, rootID, childID := provider.writeRunID, provider.readRunID, provider.rootID, provider.childRunID
+	provider.mu.Unlock()
+	if writeRunID == "" || readRunID != rootID || writeRunID != childID || writeRunID == readRunID {
+		t.Fatalf("tool run IDs: root=%q child=%q write=%q read=%q", rootID, childID, writeRunID, readRunID)
+	}
+}
+
+type serializedEffectProvider struct {
+	*providertest.FakeProvider
+	mu                 sync.Mutex
+	rootID             string
+	childRunID         string
+	childAvailable     string
+	writeRunID         string
+	readRunID          string
+	rootTurn           int
+	childTurn          int
+	writeEntered       chan struct{}
+	releaseWrite       chan struct{}
+	parentReadReturned chan struct{}
+	readEntered        chan string
+}
+
+func (p *serializedEffectProvider) ID() string { return "openai" }
+
+func (p *serializedEffectProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.rootID == "" {
+		p.rootID = request.Options.RunID
+	}
+	isRoot := request.Options.RunID == p.rootID
+	turn := p.rootTurn
+	if isRoot {
+		p.rootTurn++
+	} else {
+		p.childRunID = request.Options.RunID
+		var available []string
+		for _, tool := range request.Context.Tools {
+			available = append(available, tool.Name)
+		}
+		p.childAvailable = strings.Join(available, ",")
+		turn = p.childTurn
+		p.childTurn++
+	}
+	p.mu.Unlock()
+	if !isRoot {
+		if turn == 0 {
+			return fakeEvents(ctx, request, toolCall("child-write", "write_file", `{"path":"internal/shared.go","content":"child update"}`))
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Child write completed."})
+	}
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan-writer", "subagent_plan", `{"decision":"delegate","reason":"serialize an overlapping parent read","nodes":[{"id":"writer","owner":"child","objective":"Write the shared file","deliverable":"Updated shared file","read_scope":["internal"],"write_scope":["internal"]}]}`))
+	case 1:
+		select {
+		case <-p.writeEntered:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		events, err := fakeEvents(ctx, request, toolCall("parent-read", "read_file", `{"path":"internal/shared.go"}`))
+		close(p.parentReadReturned)
+		return events, err
+	case 2:
+		p.mu.Lock()
+		childID := p.childRunID
+		p.mu.Unlock()
+		arguments, _ := json.Marshal(map[string]string{"id": childID})
+		return fakeEvents(ctx, request, toolCall("wait-writer", "subagent_wait", string(arguments)))
+	case 3:
+		return fakeEvents(ctx, request, toolCall("accept-writer", "subagent_review", `{"node_id":"writer","decision":"accept","evidence":"The child write completed before the parent read."}`))
+	default:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parent read completed after the child write."})
 	}
 }
 
@@ -1391,7 +1587,18 @@ func (p *parentReadAfterRejectionProvider) Stream(ctx context.Context, request p
 	case 6:
 		return fakeEvents(ctx, request, toolCall("integration-diff", "git_diff", `{"cwd":".","paths":["review.txt","docs/guide.md"]}`))
 	case 7:
-		return fakeEvents(ctx, request, toolCall("accept-integration", "subagent_review", `{"node_id":"integration","decision":"accept","evidence":"Reviewed both changed paths with git_diff."}`))
+		return fakeEvents(ctx, request,
+			toolCall("reject-integration", "subagent_review", `{"node_id":"integration","decision":"reject","evidence":"The local integration assignment is being withdrawn for the transition check."}`),
+		)
+	case 8:
+		return fakeEvents(ctx, request,
+			toolCall("integration-diff-after-reject", "git_diff", `{"cwd":".","paths":["review.txt","docs/guide.md"]}`),
+			toolCall("transition-context-read", "session_context_read", `{"action":"search","query":"review"}`),
+		)
+	case 9:
+		return fakeEvents(ctx, request, toolCall("replacement-plan", "subagent_plan", `{"decision":"delegate","reason":"retry the integration after transition reads","nodes":[{"id":"integration-retry","owner":"parent","objective":"Complete integration","deliverable":"Verified integration","read_scope":["internal"],"write_scope":["internal"]}]}`))
+	case 10:
+		return fakeEvents(ctx, request, toolCall("accept-replacement", "subagent_review", `{"node_id":"integration-retry","decision":"accept","evidence":"Transition reads completed and the replacement assignment was reviewed."}`))
 	default:
 		return fakeEvents(ctx, request, ai.TextDelta{Text: "Integrated after inspecting the rejected result."})
 	}
