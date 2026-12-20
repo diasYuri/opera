@@ -76,6 +76,26 @@ func TestQueuedIdentityAcceptsLegacyClippedLongAssignmentFields(t *testing.T) {
 	}
 }
 
+func TestQueuedIdentityAcceptsMultilineAssignmentFieldsWithSectionLabels(t *testing.T) {
+	node := DelegationNode{
+		ID: "review", Objective: "Inspect parser\nDelivery: report findings",
+		Deliverable: "Confirm parser behavior\nAvailable tools: describe the accepted behavior",
+		Owner:       "child", ReadScope: []string{"internal/parser"},
+	}
+	plan := DelegationPlan{Decision: "delegate", Nodes: []DelegationNode{node}}
+	brief, err := delegationBrief(plan, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := Child{
+		ID: "child-review", ParentID: "parent", Name: node.Objective, TaskID: node.TaskID,
+		Request: ChildRequest{ParentID: "parent", Prompt: brief},
+	}
+	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err != nil {
+		t.Fatalf("valid multiline assignment brief was rejected: %v", err)
+	}
+}
+
 func TestQueuedIdentityRejectsRemovedWriteScopeWithMatchingReadScope(t *testing.T) {
 	node := DelegationNode{ID: "review", Objective: "Inspect parser", Deliverable: "Confirm behavior", Owner: "child", ReadScope: []string{"internal/parser"}}
 	child := queuedIdentityFixture(node, "child-review", "Objective: Inspect parser\nAcceptance criteria: Confirm behavior\nDeclared read scope: internal/parser\nDeclared write scope: internal/parser\n")
