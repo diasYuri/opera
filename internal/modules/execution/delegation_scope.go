@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -14,9 +15,11 @@ import (
 )
 
 type delegationRunScope struct {
-	node        DelegationNode
-	constrained bool
-	inherited   bool
+	node                 DelegationNode
+	constrained          bool
+	inherited            bool
+	localWriteScope      []string
+	localWriteRestricted bool
 }
 
 type gitScopeArguments struct {
@@ -26,19 +29,33 @@ type gitScopeArguments struct {
 
 func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegationRunScope, error) {
 	if child, err := w.child(ctx, runID); err == nil && child.ParentID != "" {
+		scope := delegationRunScope{inherited: true}
 		plan, planErr := w.GetDelegationPlan(ctx, child.ParentID)
-		if errors.Is(planErr, sql.ErrNoRows) {
-			return delegationRunScope{inherited: true}, nil
-		}
-		if planErr != nil {
+		if planErr != nil && !errors.Is(planErr, sql.ErrNoRows) {
 			return delegationRunScope{}, planErr
 		}
-		for _, node := range append(plan.Nodes, plan.RejectedHistory...) {
-			if node.ChildID == runID {
-				return delegationRunScope{node: node, constrained: len(node.ReadScope)+len(node.WriteScope) > 0, inherited: true}, nil
+		if planErr == nil {
+			for _, node := range append(plan.Nodes, plan.RejectedHistory...) {
+				if node.ChildID == runID {
+					scope.node = node
+					scope.constrained = len(node.ReadScope)+len(node.WriteScope) > 0
+					break
+				}
 			}
 		}
-		return delegationRunScope{inherited: true}, nil
+		localPlan, localErr := w.GetDelegationPlan(ctx, runID)
+		if localErr != nil && !errors.Is(localErr, sql.ErrNoRows) {
+			return delegationRunScope{}, localErr
+		}
+		if localErr == nil {
+			for _, local := range localPlan.Nodes {
+				if local.Owner == "parent" && local.State == "running" {
+					scope.localWriteScope = append(scope.localWriteScope, local.WriteScope...)
+					scope.localWriteRestricted = true
+				}
+			}
+		}
+		return scope, nil
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return delegationRunScope{}, err
 	}
@@ -68,24 +85,25 @@ func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegat
 }
 
 func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolRequest) error {
-	if g.Work == nil || isWorkspaceControlTool(request.Name) {
+	if isWorkspaceControlTool(request.Name) {
 		return nil
-	}
-	scope, err := g.Work.delegationScopeForRun(ctx, request.RunID)
-	if err != nil || !scope.constrained {
-		return err
 	}
 	if err := g.validateGitWorkingDirectory(request); err != nil {
 		return err
 	}
-	// A parent's local assignments do not narrow the run's existing read
-	// authority. The remaining middleware chain still applies its runtime mode,
-	// profile, policy, and approval checks. Child runs keep their inherited scope.
-	if !scope.inherited && !IsWorkspaceMutation(request.Name) && isWorkspaceScopeTool(request.Name) {
+	if g.Work == nil {
+		return nil
+	}
+	scope, err := g.Work.delegationScopeForRun(ctx, request.RunID)
+	if err != nil || !scope.constrained && !scope.localWriteRestricted {
+		return err
+	}
+	write := IsWorkspaceMutation(request.Name)
+	if !write && (!scope.inherited || !scope.constrained) && isWorkspaceScopeTool(request.Name) {
 		return g.validateWorkspaceRead(request)
 	}
 	if !isWorkspaceScopeTool(request.Name) {
-		if IsWorkspaceMutation(request.Name) {
+		if write {
 			return fmt.Errorf("tool %q has an uncertain effect scope outside the declared assignment scope", request.Name)
 		}
 		return nil
@@ -97,36 +115,72 @@ func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolR
 	if !recognized || len(paths) == 0 {
 		return fmt.Errorf("tool %q has an uncertain effect scope outside the declared assignment scope", request.Name)
 	}
-	write := IsWorkspaceMutation(request.Name)
-	allowed := scope.node.WriteScope
-	if !write {
-		allowed = append(append([]string(nil), scope.node.ReadScope...), scope.node.WriteScope...)
-	}
-	if len(allowed) == 0 {
-		return fmt.Errorf("tool %q is outside the declared %s scope", request.Name, scopeKind(write))
-	}
 	for _, value := range paths {
 		relative, err := workspaceRelativePath(g.Workspace, value)
 		if err != nil {
 			return err
 		}
-		inside := false
-		for _, pathScope := range allowed {
-			pathScope = directoryScope(pathScope)
-			match, _ := path.Match(pathScope, relative)
-			if pathScope == "." || relative == pathScope || strings.HasPrefix(relative, pathScope+"/") || request.Name == "read_file" && relative != "." && match {
-				inside = true
-				break
+		if scope.inherited && scope.constrained {
+			allowed := scope.node.WriteScope
+			if !write {
+				allowed = append(append([]string(nil), scope.node.ReadScope...), scope.node.WriteScope...)
+			}
+			if err := validatePathInScope(g.Workspace, request.Name, relative, allowed, write); err != nil {
+				return err
 			}
 		}
-		if !inside {
-			if relative == "." && strings.HasPrefix(request.Name, "git_") {
-				return fmt.Errorf("%s needs repository-wide read_scope [\".\"]; for a narrower review use git_diff with literal paths inside your scope", request.Name)
+		if write && scope.localWriteRestricted {
+			if err := validatePathInScope(g.Workspace, request.Name, relative, scope.localWriteScope, true); err != nil {
+				return err
 			}
-			return fmt.Errorf("tool %q path is outside the declared assignment scope", request.Name)
+		} else if write && !scope.inherited && scope.constrained {
+			if err := validatePathInScope(g.Workspace, request.Name, relative, scope.node.WriteScope, true); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func validatePathInScope(workspace, name, relative string, allowed []string, write bool) error {
+	if len(allowed) == 0 {
+		return fmt.Errorf("tool %q is outside the declared %s scope", name, scopeKind(write))
+	}
+	for _, declaredScope := range allowed {
+		pathScope, err := workspaceScopePath(workspace, declaredScope)
+		if err != nil {
+			continue
+		}
+		pathScope = directoryScope(pathScope)
+		match, _ := path.Match(pathScope, relative)
+		if pathScope == "." || relative == pathScope || strings.HasPrefix(relative, pathScope+"/") || name == "read_file" && relative != "." && match {
+			return nil
+		}
+	}
+	if relative == "." && strings.HasPrefix(name, "git_") {
+		return fmt.Errorf("%s needs repository-wide read_scope [\".\"]; for a narrower review use git_diff with literal paths inside your scope", name)
+	}
+	return fmt.Errorf("tool %q path is outside the declared assignment scope", name)
+}
+
+func workspaceScopePath(workspace, scope string) (string, error) {
+	scope = path.Clean(filepath.ToSlash(scope))
+	wildcard := strings.IndexAny(scope, "*?[")
+	if wildcard < 0 {
+		return workspaceRelativePath(workspace, scope)
+	}
+	separator := strings.LastIndex(scope[:wildcard], "/")
+	base := "."
+	pattern := scope
+	if separator >= 0 {
+		base = scope[:separator]
+		pattern = scope[separator+1:]
+	}
+	relative, err := workspaceRelativePath(workspace, base)
+	if err != nil {
+		return "", err
+	}
+	return path.Join(relative, pattern), nil
 }
 
 func (g *Guard) validateWorkspaceRead(request tools.ToolRequest) error {
@@ -229,11 +283,19 @@ func workspaceRelativePath(workspace, value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	root, err = resolveWorkspacePath(root, make(map[string]struct{}))
+	if err != nil {
+		return "", err
+	}
 	resolved := value
 	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(root, resolved)
+		resolved = filepath.Join(workspace, resolved)
 	}
 	resolved, err = filepath.Abs(filepath.Clean(resolved))
+	if err != nil {
+		return "", err
+	}
+	resolved, err = resolveWorkspacePath(resolved, make(map[string]struct{}))
 	if err != nil {
 		return "", err
 	}
@@ -242,6 +304,59 @@ func workspaceRelativePath(workspace, value string) (string, error) {
 		return "", errors.New("tool path is outside the assignment workspace")
 	}
 	return filepath.ToSlash(relative), nil
+}
+
+func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error) {
+	value = filepath.Clean(value)
+	if _, exists := seen[value]; exists {
+		return "", fmt.Errorf("resolve workspace path %q: symlink cycle", value)
+	}
+	seen[value] = struct{}{}
+	defer delete(seen, value)
+	current := value
+	var missing []string
+	for {
+		info, err := os.Lstat(current)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(current)
+				if err != nil {
+					return "", err
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(current), target)
+				}
+				resolved, err := resolveWorkspacePath(target, seen)
+				if err != nil {
+					return "", err
+				}
+				for i := len(missing) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, missing[i])
+				}
+				return filepath.Clean(resolved), nil
+			}
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				return "", err
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			for i := len(missing) - 1; i >= 0; i-- {
+				current = filepath.Join(current, missing[i])
+			}
+			return filepath.Clean(current), nil
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
 }
 
 func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
@@ -289,8 +404,6 @@ func scopedPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 	return paths, true, nil
 }
 
-// cwd selects the Git command directory; literal paths are resolved from cwd.
-// This guard treats nonliteral pathspecs as repository-wide reads.
 func gitReadPaths(name string, raw json.RawMessage) ([]string, bool, error) {
 	var input gitScopeArguments
 	if len(raw) > 0 {

@@ -3,6 +3,8 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
@@ -74,6 +76,81 @@ func TestGuardedReadPairsCanShareAPath(t *testing.T) {
 	}
 	second()
 	first()
+}
+
+func TestGuardedEffectsLockSymlinkAliasesTogether(t *testing.T) {
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	workspace := t.TempDir()
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	if err := os.MkdirAll(filepath.Join(workspace, "internal"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(workspace, "internal"), filepath.Join(workspace, "alias")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	writeDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", "internal/shared.go")
+		request.RunID = "child-run"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(writeEntered)
+			select {
+			case <-releaseWrite:
+				return tools.ToolResponse{}, nil
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+		})
+		writeDone <- err
+	}()
+	select {
+	case <-writeEntered:
+	case <-ctx.Done():
+		t.Fatal("child write did not enter the guarded effect")
+	}
+	readEntered := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", "alias/shared.go")
+		request.RunID = "parent-run"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(readEntered)
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	select {
+	case <-readEntered:
+		t.Fatal("read through a symlink alias did not wait for the overlapping write")
+	case err := <-readDone:
+		t.Fatalf("read through a symlink alias finished before the write released: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("symlink-aliased read did not proceed after the write released")
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("child write did not finish after it was released")
+	}
 }
 
 func TestGuardCoordinatesParentReadWithActiveChildWrite(t *testing.T) {
