@@ -65,15 +65,26 @@ Dependents remain blocked when they require an abandoned prerequisite; revise
 the graph or close those dependent assignments explicitly.
 
 Supervision detects two equivalent delegation-tool errors in a row and three
-equivalent plan or review attempts without advancement. It records a hashed
-signature and hashed mark of observable progress, and exposes the count,
-threshold and recovery action through `subagent_list`, `sessions supervision`
-and `/agents`. After two invalid deliveries for one assignment, the assignment
-projection prefers `subagent_takeover`. Replanning
-while a child is queued, running or waiting for approval does not trigger the
-equivalent-plan threshold. A completed parent operation or an observable
-assignment/checkpoint change resets the equivalent-plan count. A parent can
-continue useful sibling and unrelated work while acting on the diagnostic.
+equivalent plan or idempotent review attempts without advancement. It records a
+hashed signature and hashed mark of observable progress, and exposes the count,
+threshold and preferred recovery action through `subagent_list`,
+`sessions supervision` and `/agents`. When a diagnostic is active,
+`subagent_list` returns structured details with `children` and `no_progress`;
+the diagnostic contains `kind`, `count`, `threshold`, `next_action` and
+`available_actions`. Its text also names the threshold and preferred action.
+Read-only inspections such as `subagent_list` do not advance the progress mark.
+Equivalent scope paths such as `internal`, `./internal` and `internal/` share a
+normalized plan signature. Replaying an archived rejection counts as an
+idempotent review of that attempt, and stale-review errors are tracked per node.
+After two invalid deliveries for one assignment, the assignment projection
+prefers `subagent_takeover` only while that assignment is blocked or rejected;
+pending approval resolution and uncertain-effect reconciliation keep their
+required actions. Replanning while a child is queued, running or waiting for
+approval does not trigger the equivalent-plan threshold. Verified parent work
+or an observable assignment/checkpoint change resets the equivalent-plan count,
+and stale diagnostics are suppressed as soon as their progress mark no longer
+matches current state. A parent can continue useful sibling and unrelated work
+while acting on the diagnostic.
 
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`

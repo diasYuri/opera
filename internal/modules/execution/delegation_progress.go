@@ -55,7 +55,7 @@ func (w *Work) recordDelegationNoProgress(ctx context.Context, parent, kind, sig
 		if err == nil {
 			version = doc.Version
 			if err := json.Unmarshal(doc.Data, &state); err != nil {
-				return nil, fmt.Errorf("decode delegation progress state: %w", err)
+				state = delegationProgressState{}
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
@@ -118,10 +118,16 @@ func (w *Work) delegationNoProgress(ctx context.Context, parent string) (*NoProg
 	}
 	var state delegationProgressState
 	if err := json.Unmarshal(doc.Data, &state); err != nil {
-		return nil, fmt.Errorf("decode delegation progress state: %w", err)
+		return nil, nil
 	}
 	if state.Count < state.Threshold || state.Threshold == 0 {
 		return nil, nil
+	}
+	if state.Mark != "" {
+		markHash := sha256.Sum256([]byte(w.delegationProgressMark(ctx, parent)))
+		if state.Mark != hex.EncodeToString(markHash[:]) {
+			return nil, nil
+		}
 	}
 	return &NoProgressDiagnostic{Kind: state.Kind, Count: state.Count, Threshold: state.Threshold, NextAction: state.NextAction}, nil
 }
@@ -146,7 +152,19 @@ func (w *Work) noProgressActions(ctx context.Context, parent string) []string {
 	return actions
 }
 
-func (w *Work) recordDelegationToolError(ctx context.Context, requestName, parent string, err error) error {
+func preferredNoProgressActions(actions []string, preferred string) []string {
+	if preferred == "" {
+		return actions
+	}
+	for _, action := range actions {
+		if action == preferred {
+			return actions
+		}
+	}
+	return append([]string{preferred}, actions...)
+}
+
+func (w *Work) recordDelegationToolError(ctx context.Context, requestName, parent string, err error, identities ...string) error {
 	if err == nil {
 		return nil
 	}
@@ -156,7 +174,8 @@ func (w *Work) recordDelegationToolError(ctx context.Context, requestName, paren
 		kind = "stale_review_attempt"
 		nextAction = "inspect_current_attempt_and_choose_recovery"
 	}
-	diagnostic, progressErr := w.recordDelegationNoProgress(ctx, parent, kind, requestName+":"+err.Error(), 2, nextAction, w.delegationProgressMark(ctx, parent))
+	signature := requestName + ":" + strings.Join(identities, ":") + ":" + err.Error()
+	diagnostic, progressErr := w.recordDelegationNoProgress(ctx, parent, kind, signature, 2, nextAction, w.delegationProgressMark(ctx, parent))
 	if progressErr != nil {
 		return errors.Join(err, fmt.Errorf("record no-progress diagnostic: %w", progressErr))
 	}
@@ -209,7 +228,7 @@ func (w *Work) delegationProgressMark(ctx context.Context, parent string) string
 	if w.Service != nil && w.Service.Store != nil {
 		if operations, err := w.Service.Store.Operations(ctx, parent); err == nil {
 			for _, operation := range operations {
-				if operation.State == agent.OperationPending || isNoProgressTrackedTool(operation.ToolName) {
+				if operation.State == agent.OperationPending || isNoProgressTrackedTool(operation.ToolName) || isNonMutatingProgressTool(operation.ToolName) {
 					continue
 				}
 				mark.Operations = append(mark.Operations, operationMark{ToolCallID: operation.ToolCallID, ToolName: operation.ToolName, State: string(operation.State)})
@@ -220,6 +239,18 @@ func (w *Work) delegationProgressMark(ctx context.Context, parent string) string
 	raw, _ := json.Marshal(mark)
 	hash := sha256.Sum256(raw)
 	return hex.EncodeToString(hash[:])
+}
+
+func isNonMutatingProgressTool(name string) bool {
+	switch name {
+	case "subagent_list", "subagent_read", "subagent_wait", "read_file", "list_directory", "search", "search_text", "search_ast", "outline", "find_files",
+		"definition", "references", "hover", "symbols", "callers", "callees", "git_status", "git_diff", "git_log", "git_show", "git_blame",
+		"git_history", "git_search_history", "task_list", "session_context_read", "skill_catalog", "skill_load", "skill_resource",
+		"memory.search", "memory.read", "memory.list":
+		return true
+	default:
+		return false
+	}
 }
 
 func isNoProgressTrackedTool(name string) bool {
@@ -323,25 +354,47 @@ func (w *Work) reviewAlreadyRecorded(ctx context.Context, parent, nodeID, decisi
 	if err != nil {
 		return false
 	}
-	node, ok := delegationNodeByID(plan, nodeID)
-	if !ok {
-		return false
-	}
-	currentAttempt := node.Attempt
-	if currentAttempt == 0 {
-		currentAttempt = 1
-	}
 	state := ""
 	if decision == "accept" {
 		state = "accepted"
 	} else if decision == "reject" {
 		state = "rejected"
 	}
-	if currentAttempt != attempt || node.State != state {
+	if state == "" {
 		return false
 	}
-	if decision == "accept" {
-		return node.Evidence == evidence
+	reviewMatches := func(node DelegationNode) bool {
+		if node.ID != nodeID || node.State != state {
+			return false
+		}
+		if decision == "accept" {
+			return node.Evidence == evidence
+		}
+		return node.Rejected == evidence
 	}
-	return decision == "reject" && node.Rejected == evidence
+	node, ok := delegationNodeByID(plan, nodeID)
+	if ok {
+		currentAttempt := node.Attempt
+		if currentAttempt == 0 {
+			currentAttempt = 1
+		}
+		if currentAttempt == attempt && reviewMatches(node) {
+			return true
+		}
+		for _, previous := range node.History {
+			if previous.Attempt == attempt && previous.State == state &&
+				(decision == "accept" && previous.Evidence == evidence || decision == "reject" && previous.Rejected == evidence) {
+				return true
+			}
+		}
+	}
+	if decision != "reject" {
+		return false
+	}
+	for _, archived := range plan.RejectedHistory {
+		if (archived.Owner == "parent" || archived.Attempt == attempt) && reviewMatches(archived) {
+			return true
+		}
+	}
+	return false
 }

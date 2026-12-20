@@ -63,7 +63,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 			}
 			return delegationToolResponse(plan, nil)
 		}
-		diagnostic, err := w.recordDelegationNoProgress(ctx, request.RunID, "equivalent_replanning", delegationProposalSignature(proposed), 3, "change_strategy_or_continue_useful_work", w.delegationProgressMark(ctx, request.RunID))
+		diagnostic, err := w.recordDelegationNoProgress(ctx, request.RunID, "equivalent_replanning", delegationProposalSignature(plan), 3, "change_strategy_or_continue_useful_work", w.delegationProgressMark(ctx, request.RunID))
 		if err != nil {
 			return delegationToolResponseWithNotice(plan, "The plan was recorded, but its no-progress diagnostic could not be persisted.")
 		}
@@ -179,7 +179,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 		repeatedReview := w.reviewAlreadyRecorded(ctx, request.RunID, input.NodeID, input.Decision, input.Evidence, input.Attempt)
 		plan, err := w.ReviewDelegationNode(ctx, request.RunID, input.NodeID, input.Decision, input.Evidence, input.Attempt)
 		if err != nil {
-			return delegationToolResponse(plan, w.recordDelegationToolError(ctx, request.Name, request.RunID, err))
+			return delegationToolResponse(plan, w.recordDelegationToolError(ctx, request.Name, request.RunID, err, input.NodeID))
 		}
 		if !repeatedReview {
 			if err := w.clearDelegationProgress(ctx, request.RunID); err != nil {

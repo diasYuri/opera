@@ -63,17 +63,27 @@ tentativa vigente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloquei
 o retry até reconciliação explícita. Retomar um checkpoint existente segue o Y
 e continua no mesmo run; não cria uma tentativa de correção. Depois de duas
 entregas inválidas para a mesma atribuição, a orientação e a projeção preferem
-`subagent_takeover`; um novo retry deve mudar a estratégia. A supervisão persiste
-diagnósticos sanitizados de falta de progresso por run. Dois erros equivalentes
-consecutivos apresentam inspeção do estado atual e mudança de estratégia como
-recuperação. Três replanejamentos ou revisões equivalentes sem avanço apresentam a
-mesma recuperação. A assinatura e a marca de progresso persistidas são hashes;
-não contêm texto de erro, evidência ou contexto. Operações concluídas do pai e
-mudanças observáveis em atribuições ou checkpoints reiniciam a sequência de planos
-equivalentes. Replanejamentos repetidos enquanto um filho está enfileirado,
-executando ou aguardando aprovação não contam como falta de progresso. A espera por
-filho continua orientada por conclusão ou cancelamento de evento e libera a
-capacidade ocupada pelo pai enquanto aguarda.
+`subagent_takeover`; um novo retry deve mudar a estratégia. A projeção só prefere
+`subagent_takeover` quando a atribuição atual está bloqueada ou rejeitada; a
+resolução de aprovação pendente e a reconciliação de efeito incerto preservam
+suas ações obrigatórias. A supervisão persiste diagnósticos sanitizados de falta
+de progresso por run. Dois erros equivalentes consecutivos apresentam inspeção
+do estado atual e mudança de estratégia como recuperação. Três replanejamentos
+ou revisões idempotentes equivalentes sem avanço apresentam a mesma recuperação.
+A assinatura de plano usa escopos normalizados pelo planejador, e a identidade do
+nó integra a assinatura de erro de revisão obsoleta. Replays de rejeições
+arquivadas contam como revisão idempotente da tentativa correspondente. A
+assinatura e a marca de progresso persistidas são hashes; não contêm texto de
+erro, evidência ou contexto. Ferramentas de inspeção somente leitura, incluindo
+`subagent_list`, não avançam a marca. Operações verificadas do pai e mudanças
+observáveis em atribuições ou checkpoints reiniciam a sequência de planos
+equivalentes. A projeção somente leitura suprime um diagnóstico assim que a marca
+persistida difere do progresso atual; JSON inválido do diagnóstico é ignorado sem
+bloquear a inspeção de atribuições ou resultados já concluídos. Replanejamentos
+repetidos enquanto um filho está enfileirado, executando ou aguardando aprovação
+não contam como falta de progresso. A espera por filho continua orientada por
+conclusão ou cancelamento de evento e libera a capacidade ocupada pelo pai
+enquanto aguarda.
 
 Repetir a mesma decisão para a mesma tentativa e evidência retorna o plano atual
 sem gravar uma nova decisão. Uma referência arquivada permanece consultável e,
@@ -144,7 +154,10 @@ autorização da raiz.
 Inspeção, export e projeções de supervisão são somente leitura e não iniciam
 providers ou filhos. A projeção exibe estado, tentativa, classe de evidência,
 checkpoint e próxima ação; não expõe prompts, mensagens, texto de revisão ou
-posse de processo.
+posse de processo. `subagent_list`, `sessions supervision` e `/agents` apresentam
+o diagnóstico de falta de progresso com a mesma contagem, limiar e ação
+preferencial; quando ativo, os detalhes estruturados de `subagent_list` incluem
+`children` e `no_progress`.
 
 ### Compatibilidade
 
