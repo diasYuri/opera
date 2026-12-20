@@ -130,7 +130,7 @@ func (p correctionRetryProvider) Stream(ctx context.Context, request providers.S
 			p.script.correctionReceived = correctionRetryHasPrompt(request, "Requested correction: Add a regression check for escaped delimiters.")
 		}
 		p.script.mu.Unlock()
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "The assigned result is ready for review."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Completed " + node + " with verified regression evidence.")})
 	}
 	turn := p.script.rootTurn
 	p.script.rootTurn++

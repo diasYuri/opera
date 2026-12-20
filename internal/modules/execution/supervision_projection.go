@@ -195,6 +195,8 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 	childDelivery := ""
 	if hasChild {
 		childDelivery = classifyChildDelivery(child, node.DeliveryContractVersion)
+	} else if node.Owner == "child" && node.DeliveryContractVersion > 0 && state == "review" {
+		childDelivery = "invalid"
 	}
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
@@ -214,7 +216,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		assignment.RunID = child.ID
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
-		if !child.retryAt.IsZero() {
+		if child.Status != ChildCanceled && !child.retryAt.IsZero() {
 			retryAt := child.retryAt
 			assignment.RetryAt = &retryAt
 		}
@@ -224,7 +226,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		}
 	}
 	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
-	if hasChild && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
+	if node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
 		if !requiredRecoveryAction(assignment.NextAction) {
 			switch childDelivery {
 			case "partial":
@@ -280,7 +282,7 @@ func rejectedDeliveryCount(node DelegationNode) int {
 
 func requiredRecoveryAction(action string) bool {
 	switch action {
-	case "resolve_child_approval", "reconcile_uncertain_effect", "wait_for_retry":
+	case "resolve_child_approval", "reconcile_uncertain_effect", "wait_for_retry", "resume_parent_explicitly":
 		return true
 	default:
 		return false
@@ -310,7 +312,7 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 		assignment.Elapsed = childElapsed(child, now)
 		assignment.Evidence = childEvidence(child)
 		if node.DeliveryState == "" {
-			assignment.DeliveryState = childDeliveryState(child)
+			assignment.DeliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
 		}
 		if child.attempt > assignment.Attempt {
 			assignment.Attempt = child.attempt
@@ -415,7 +417,7 @@ func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, RunState: string(child.Status), AssignmentOwner: "child",
 		DeliveryState: childDeliveryState(child), Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
 	}
-	if !child.retryAt.IsZero() {
+	if child.Status != ChildCanceled && !child.retryAt.IsZero() {
 		retryAt := child.retryAt
 		assignment.RetryAt = &retryAt
 	}
@@ -509,7 +511,7 @@ func assignmentReasonAction(state string, child Child, hasChild, dependenciesAcc
 		if child.ExplicitCancel {
 			return "explicitly_canceled", "review_or_replan"
 		}
-		if !child.retryAt.IsZero() && child.retryAt.After(now) {
+		if child.Status != ChildCanceled && !child.retryAt.IsZero() && child.retryAt.After(now) {
 			return "retry_scheduled", "wait_for_retry"
 		}
 	}

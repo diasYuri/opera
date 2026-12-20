@@ -240,6 +240,7 @@ func (w *Work) CancelChild(ctx context.Context, parent, id string) error {
 			child.ExplicitCancel = true
 			child.Status = ChildCanceled
 			child.DeliveryState = "canceled"
+			child.retryAt = time.Time{}
 			child.Error = ""
 			child.LegacyResult = nil
 			child.Outcome = Result{ID: child.ID, SessionID: child.Outcome.SessionID, State: "canceled", ExitCode: 130, Checkpoint: child.Outcome.Checkpoint}
