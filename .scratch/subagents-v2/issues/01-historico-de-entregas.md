@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 Spec: [Supervisão e recuperação de subagentes](../spec.md)
 
-- [ ] Listagem, inspeção CLI, TUI e visão do modelo distinguem run concluído, entrega aceita e entrega rejeitada arquivada. Um filho arquivado jamais reaparece como legado aguardando revisão.
-- [ ] Revisão repetida da mesma decisão é idempotente. Referência arquivada aponta para o histórico e para a tentativa vigente quando existir. Referência alheia preserva o isolamento da árvore.
-- [ ] Uma regressão offline pelo runner cobre rejeição, novo plano, listagem, revisão obsoleta e exclusão da evidência rejeitada da síntese. Preservar acesso e contratos da geração legada.
+- [x] Listagem, inspeção CLI, TUI e visão do modelo distinguem run concluído, entrega aceita e entrega rejeitada arquivada. Um filho arquivado jamais reaparece como legado aguardando revisão.
+- [x] Revisão repetida da mesma decisão é idempotente. Referência arquivada aponta para o histórico e para a tentativa vigente quando existir. Referência alheia preserva o isolamento da árvore.
+- [x] Uma regressão offline pelo runner cobre rejeição, novo plano, listagem, revisão obsoleta e exclusão da evidência rejeitada da síntese. Preservar acesso e contratos da geração legada.
