@@ -104,11 +104,11 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 	for range 8 {
 		doc, err := w.Store.Get(ctx, "children", child.ID)
 		if err != nil {
-			return err
+			return executionInfrastructureError("load child record for finalization", err)
 		}
 		var current Child
 		if err := json.Unmarshal(doc.Data, &current); err != nil {
-			return err
+			return executionInfrastructureError("decode child record for finalization", err)
 		}
 		if current.attempt != child.attempt {
 			return ErrChildOwned
@@ -138,6 +138,9 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 				current.Status = ChildFailed
 				current.Outcome.State = "in_doubt"
 				current.Outcome.ExitCode = 4
+			case errors.Is(runErr, ErrExecutionInfrastructure):
+				current.Status = ChildFailed
+				current.Outcome.State = childInfrastructureErrorState
 			case errors.Is(runErr, context.Canceled), errors.Is(runErr, context.DeadlineExceeded), result.ExitCode == 130:
 				current.Status = ChildInterrupted
 			case runErr != nil:
@@ -149,7 +152,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 					current.Outcome.ExitCode = 4
 					current.Error = retryErr.Error()
 				} else if retryErr != nil {
-					return retryErr
+					return executionInfrastructureError("inspect child recovery checkpoint", retryErr)
 				} else if retryable && current.retryCount < maxAutomaticChildRetries {
 					current.Status = ChildInterrupted
 					current.retryCount++
@@ -173,7 +176,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 			if err := w.casChild(ctx, current, doc.Version); errors.Is(err, records.ErrConflict) {
 				continue
 			} else if err != nil {
-				return err
+				return executionInfrastructureError("persist child finalization", err)
 			}
 			return nil
 		}
@@ -184,7 +187,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 		}
 		return ErrChildOwned
 	}
-	return records.ErrConflict
+	return executionInfrastructureError("finalize child after repeated record conflicts", records.ErrConflict)
 }
 
 func newOwnerToken() string {
