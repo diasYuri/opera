@@ -118,7 +118,7 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	if code := f.app.Run([]string{"sessions", "supervision", runID, "--format=jsonl"}); code != 0 {
 		t.Fatalf("sessions supervision returned %d: %s", code, f.err.String())
 	}
-	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`, `"next_action":"request_correction_retry_or_takeover"`, `"kind":"repeated_error"`, `"threshold":2`, `"inspect_current_supervision_and_change_strategy"`} {
+	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`, `"next_action":"request_correction_retry_or_takeover"`, `"kind":"repeated_error"`, `"threshold":2`, `"available_actions":["inspect_current_supervision_and_change_strategy","inspect_current_supervision","continue_useful_work","change_strategy","continue_parent_work","request_correction_retry_or_takeover"]`} {
 		if !strings.Contains(f.out.String(), want) {
 			t.Fatalf("sessions supervision omitted %s: %s", want, f.out.String())
 		}

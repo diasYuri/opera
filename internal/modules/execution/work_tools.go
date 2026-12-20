@@ -260,7 +260,6 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				return tools.ToolResponse{}, err
 			}
 			if noProgress != nil {
-				noProgress.AvailableActions = preferredNoProgressActions(w.noProgressActions(ctx, req.RunID), noProgress.NextAction)
 				value = struct {
 					Children   []Child               `json:"children"`
 					NoProgress *NoProgressDiagnostic `json:"no_progress"`

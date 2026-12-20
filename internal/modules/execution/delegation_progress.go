@@ -133,16 +133,20 @@ func (w *Work) delegationNoProgress(ctx context.Context, parent string) (*NoProg
 }
 
 func (w *Work) noProgressActions(ctx context.Context, parent string) []string {
-	actions := []string{"inspect_current_supervision", "continue_useful_work", "change_strategy"}
 	snapshot, err := w.Supervision(ctx, parent)
 	if err != nil {
-		return actions
+		return []string{"inspect_current_supervision", "continue_useful_work", "change_strategy"}
 	}
+	return noProgressActionsForAssignments(snapshot.Assignments)
+}
+
+func noProgressActionsForAssignments(assignments []SupervisionAssignment) []string {
+	actions := []string{"inspect_current_supervision", "continue_useful_work", "change_strategy"}
 	seen := make(map[string]bool, len(actions))
 	for _, action := range actions {
 		seen[action] = true
 	}
-	for _, assignment := range snapshot.Assignments {
+	for _, assignment := range assignments {
 		if assignment.Archived || assignment.NextAction == "" || seen[assignment.NextAction] {
 			continue
 		}

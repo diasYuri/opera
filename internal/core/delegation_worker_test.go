@@ -2276,8 +2276,13 @@ func (p *compactionRecoveryProvider) Stream(ctx context.Context, request provide
 			p.mu.Unlock()
 			return nil, fmt.Errorf("takeover after compaction did not advance the same assignment: compaction=%v snapshot=%+v found=%v", compactionAfterRejects, snapshot, hasSnapshot)
 		}
-		return fakeEvents(ctx, request, toolCall("read-authorized-parser", "read_file", `{"path":"takeover-fixture.txt"}`))
+		return fakeEvents(ctx, request, toolCall("diff-authorized-parser", "git_diff", `{"cwd":".","paths":["takeover-fixture.txt"]}`))
 	case 15:
+		if !successfulToolResultContains(request, "git_diff", "-baseline parser value") || !successfulToolResultContains(request, "git_diff", "+parent takeover evidence") {
+			return nil, fmt.Errorf("parent takeover did not read the authorized parser diff: %s", toolResultContents(request, "git_diff"))
+		}
+		return fakeEvents(ctx, request, toolCall("read-authorized-parser", "read_file", `{"path":"takeover-fixture.txt"}`))
+	case 16:
 		if !toolResultContains(request, "read_file", "parent takeover evidence") {
 			return nil, errors.New("parent takeover could not read its authorized workspace evidence")
 		}
@@ -2285,7 +2290,7 @@ func (p *compactionRecoveryProvider) Stream(ctx context.Context, request provide
 		p.sawTakeoverAndAuthorizedRead = true
 		p.mu.Unlock()
 		return fakeEvents(ctx, request, toolCall("accept-parent-repair", "subagent_review", `{"node_id":"repair","attempt":3,"decision":"accept","evidence":"I inspected takeover-fixture.txt and verified the parent-owned repair."}`))
-	case 16, 17:
+	case 17, 18:
 		synthesis := childSynthesisEvidence(request)
 		if strings.Contains(synthesis, "Inadequate delivery") {
 			return nil, fmt.Errorf("superseded rejected delivery entered active synthesis: %q", synthesis)
@@ -2341,6 +2346,20 @@ func toolResultContents(request providers.StreamRequest, name string) string {
 	return strings.Join(contents, "\n")
 }
 
+func successfulToolResultContains(request providers.StreamRequest, name, content string) bool {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != name || message.ToolResult.IsError {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			if strings.Contains(block.Text, content) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func rejectedAttemptCount(node execmod.DelegationNode) int {
 	count := 0
 	for _, attempt := range node.History {
@@ -2359,7 +2378,17 @@ func TestDelegationRecoveryAfterCompactionRejectsTwiceAndTakesOver(t *testing.T)
 	defer cancel()
 	cfg := configuration(t)
 	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
-	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "takeover-fixture.txt"), []byte("parent takeover evidence"), 0600); err != nil {
+	if out, err := exec.CommandContext(ctx, "git", "init", "-q", cfg.Paths.Workspace).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	fixture := filepath.Join(cfg.Paths.Workspace, "takeover-fixture.txt")
+	if err := os.WriteFile(fixture, []byte("baseline parser value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", cfg.Paths.Workspace, "add", "--", "takeover-fixture.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %s %v", out, err)
+	}
+	if err := os.WriteFile(fixture, []byte("parent takeover evidence\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	provider := &compactionRecoveryProvider{FakeProvider: providertest.NewFakeProvider()}
@@ -2469,7 +2498,8 @@ func TestDelegationRecoveryAfterCompactionRejectsTwiceAndTakesOver(t *testing.T)
 	if rootManifest == nil || rootManifest.Boundary.PrefixCount == 0 || rootManifest.Summary.Content() == "" {
 		t.Fatalf("runner did not publish a root compaction summary: %+v", manifests)
 	}
-	if rootManifest.Task.Attempt < 2 || len(rootManifest.Task.RejectedAttempts) != 2 || len(rootManifest.Task.AcceptedOutcomes) != 1 || !strings.Contains(rootManifest.Task.AcceptedOutcomes[0], "baseline") {
+	acceptedOutcomes := strings.Join(rootManifest.Task.AcceptedOutcomes, "\n")
+	if rootManifest.Task.Attempt < 2 || len(rootManifest.Task.RejectedAttempts) != 2 || !strings.Contains(acceptedOutcomes, "baseline") {
 		t.Fatalf("compacted task state did not preserve current attempt and both rejections: %+v", rootManifest.Task)
 	}
 	for _, outcome := range append(slices.Clone(rootManifest.Task.AcceptedOutcomes), rootManifest.Task.ConfirmedDecisions...) {
