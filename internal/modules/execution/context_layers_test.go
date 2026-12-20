@@ -576,6 +576,146 @@ func TestDeriveTaskStateRetainsNewRejectionWithOverlappingLegacyRecordsAtCap(t *
 	}
 }
 
+func TestDeriveTaskStateArchivesCurrentRejectionAtCap(t *testing.T) {
+	makeArchived := func(id string) DelegationNode {
+		return DelegationNode{
+			ID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "node " + id + " rejection",
+		}
+	}
+	firstPlan := &DelegationPlan{Decision: "delegate"}
+	for _, id := range []string{"b", "c", "d", "e", "f", "g", "h", "i", "k", "l"} {
+		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, makeArchived(id))
+	}
+	firstPlan.Nodes = []DelegationNode{makeArchived("j")}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	secondPlan := &DelegationPlan{
+		Decision:        "delegate",
+		RejectedHistory: append([]DelegationNode{makeArchived("j")}, firstPlan.RejectedHistory...),
+	}
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.History) != 10 || second.History[9].NodeID != "repair-j" {
+		t.Fatalf("expected archived current rejection repair-j at tail, got %+v", second.History)
+	}
+	third := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, second, 4)
+	for i := range second.History {
+		if third.History[i].NodeID != second.History[i].NodeID {
+			t.Fatalf("replay rotated history at %d: second=%+v third=%+v", i, second.History, third.History)
+		}
+	}
+}
+
+func TestDeriveTaskStateOrdersSummariesAndLatestFailureAfterLegacyBackfill(t *testing.T) {
+	prior := summarizer.TaskState{}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
+		prior.History = append(prior.History, summarizer.TaskHistoryEntry{
+			NodeID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected",
+			Attempt: 1, Reason: "node " + id + " rejection",
+		})
+	}
+	prior.History = append(prior.History, summarizer.TaskHistoryEntry{
+		TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected", Reason: "node k rejection", Attempt: 1,
+	})
+	plan := &DelegationPlan{Decision: "delegate"}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"} {
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "node " + id + " rejection",
+		})
+	}
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	if len(got.History) != 10 || got.History[8].NodeID != "repair-k" || got.History[9].NodeID != "repair-j" {
+		t.Fatalf("unexpected history tail after legacy backfill: %+v", got.History)
+	}
+	if len(got.RejectedAttempts) != 11 || !strings.Contains(got.RejectedAttempts[9], "repair-k") || !strings.Contains(got.RejectedAttempts[10], "repair-j") {
+		t.Fatalf("unexpected summary tail after legacy backfill: %+v", got.RejectedAttempts)
+	}
+	if !strings.Contains(got.FailureOrUncertainty, "repair-j") {
+		t.Fatalf("expected latest failure to name repair-j, got %q", got.FailureOrUncertainty)
+	}
+}
+
+func TestDeriveTaskStatePreservesMixedManifestHistoryOrderWithoutSummaryParsing(t *testing.T) {
+	prior := summarizer.TaskState{
+		RejectedAttempts: []string{"repair-c without colon", "repair-b: node b rejection", "repair-a: node a rejection"},
+		History: []summarizer.TaskHistoryEntry{
+			{NodeID: "repair-c", TaskID: "task-repair", Status: "rejected", Attempt: 1, Reason: "node c rejection"},
+			{NodeID: "repair-b", TaskID: "task-repair", Status: "rejected", Attempt: 1, Reason: "node b rejection"},
+			{NodeID: "repair-a", TaskID: "task-repair", Status: "rejected", Attempt: 1, Reason: "node a rejection"},
+		},
+	}
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "repair-a", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "node a rejection"},
+			{ID: "repair-b", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "node b rejection"},
+			{ID: "repair-c", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "node c rejection"},
+		},
+	}
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	if len(got.RejectedAttempts) != 3 {
+		t.Fatalf("expected 3 summaries, got %+v", got.RejectedAttempts)
+	}
+	if !strings.Contains(got.RejectedAttempts[0], "repair-c") || !strings.Contains(got.RejectedAttempts[1], "repair-b") || !strings.Contains(got.RejectedAttempts[2], "repair-a") {
+		t.Fatalf("expected summaries to follow history order [c, b, a], got %+v", got.RejectedAttempts)
+	}
+}
+
+func TestDeriveTaskStateFiltersArchivedRejectionsBeforeSelectingNodeTask(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "node-b", TaskID: "task-b", Objective: "Task B", Owner: "child", State: "rejected", Attempt: 1, Rejected: "task b failure"},
+			{ID: "node-c", TaskID: "task-c", Objective: "Task C", Owner: "child", State: "rejected", Attempt: 1, Rejected: "task c failure"},
+		},
+		Nodes: []DelegationNode{
+			{ID: "node-c-2", TaskID: "task-c", Objective: "Task C", Owner: "child", State: "running", Attempt: 2},
+		},
+	}
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	if got.TaskID != "task-c" {
+		t.Fatalf("expected task-c selected, got %q", got.TaskID)
+	}
+	if len(got.RejectedAttempts) != 1 || !strings.Contains(got.RejectedAttempts[0], "node-c") {
+		t.Fatalf("expected only task-c rejection retained, got %+v", got.RejectedAttempts)
+	}
+	if !strings.Contains(got.FailureOrUncertainty, "node-c") || strings.Contains(got.FailureOrUncertainty, "node-b") {
+		t.Fatalf("expected failure scoped to task-c, got %q", got.FailureOrUncertainty)
+	}
+}
+
+func TestDeriveTaskStateHandlesAmbiguousNodeIDsWithoutSummaryParsing(t *testing.T) {
+	firstPlan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "attempt", TaskID: "task-weird", Objective: "Weird 1", Owner: "child", State: "rejected", Attempt: 0, Rejected: "real attempt node"},
+			{ID: "", ChildID: "child-empty", TaskID: "task-weird", Objective: "Weird 2", Owner: "child", State: "rejected", Attempt: 1, Rejected: "empty id"},
+			{ID: "ns:node", TaskID: "task-weird", Objective: "Weird 3", Owner: "child", State: "rejected", Attempt: 2, Rejected: "colon id"},
+			{ID: "foo (attempt 1)", TaskID: "task-weird", Objective: "Weird 4", Owner: "child", State: "rejected", Attempt: 3, Rejected: "attempt suffix id"},
+		},
+	}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	reordered := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			firstPlan.RejectedHistory[3],
+			firstPlan.RejectedHistory[2],
+			firstPlan.RejectedHistory[1],
+			firstPlan.RejectedHistory[0],
+		},
+	}
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: reordered}, SupervisionProjection{Plan: reordered}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.RejectedAttempts) != 4 {
+		t.Fatalf("expected 4 summaries, got %+v", second.RejectedAttempts)
+	}
+	if !strings.Contains(second.RejectedAttempts[0], "real attempt node") ||
+		!strings.Contains(second.RejectedAttempts[1], "colon id") ||
+		!strings.Contains(second.RejectedAttempts[2], "attempt suffix id") ||
+		!strings.Contains(second.RejectedAttempts[3], "empty id") {
+		t.Fatalf("unexpected summary order for ambiguous node IDs: %+v", second.RejectedAttempts)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{

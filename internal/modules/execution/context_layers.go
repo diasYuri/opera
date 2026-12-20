@@ -252,6 +252,18 @@ func deriveFromWorkAndSupervision(
 		reason string
 	}
 	rejectedAttemptRecords := make(map[rejectedAttemptIdentity]rejectedAttemptRecord)
+	var rejectedSummaryIdentities []rejectedSummaryIdentity
+	appendRejectedSummary := func(text string, nodeID string, attempt int, hasIdentity bool) {
+		before := len(state.RejectedAttempts)
+		state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, text)
+		if len(state.RejectedAttempts) > before {
+			rejectedSummaryIdentities = append(rejectedSummaryIdentities, rejectedSummaryIdentity{
+				nodeID:      nodeID,
+				attempt:     attempt,
+				hasIdentity: hasIdentity,
+			})
+		}
+	}
 	var rejectedTaskHistory []summarizer.TaskHistoryEntry
 	recordRejectedAttempt := func(rejected DelegationNode) {
 		if int(rejected.Attempt) > maxAttempt {
@@ -268,6 +280,11 @@ func deriveFromWorkAndSupervision(
 		} else {
 			rejectedAttemptRecords[identity] = rejectedAttemptRecord{index: len(state.RejectedAttempts), reason: reason}
 			state.RejectedAttempts = append(state.RejectedAttempts, formatRejectedAttempt(rejected))
+			rejectedSummaryIdentities = append(rejectedSummaryIdentities, rejectedSummaryIdentity{
+				nodeID:      rejected.ID,
+				attempt:     int(rejected.Attempt),
+				hasIdentity: rejected.ID != "",
+			})
 		}
 		if rejected.ID != "" {
 			state.EvidenceRefs = appendUniqueExecString(state.EvidenceRefs, "node:"+rejected.ID)
@@ -300,6 +317,14 @@ func deriveFromWorkAndSupervision(
 	// 2. Process rejected history first: rejected attempts MUST NEVER enter
 	// ConfirmedDecisions or AcceptedOutcomes!
 	if plan != nil {
+		if state.TaskID == "" {
+			for _, node := range plan.Nodes {
+				if node.TaskID != "" {
+					state.TaskID = node.TaskID
+					break
+				}
+			}
+		}
 		for _, rej := range plan.RejectedHistory {
 			if state.TaskID != "" && rej.TaskID != "" && rej.TaskID != state.TaskID {
 				continue
@@ -364,7 +389,7 @@ func deriveFromWorkAndSupervision(
 				allAccepted = false
 				hasBlocked = true
 				summary := formatRejectedAttempt(node)
-				state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, summary)
+				appendRejectedSummary(summary, node.ID, int(node.Attempt), node.ID != "")
 				failures = appendUniqueExecString(failures, summary)
 
 			case "review":
@@ -426,7 +451,7 @@ func deriveFromWorkAndSupervision(
 			case "rejected":
 				hasBlocked = true
 				rejText := fmt.Sprintf("assignment %s rejected (%s)", nonEmptyID(a.NodeID, a.RunID), a.Reason)
-				state.RejectedAttempts = appendUniqueExecString(state.RejectedAttempts, rejText)
+				appendRejectedSummary(rejText, "", 0, false)
 				failures = appendUniqueExecString(failures, rejText)
 			case "blocked", "blocked_approval", "interrupted", "canceled":
 				hasBlocked = true
@@ -439,13 +464,15 @@ func deriveFromWorkAndSupervision(
 		}
 	}
 
-	priorRejectedOrder := extractPriorRejectedOrder(prior, state.TaskID)
-	state.RejectedAttempts = orderRejectedAttemptSummaries(state.RejectedAttempts, priorRejectedOrder)
-	if rejectedForTask > 0 && len(failures) == 0 && !allAccepted {
+	priorObservedOrder := extractObservedRejectedOrder(prior, state.TaskID)
+	state.History = appendRejectedTaskHistory(state.History, rejectedTaskHistory, priorObservedOrder)
+	finalObservedOrder := buildFinalRejectedHistoryOrder(priorObservedOrder, rejectedTaskHistory, state.History, state.TaskID)
+	state.ObservedRejectedHistory = toRejectedAttemptIdentities(finalObservedOrder)
+	state.RejectedAttempts = orderRejectedAttemptSummaries(state.RejectedAttempts, rejectedSummaryIdentities, finalObservedOrder)
+	if rejectedForTask > 0 && len(state.RejectedAttempts) > 0 && len(failures) == 0 && !allAccepted {
 		latestRej := state.RejectedAttempts[len(state.RejectedAttempts)-1]
 		failures = appendUniqueExecString(failures, "prior attempt rejected: "+latestRej)
 	}
-	state.History = appendRejectedTaskHistory(state.History, rejectedTaskHistory, priorRejectedOrder)
 	state.Attempt = maxAttempt
 
 	// 4. Derive authoritative status and next step distinguishing execution,
@@ -672,7 +699,7 @@ func appendClosedTaskHistory(history []summarizer.TaskHistoryEntry, entry summar
 	return history
 }
 
-func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, priorRejected []rejectedNodeAttempt) []summarizer.TaskHistoryEntry {
+func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, priorRejected []observedRejectedRecord) []summarizer.TaskHistoryEntry {
 	type taskAttempt struct {
 		taskID  string
 		attempt int
@@ -704,7 +731,7 @@ func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, 
 		matched := false
 		if entry.NodeID != "" {
 			for i := range history {
-				if history[i].NodeID == entry.NodeID && history[i].Attempt == entry.Attempt {
+				if history[i].Status == "rejected" && history[i].NodeID == entry.NodeID && history[i].Attempt == entry.Attempt && (history[i].TaskID == "" || entry.TaskID == "" || history[i].TaskID == entry.TaskID) {
 					if strings.TrimSpace(history[i].Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
 						history[i].Reason = entry.Reason
 					}
@@ -767,8 +794,8 @@ func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, 
 		matchedPending[pendingIndex] = true
 	}
 	priorRejectedSet := make(map[rejectedNodeAttempt]struct{}, len(priorRejected))
-	for _, id := range priorRejected {
-		priorRejectedSet[id] = struct{}{}
+	for _, rec := range priorRejected {
+		priorRejectedSet[rejectedNodeAttempt{nodeID: rec.nodeID, attempt: rec.attempt}] = struct{}{}
 	}
 	historyAtCap := len(history) >= maxTaskHistoryItems
 	for i, entry := range pending {
@@ -790,100 +817,139 @@ type rejectedNodeAttempt struct {
 	attempt int
 }
 
-func parseRejectedAttemptSummaryIdentity(summary string) (rejectedNodeAttempt, bool) {
-	trimmed := strings.TrimSpace(summary)
-	if trimmed == "" {
-		return rejectedNodeAttempt{}, false
-	}
-	head, _, hasColon := strings.Cut(trimmed, ":")
-	if !hasColon {
-		return rejectedNodeAttempt{}, false
-	}
-	head = strings.TrimSpace(head)
-	if head == "" || head == "attempt" {
-		return rejectedNodeAttempt{}, false
-	}
-	if open := strings.LastIndex(head, " (attempt "); open >= 0 && strings.HasSuffix(head, ")") {
-		nodeID := strings.TrimSpace(head[:open])
-		rawAttempt := strings.TrimSuffix(head[open+len(" (attempt "):], ")")
-		attempt := 0
-		for _, r := range rawAttempt {
-			if r < '0' || r > '9' {
-				return rejectedNodeAttempt{}, false
-			}
-			attempt = attempt*10 + int(r-'0')
-		}
-		if nodeID == "" {
-			return rejectedNodeAttempt{}, false
-		}
-		return rejectedNodeAttempt{nodeID: nodeID, attempt: attempt}, true
-	}
-	return rejectedNodeAttempt{nodeID: head}, true
+type rejectedSummaryIdentity struct {
+	nodeID      string
+	attempt     int
+	hasIdentity bool
 }
 
-func extractPriorRejectedOrder(prior summarizer.TaskState, taskID string) []rejectedNodeAttempt {
+type observedRejectedRecord struct {
+	taskID  string
+	nodeID  string
+	attempt int
+}
+
+func matchesObservedTask(entryTaskID, activeTaskID string) bool {
+	return activeTaskID == "" || entryTaskID == "" || entryTaskID == activeTaskID
+}
+
+func extractObservedRejectedOrder(prior summarizer.TaskState, taskID string) []observedRejectedRecord {
 	seen := make(map[rejectedNodeAttempt]struct{})
-	var order []rejectedNodeAttempt
-	add := func(id rejectedNodeAttempt) {
-		if id.nodeID == "" {
+	var order []observedRejectedRecord
+	add := func(rec observedRejectedRecord) {
+		if rec.nodeID == "" || !matchesObservedTask(rec.taskID, taskID) {
 			return
 		}
-		if _, ok := seen[id]; ok {
+		key := rejectedNodeAttempt{nodeID: rec.nodeID, attempt: rec.attempt}
+		if _, ok := seen[key]; ok {
 			return
 		}
-		seen[id] = struct{}{}
-		order = append(order, id)
+		seen[key] = struct{}{}
+		order = append(order, rec)
 	}
-	if prior.TaskID == "" || taskID == "" || prior.TaskID == taskID {
-		for _, summary := range prior.RejectedAttempts {
-			if id, ok := parseRejectedAttemptSummaryIdentity(summary); ok {
-				add(id)
-			}
-		}
+	for _, rec := range prior.ObservedRejectedHistory {
+		add(observedRejectedRecord{taskID: rec.TaskID, nodeID: rec.NodeID, attempt: rec.Attempt})
 	}
 	for _, entry := range prior.History {
-		if entry.Status == "rejected" && entry.NodeID != "" && (taskID == "" || entry.TaskID == "" || entry.TaskID == taskID) {
-			add(rejectedNodeAttempt{nodeID: entry.NodeID, attempt: entry.Attempt})
+		if entry.Status == "rejected" && entry.NodeID != "" {
+			add(observedRejectedRecord{taskID: entry.TaskID, nodeID: entry.NodeID, attempt: entry.Attempt})
 		}
 	}
 	return order
 }
 
-func orderRejectedAttemptSummaries(summaries []string, priorOrder []rejectedNodeAttempt) []string {
-	if len(summaries) <= 1 || len(priorOrder) == 0 {
+func buildFinalRejectedHistoryOrder(priorOrder []observedRejectedRecord, incoming, history []summarizer.TaskHistoryEntry, taskID string) []observedRejectedRecord {
+	inHistory := make(map[rejectedNodeAttempt]struct{}, len(history))
+	for _, entry := range history {
+		if entry.Status == "rejected" && entry.NodeID != "" && matchesObservedTask(entry.TaskID, taskID) {
+			inHistory[rejectedNodeAttempt{nodeID: entry.NodeID, attempt: entry.Attempt}] = struct{}{}
+		}
+	}
+	seen := make(map[rejectedNodeAttempt]struct{}, len(priorOrder)+len(incoming)+len(history))
+	var order []observedRejectedRecord
+	add := func(rec observedRejectedRecord) {
+		if rec.nodeID == "" || !matchesObservedTask(rec.taskID, taskID) {
+			return
+		}
+		key := rejectedNodeAttempt{nodeID: rec.nodeID, attempt: rec.attempt}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		order = append(order, rec)
+	}
+	for _, rec := range priorOrder {
+		key := rejectedNodeAttempt{nodeID: rec.nodeID, attempt: rec.attempt}
+		if _, ok := inHistory[key]; !ok {
+			add(rec)
+		}
+	}
+	for _, entry := range incoming {
+		if entry.Status == "rejected" && entry.NodeID != "" {
+			key := rejectedNodeAttempt{nodeID: entry.NodeID, attempt: entry.Attempt}
+			if _, ok := inHistory[key]; !ok {
+				add(observedRejectedRecord{taskID: entry.TaskID, nodeID: entry.NodeID, attempt: entry.Attempt})
+			}
+		}
+	}
+	for _, entry := range history {
+		if entry.Status == "rejected" && entry.NodeID != "" {
+			add(observedRejectedRecord{taskID: entry.TaskID, nodeID: entry.NodeID, attempt: entry.Attempt})
+		}
+	}
+	return order
+}
+
+func toRejectedAttemptIdentities(order []observedRejectedRecord) []summarizer.RejectedAttemptIdentity {
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]summarizer.RejectedAttemptIdentity, len(order))
+	for i, rec := range order {
+		out[i] = summarizer.RejectedAttemptIdentity{
+			TaskID:  rec.taskID,
+			NodeID:  rec.nodeID,
+			Attempt: rec.attempt,
+		}
+	}
+	return out
+}
+
+func orderRejectedAttemptSummaries(summaries []string, identities []rejectedSummaryIdentity, order []observedRejectedRecord) []string {
+	if len(summaries) <= 1 || len(order) == 0 || len(identities) != len(summaries) {
 		return summaries
 	}
-	priorRank := make(map[rejectedNodeAttempt]int, len(priorOrder))
-	for i, id := range priorOrder {
-		priorRank[id] = i
+	ranks := make(map[rejectedNodeAttempt]int, len(order))
+	for i, rec := range order {
+		ranks[rejectedNodeAttempt{nodeID: rec.nodeID, attempt: rec.attempt}] = i
 	}
 	type indexedSummary struct {
 		summary string
-		prior   bool
+		ordered bool
 		rank    int
-		orig    int
 	}
 	items := make([]indexedSummary, len(summaries))
 	for i, summary := range summaries {
-		item := indexedSummary{summary: summary, orig: i}
-		if id, ok := parseRejectedAttemptSummaryIdentity(summary); ok {
-			if rank, seen := priorRank[id]; seen {
-				item.prior = true
+		item := indexedSummary{summary: summary}
+		id := identities[i]
+		if id.hasIdentity {
+			if rank, ok := ranks[rejectedNodeAttempt{nodeID: id.nodeID, attempt: id.attempt}]; ok {
+				item.ordered = true
 				item.rank = rank
 			}
 		}
 		items[i] = item
 	}
 	ordered := make([]string, 0, len(summaries))
-	for i := range priorOrder {
+	for i := range order {
 		for _, item := range items {
-			if item.prior && item.rank == i {
+			if item.ordered && item.rank == i {
 				ordered = append(ordered, item.summary)
 			}
 		}
 	}
 	for _, item := range items {
-		if !item.prior {
+		if !item.ordered {
 			ordered = append(ordered, item.summary)
 		}
 	}
