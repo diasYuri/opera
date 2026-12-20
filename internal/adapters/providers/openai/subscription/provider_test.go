@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
@@ -468,6 +469,116 @@ func TestSubscriptionNextAfterCloseReturnsStreamClosed(t *testing.T) {
 		t.Fatalf("Next after Close returned %v, want providers.ErrStreamClosed", err)
 	}
 }
+
+func TestCompletedStreamPreservesContextErrorsOverObservedBodyError(t *testing.T) {
+	for _, fixture := range []struct {
+		name      string
+		callerErr error
+		sdkErr    error
+		wantErr   error
+	}{
+		{name: "canceled caller context", callerErr: context.Canceled, wantErr: context.Canceled},
+		{name: "caller deadline", callerErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+		{name: "SDK cancellation", sdkErr: context.Canceled, wantErr: context.Canceled},
+		{name: "SDK deadline", sdkErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			ctx := context.Background()
+			if errors.Is(fixture.callerErr, context.Canceled) {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			} else if errors.Is(fixture.callerErr, context.DeadlineExceeded) {
+				deadline, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx = deadline
+			}
+			state := &streamState{}
+			state.setReadError(errors.New("synthetic-credential-marker"))
+			stream := &completedStream{
+				EventStream: fixedEventStream{err: fixture.sdkErr},
+				state:       state,
+				readSlot:    make(chan struct{}, 1),
+			}
+			_, err := stream.Next(ctx)
+			if !errors.Is(err, fixture.wantErr) {
+				t.Fatalf("context error was masked by an observed body error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompletedStreamDeadlineCanExpireWhileAnotherNextIsBlocked(t *testing.T) {
+	base := blockingNextStream{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	stream := &completedStream{EventStream: base, state: &streamState{}, readSlot: make(chan struct{}, 1)}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Next(context.Background())
+		firstDone <- err
+	}()
+	select {
+	case <-base.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first Next did not enter the blocking SDK stream")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Next(ctx)
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued Next returned %v, want context deadline", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(base.release)
+		if err := <-firstDone; err != nil {
+			t.Errorf("first Next returned %v", err)
+		}
+		t.Fatal("queued Next remained blocked past its context deadline")
+	}
+	close(base.release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Next returned %v", err)
+	}
+}
+
+type fixedEventStream struct {
+	err error
+}
+
+func (s fixedEventStream) Next(ctx context.Context) (ai.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, s.err
+}
+
+func (fixedEventStream) Close() error { return nil }
+
+type blockingNextStream struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s blockingNextStream) Next(ctx context.Context) (ai.Event, error) {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return ai.TextDelta{Text: "released"}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (blockingNextStream) Close() error { return nil }
 
 func TestSubscriptionRequestKeepsDelegatedPromptAndToolEvidenceInOrder(t *testing.T) {
 	var requestBody map[string]json.RawMessage

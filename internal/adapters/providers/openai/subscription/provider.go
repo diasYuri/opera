@@ -101,7 +101,7 @@ func (p *Provider) Stream(ctx context.Context, req providers.StreamRequest) (pro
 		}
 		return nil, err
 	}
-	return &completedStream{EventStream: stream, state: state}, nil
+	return &completedStream{EventStream: stream, readSlot: make(chan struct{}, 1), state: state}, nil
 }
 
 type routeTransport struct{ base http.RoundTripper }
@@ -146,7 +146,7 @@ func (t routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 type completedStream struct {
 	providers.EventStream
 	mu       sync.Mutex
-	nextMu   sync.Mutex
+	readSlot chan struct{}
 	terminal bool
 	closed   bool
 	state    *streamState
@@ -158,8 +158,21 @@ type completedStream struct {
 var ErrStructuredRefusal = errors.New("ChatGPT provider returned a structured refusal")
 
 func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
-	s.nextMu.Lock()
-	defer s.nextMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.readSlot <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.readSlot }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -177,9 +190,18 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	if closed {
 		return nil, providers.ErrStreamClosed
 	}
+	if callerErr := ctx.Err(); callerErr != nil {
+		return nil, callerErr
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, s.finish(err, false)
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
 		}
 		outcome, _ := s.state.result()
 		if outcome == streamOutcomeFailed {

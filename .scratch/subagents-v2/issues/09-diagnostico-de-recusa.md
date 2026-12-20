@@ -34,6 +34,11 @@ Spec: [Supervisão e recuperação de subagentes](../spec.md)
   demais erros recebem diagnóstico sanitizado sem o texto original. O stream
   serializa chamadas concorrentes a `Next`, sincroniza o terminal e preserva
   `ErrStreamClosed` depois de `Close`, mesmo após um evento final.
+- `TestCompletedStreamPreservesContextErrorsOverObservedBodyError` verifica que
+  cancelamento e deadline do caller e do SDK prevalecem sobre um erro de leitura
+  já registrado. `TestCompletedStreamDeadlineCanExpireWhileAnotherNextIsBlocked`
+  verifica que um segundo `Next` retorna seu deadline enquanto outra leitura do
+  SDK ainda está bloqueada.
 - `TestDelegatedSubscriptionRequestCapturesScopeToolsAndCompaction` executa uma
   delegação real por `Service.Execute`; somente o filho passa pelo adapter de
   assinatura e um `RoundTripper` local captura o corpo HTTP já transformado. As
