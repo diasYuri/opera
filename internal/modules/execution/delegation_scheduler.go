@@ -136,7 +136,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 		if spawnErr != nil {
 			_, _ = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 				for i := range current.Nodes {
-					if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" {
+					if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" && current.Nodes[i].ChildID == node.ChildID && current.Nodes[i].Attempt == node.Attempt {
 						current.Nodes[i].State = "blocked"
 						current.Nodes[i].Rejected = "child admission failed"
 					}

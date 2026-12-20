@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
 )
 
@@ -408,6 +409,75 @@ func TestQueuedChildReconciliationDoesNotOverwriteNewerAttempt(t *testing.T) {
 	}
 }
 
+func TestDispatchFailureDoesNotBlockNewerQueuedAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	work.MaxConcurrent = 1
+	node := DelegationNode{
+		ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair",
+		Owner: "child", State: "pending", Attempt: 2,
+		CorrectionContext: "Continue the correction after lease reclaim.",
+	}
+	plan := DelegationPlan{
+		ParentID: "root", RootID: "root", Revision: 5, Decision: "delegate", Reason: "dispatch the queued corrected attempt",
+		Nodes: []DelegationNode{node},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work.Service.activeMu.Lock()
+	work.Service.active = map[string]activeOperation{"root": {ctx: ctx}}
+	work.Service.activeMu.Unlock()
+	childID := childIDForAdmission("root", delegationAdmissionKey(node.ID, node.Attempt))
+	lookupErr := errors.New("transient child lookup failure")
+	barrier := &delegationDispatchLookupBarrierRecords{
+		delegationMemoryRecords: store,
+		lookupKey:               childID,
+		lookupErr:               lookupErr,
+		entered:                 make(chan struct{}),
+		release:                 make(chan struct{}),
+	}
+	work.Store = barrier
+
+	results := make(chan error, 1)
+	go func() {
+		_, scheduleErr := work.ScheduleDelegationPlan(ctx, "root")
+		results <- scheduleErr
+	}()
+	select {
+	case <-barrier.entered:
+	case <-ctx.Done():
+		t.Fatalf("attempt 2 did not pause at child lookup: %v", ctx.Err())
+	}
+
+	newer := node
+	newer.State = "queued"
+	newer.Attempt = 3
+	newer.ChildID = childIDForAdmission("root", delegationAdmissionKey(node.ID, newer.Attempt))
+	plan.Nodes[0] = newer
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	close(barrier.release)
+	select {
+	case scheduleErr := <-results:
+		if !errors.Is(scheduleErr, lookupErr) {
+			t.Fatalf("dispatch error = %v, want transient child lookup error", scheduleErr)
+		}
+	case <-ctx.Done():
+		t.Fatalf("schedule did not return after releasing child lookup: %v", ctx.Err())
+	}
+
+	current, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Nodes[0].State != "queued" || current.Nodes[0].Attempt != 3 || current.Nodes[0].ChildID != newer.ChildID || current.Nodes[0].Rejected != "" {
+		t.Fatalf("attempt 2 dispatch failure changed the newer queued attempt: %+v", current.Nodes[0])
+	}
+}
+
 func TestRetryReplayKeepsLogicalAttemptAfterChildLeaseReclaim(t *testing.T) {
 	ctx := context.Background()
 	work, store, _ := takeoverFixture(t, "rejected", "completed", nil)
@@ -456,6 +526,37 @@ type delegationQueuedReconcileBarrierRecords struct {
 	paused   bool
 	reserved chan struct{}
 	release  chan struct{}
+}
+
+type delegationDispatchLookupBarrierRecords struct {
+	*delegationMemoryRecords
+	mu        sync.Mutex
+	blocked   bool
+	lookupKey string
+	lookupErr error
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (s *delegationDispatchLookupBarrierRecords) Get(ctx context.Context, bucket, key string) (records.Document, error) {
+	if bucket == "children" && key == s.lookupKey {
+		s.mu.Lock()
+		pause := !s.blocked
+		if pause {
+			s.blocked = true
+		}
+		s.mu.Unlock()
+		if pause {
+			close(s.entered)
+			select {
+			case <-s.release:
+			case <-ctx.Done():
+				return records.Document{}, ctx.Err()
+			}
+			return records.Document{}, s.lookupErr
+		}
+	}
+	return s.delegationMemoryRecords.Get(ctx, bucket, key)
 }
 
 func (s *delegationQueuedReconcileBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
