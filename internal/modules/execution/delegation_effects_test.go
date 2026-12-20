@@ -348,6 +348,24 @@ func TestGuardedEffectsLockCaseAliasesTogether(t *testing.T) {
 	}
 }
 
+func TestWorkspaceRelativePathPrefersExactHardLinkName(t *testing.T) {
+	workspace := t.TempDir()
+	a := filepath.Join(workspace, "a.go")
+	z := filepath.Join(workspace, "z.go")
+	if err := os.WriteFile(a, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(a, z); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	for _, name := range []string{"a.go", "z.go"} {
+		got, err := workspaceRelativePath(workspace, name)
+		if err != nil || got != name {
+			t.Errorf("workspaceRelativePath(%q) = %q, %v; want exact name", name, got, err)
+		}
+	}
+}
+
 func TestGuardedEffectsLockUnicodeCaseAliasesTogether(t *testing.T) {
 	workspace := t.TempDir()
 	canonicalName := "Caf\u00e9File.go"
@@ -411,6 +429,54 @@ func TestGuardedEffectsAllowReadableFileUnderSearchOnlyDirectory(t *testing.T) {
 	}); err != nil || !called {
 		t.Fatalf("readable file below a search-only directory was rejected: called=%v err=%v", called, err)
 	}
+}
+
+func TestGuardedEffectsLockEquivalentPathsUnderSearchOnlyDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	directory := filepath.Join(workspace, "search-only")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalName := filepath.Join("search-only", "Caf\u00e9File.go")
+	aliasName := filepath.Join("search-only", "cafe\u0301file.go")
+	canonical := filepath.Join(workspace, canonicalName)
+	if err := os.WriteFile(canonical, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalInfo, err := os.Stat(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Stat(filepath.Join(workspace, aliasName))
+	if err != nil || !os.SameFile(canonicalInfo, aliasInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive")
+	}
+
+	a := filepath.Join(directory, "a.go")
+	z := filepath.Join(directory, "z.go")
+	hardLinksAvailable := os.Link(canonical, a) == nil && os.Link(canonical, z) == nil
+	if err := os.Chmod(directory, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(directory, 0700) })
+	if _, err := os.ReadDir(directory); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+
+	t.Run("Unicode and case alias", func(t *testing.T) {
+		assertGuardedEffectAliasConflict(t, workspace, canonicalName, aliasName)
+	})
+	t.Run("distinct hard links", func(t *testing.T) {
+		if !hardLinksAvailable {
+			t.Skip("hard links unavailable")
+		}
+		assertGuardedEffectAliasConflict(t, workspace, filepath.Join("search-only", "a.go"), filepath.Join("search-only", "z.go"))
+	})
 }
 
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {

@@ -459,16 +459,30 @@ func canonicalizeExistingPath(value string) (string, error) {
 			return "", err
 		}
 		name := component
+		matched := false
 		candidateInfo, candidateErr := os.Lstat(filepath.Join(current, component))
 		for _, entry := range entries {
 			if entry.Name() == component {
 				name = entry.Name()
+				matched = true
 				break
 			}
-			if candidateErr == nil {
+		}
+		if !matched {
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name(), component) {
+					name = entry.Name()
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && candidateErr == nil {
+			for _, entry := range entries {
 				entryInfo, err := os.Lstat(filepath.Join(current, entry.Name()))
 				if err == nil && os.SameFile(candidateInfo, entryInfo) {
 					name = entry.Name()
+					matched = true
 					break
 				}
 			}
