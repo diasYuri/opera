@@ -1016,6 +1016,38 @@ func TestDeriveTaskStateLegacyUpgradeMatchesUpdatedSupersededBy(t *testing.T) {
 	}
 }
 
+func TestDeriveTaskStateLegacyUpgradeMatchesFirstArchivalSupersededBy(t *testing.T) {
+	node := DelegationNode{
+		ID: "repair-node", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+		Attempt: 11, Rejected: "attempt 11 rejected",
+	}
+	for i := 1; i <= 11; i++ {
+		node.History = append(node.History, DelegationAttempt{
+			Attempt:  uint64(i),
+			ChildID:  fmt.Sprintf("child-%02d", i),
+			State:    "rejected",
+			Rejected: fmt.Sprintf("attempt %d rejected", i),
+		})
+	}
+	firstPlan := &DelegationPlan{Decision: "delegate", Nodes: []DelegationNode{node}}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	archived := node
+	archived.SupersededBy = "notes"
+	secondPlan := &DelegationPlan{
+		Decision:        "delegate",
+		RejectedHistory: []DelegationNode{archived},
+		Nodes:           []DelegationNode{{ID: "notes", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "running", Attempt: 12}},
+	}
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	if len(got.History) != 10 {
+		t.Fatalf("expected capped history of 10, got %+v", got.History)
+	}
+	if got.History[0].Attempt != 2 || got.History[9].Attempt != 11 {
+		t.Fatalf("first archival replayed evicted attempt 1: %+v", got.History)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{

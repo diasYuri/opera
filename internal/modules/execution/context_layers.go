@@ -886,6 +886,9 @@ type legacyEntrySummary struct {
 }
 
 func matchesSupersededSummaryBase(summary, base string) bool {
+	if summary == base {
+		return true
+	}
 	prefix := base + " [archived; superseded by "
 	if !strings.HasPrefix(summary, prefix) || !strings.HasSuffix(summary, "]") {
 		return false
