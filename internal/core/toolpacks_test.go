@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -232,8 +233,8 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	)
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"session-context"},
-		ToolPacks:         []ToolPack{noteOnlyPack},
+		DisabledToolPacks: []string{"session-context", "work"},
+		ToolPacks:         []ToolPack{noteOnlyPack, preTakeoverWorkPack("legacy-work-no-takeover")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
 		},
@@ -241,9 +242,10 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldRuntime.Extensions.LegacyContextView = func(context.Context, string, string) bool { return true }
-	oldGen := oldRuntime.Extensions.PreContextReadGeneration()
-	oldRuntime.Service.ToolGenerationSource = func() string { return oldGen }
+	oldGen := oldRuntime.Extensions.ToolGeneration()
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_takeover"); ok {
+		t.Fatal("pre-context-read composition registered subagent_takeover")
+	}
 
 	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil {
@@ -339,14 +341,21 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"takeover.txt","content":"legacy ok"}`))
-	runtime, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
-		return fixtureModelProvider{firstProvider}, nil
-	}})
+	runtime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preTakeoverWorkPack("legacy-work-no-takeover")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldGeneration := runtime.Extensions.PreTakeoverGeneration()
-	runtime.Service.ToolGenerationSource = func() string { return oldGeneration }
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_takeover"); ok {
+		t.Fatal("pre-takeover composition registered subagent_takeover")
+	}
+	oldGeneration := runtime.Extensions.ToolGeneration()
 	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
 		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
@@ -391,6 +400,29 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	if hasTakeover || !hasPlan || !hasReview {
 		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
 	}
+}
+
+func preTakeoverWorkPack(id string) ToolPack {
+	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
+		legacy := tools.NewRegistry()
+		defer func() { _ = legacy.Close(ctx) }()
+		if err := pack.Work.Register(legacy); err != nil {
+			return err
+		}
+		for _, descriptor := range legacy.List() {
+			if descriptor.Name == "subagent_takeover" {
+				continue
+			}
+			_, handler, ok := legacy.Get(descriptor.Name)
+			if !ok {
+				return errors.New("legacy work handler disappeared during composition")
+			}
+			if err := registry.Add(descriptor, handler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
 }
 
 func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs ToolPackContext, custom []ToolPack, disabled []string) error {

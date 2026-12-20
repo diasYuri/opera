@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -143,6 +144,51 @@ func TestTakeoverReplayChecksRevisionAndSurvivesParentAcceptance(t *testing.T) {
 	}
 	if _, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 999, 1); err == nil {
 		t.Fatal("takeover replay accepted a mismatched plan revision")
+	}
+}
+
+func TestLegacyTakeoverReplayWithoutRecordedRevisionSurvivesAcceptance(t *testing.T) {
+	ctx := context.Background()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	taken, err := work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken.Nodes[0].History[0].TakeoverRevision = 0
+	if err := store.Put(ctx, delegationPlanKind, "root", taken); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := store.Get(ctx, delegationPlanKind, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(doc.Data, []byte(`"takeover_revision"`)) {
+		t.Fatalf("legacy takeover fixture unexpectedly contains takeover_revision: %s", doc.Data)
+	}
+
+	replayed, err := work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil || replayed.Revision != 5 {
+		t.Fatalf("legacy takeover replay at revision 5 = %+v err=%v", replayed, err)
+	}
+
+	accepted, err := work.ReviewDelegationNode(ctx, "root", "repair", "accept", "parent verified the repair", 2)
+	if err != nil || accepted.Nodes[0].State != "accepted" {
+		t.Fatalf("legacy takeover parent acceptance = %+v err=%v", accepted, err)
+	}
+	replayed, err = work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil || replayed.Revision != accepted.Revision || replayed.Nodes[0].State != "accepted" {
+		t.Fatalf("legacy takeover replay after acceptance = %+v err=%v", replayed, err)
+	}
+	accepted.Revision = 6
+	if err := store.Put(ctx, delegationPlanKind, "root", accepted); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err = work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil || replayed.Revision != 6 || replayed.Nodes[0].State != "accepted" {
+		t.Fatalf("legacy takeover replay after plan advancement = %+v err=%v", replayed, err)
+	}
+	if _, err := work.TakeoverDelegationNode(ctx, "root", "repair", 999, 1); err == nil {
+		t.Fatal("legacy takeover replay accepted a clearly mismatched revision")
 	}
 }
 

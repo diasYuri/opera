@@ -45,7 +45,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			return DelegationPlan{}, errors.New("delegation assignment does not belong to this parent")
 		}
 		node := plan.Nodes[index]
-		if repeatedDelegationTakeover(node, revision, attempt) {
+		if repeatedDelegationTakeover(node, plan.Revision, revision, attempt) {
 			return plan, nil
 		}
 		if plan.Revision != revision {
@@ -89,7 +89,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 	return DelegationPlan{}, ErrDelegationPlanConflict
 }
 
-func repeatedDelegationTakeover(node DelegationNode, revision, attempt uint64) bool {
+func repeatedDelegationTakeover(node DelegationNode, planRevision, revision, attempt uint64) bool {
 	if node.Owner != "parent" || node.ChildID != "" || len(node.History) == 0 {
 		return false
 	}
@@ -98,7 +98,24 @@ func repeatedDelegationTakeover(node DelegationNode, revision, attempt uint64) b
 	if nextAttempt == 0 {
 		nextAttempt = 1
 	}
-	return node.Attempt == nextAttempt && prior.Owner == "child" && prior.Attempt == attempt && prior.TakeoverRevision == revision && (prior.State == "blocked" || prior.State == "rejected")
+	if node.Attempt != nextAttempt || prior.Owner != "child" || prior.Attempt != attempt || prior.State != "blocked" && prior.State != "rejected" {
+		return false
+	}
+	if prior.TakeoverRevision != 0 {
+		return prior.TakeoverRevision == revision
+	}
+	if planRevision <= revision {
+		return false
+	}
+	revisionDistance := planRevision - revision
+	switch node.State {
+	case "running":
+		return revisionDistance == 1
+	case "accepted":
+		return revisionDistance == 1 || revisionDistance == 2
+	default:
+		return false
+	}
 }
 
 func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node DelegationNode) error {
