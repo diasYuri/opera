@@ -64,6 +64,17 @@ pending or uncertain effects must be reconciled before the assignment closes.
 Dependents remain blocked when they require an abandoned prerequisite; revise
 the graph or close those dependent assignments explicitly.
 
+Supervision detects two equivalent delegation-tool errors in a row and three
+equivalent plan or review attempts without advancement. It records a hashed
+signature and hashed mark of observable progress, and exposes the count,
+threshold and recovery action through `subagent_list`, `sessions supervision`
+and `/agents`. After two invalid deliveries for one assignment, the assignment
+projection prefers `subagent_takeover`. Replanning
+while a child is queued, running or waiting for approval does not trigger the
+equivalent-plan threshold. A completed parent operation or an observable
+assignment/checkpoint change resets the equivalent-plan count. A parent can
+continue useful sibling and unrelated work while acting on the diagnostic.
+
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`
 covers the directory and its descendants. File patterns such as

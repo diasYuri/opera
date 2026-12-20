@@ -101,6 +101,12 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := runtime.Service.Records.Put(context.Background(), "delegation_progress", runID, map[string]any{
+		"kind": "repeated_error", "signature": "sha256-only", "count": 2, "threshold": 2,
+		"next_action": "inspect_current_supervision_and_change_strategy",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	if _, err := runtime.Service.InspectRecords(ctx, runID, "supervision", execution.InspectFilter{Limit: 100}); err != nil {
 		t.Fatalf("seeded supervision could not be inspected: %v", err)
@@ -112,7 +118,7 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	if code := f.app.Run([]string{"sessions", "supervision", runID, "--format=jsonl"}); code != 0 {
 		t.Fatalf("sessions supervision returned %d: %s", code, f.err.String())
 	}
-	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`, `"next_action":"request_correction_retry_or_takeover"`} {
+	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`, `"next_action":"request_correction_retry_or_takeover"`, `"kind":"repeated_error"`, `"threshold":2`, `"inspect_current_supervision_and_change_strategy"`} {
 		if !strings.Contains(f.out.String(), want) {
 			t.Fatalf("sessions supervision omitted %s: %s", want, f.out.String())
 		}

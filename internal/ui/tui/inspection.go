@@ -59,6 +59,13 @@ func (m *model) showReport(title, text string) {
 			RunID       string            `json:"run_id"`
 			Plan        json.RawMessage   `json:"plan"`
 			Assignments []json.RawMessage `json:"assignments"`
+			NoProgress  *struct {
+				Kind             string   `json:"kind"`
+				Count            int      `json:"count"`
+				Threshold        int      `json:"threshold"`
+				NextAction       string   `json:"next_action"`
+				AvailableActions []string `json:"available_actions"`
+			} `json:"no_progress"`
 		}
 		if json.Unmarshal([]byte(text), &report) == nil {
 			rows = report.Assignments
@@ -75,6 +82,13 @@ func (m *model) showReport(title, text string) {
 					plan.Reason + " · next: " + compactSupervisionAction(plan.NextAction),
 					string(report.Plan),
 				})
+			}
+			if report.NoProgress != nil {
+				detail := fmt.Sprintf("%s · %d of %d · next: %s", strings.ReplaceAll(report.NoProgress.Kind, "_", " "), report.NoProgress.Count, report.NoProgress.Threshold, compactSupervisionAction(report.NoProgress.NextAction))
+				if len(report.NoProgress.AvailableActions) > 0 {
+					detail += " · actions: " + strings.Join(report.NoProgress.AvailableActions, ", ")
+				}
+				items = append(items, inspectionChoice{"No progress detected", detail, string(text)})
 			}
 		}
 	case "tools":
@@ -261,6 +275,12 @@ func compactSupervisionAction(action string) string {
 		return "retry or take over"
 	case "takeover_preferred_or_change_retry_strategy":
 		return "take over preferred"
+	case "inspect_current_supervision_and_change_strategy":
+		return "inspect and change strategy"
+	case "change_strategy_or_continue_useful_work":
+		return "change strategy or continue"
+	case "inspect_current_attempt_and_choose_recovery":
+		return "inspect attempt and recover"
 	case "inspect_abandonment":
 		return "inspect close reason"
 	case "revise_plan":
