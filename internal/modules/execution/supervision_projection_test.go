@@ -384,6 +384,63 @@ func TestSupervisionRetryProjectionExcludesProcessOwner(t *testing.T) {
 	}
 }
 
+func TestSupervisionPreservesRequiredRecoveryActionsForDeliveryStates(t *testing.T) {
+	now := time.Now().UTC()
+	tests := []struct {
+		name         string
+		child        Child
+		wantDelivery string
+		wantReason   string
+		wantAction   string
+	}{
+		{
+			name:         "approval blocked",
+			child:        Child{Status: ChildWaitingApproval, Outcome: Result{State: "awaiting_approval", ExitCode: 3}},
+			wantDelivery: "blocked", wantReason: "approval_required", wantAction: "resolve_child_approval",
+		},
+		{
+			name:         "uncertain effect",
+			child:        Child{Status: ChildFailed, Outcome: Result{State: "in_doubt", ExitCode: 4}},
+			wantDelivery: "failure", wantReason: "uncertain_effect", wantAction: "reconcile_uncertain_effect",
+		},
+		{
+			name:         "retry waiting",
+			child:        Child{Status: ChildInterrupted, Outcome: Result{State: "interrupted", ExitCode: 130}, retryAt: now.Add(time.Minute)},
+			wantDelivery: "blocked", wantReason: "retry_scheduled", wantAction: "wait_for_retry",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			test.child.ID = "child"
+			assignment := projectDelegationAssignment(DelegationNode{ID: "task", Owner: "child", State: "blocked"}, test.child, true, true, now)
+			if assignment.DeliveryState != test.wantDelivery || assignment.Reason != test.wantReason || assignment.NextAction != test.wantAction {
+				t.Fatalf("recovery projection = %+v, want delivery %q, reason %q, action %q", assignment, test.wantDelivery, test.wantReason, test.wantAction)
+			}
+		})
+	}
+}
+
+func TestArchivedRejectedAttemptUsesLinkedLegacyChildDeliveryState(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		status       ChildStatus
+		outcomeState string
+		wantDelivery string
+	}{
+		{name: "failed child", status: ChildFailed, outcomeState: "failed", wantDelivery: "failure"},
+		{name: "canceled child", status: ChildCanceled, outcomeState: "canceled", wantDelivery: "canceled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			child := Child{ID: "legacy-child", Status: test.status, Outcome: Result{ID: "legacy-child", State: test.outcomeState}}
+			prior := DelegationAttempt{Attempt: 1, Owner: "child", State: "rejected", ChildID: child.ID}
+			assignment := projectArchivedAttempt(DelegationNode{ID: "task"}, DelegationNode{}, false, prior, child, true, time.Now())
+			if assignment.RunState != string(test.status) || assignment.DeliveryState != test.wantDelivery {
+				t.Fatalf("archived legacy attempt = %+v, want run %q and delivery %q", assignment, test.status, test.wantDelivery)
+			}
+		})
+	}
+}
+
 func TestSupervisionElapsedTracksOnlyCurrentAttempt(t *testing.T) {
 	now := time.Now()
 	child := Child{ID: "child", Status: ChildRunning, StartedAt: now.Add(-80 * time.Second)}

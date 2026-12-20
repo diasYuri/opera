@@ -40,6 +40,19 @@ func classifyDelivery(result Result, status ChildStatus, runErr error, contractV
 	}
 }
 
+func classifyChildDelivery(child Child, contractVersion uint8) string {
+	if child.DeliveryState == "refused" {
+		return "refused"
+	}
+	if child.DeliveryContractVersion > contractVersion {
+		contractVersion = child.DeliveryContractVersion
+	}
+	if contractVersion == 0 && child.DeliveryState != "" {
+		return child.DeliveryState
+	}
+	return classifyDelivery(child.Outcome, child.Status, nil, contractVersion)
+}
+
 func classifyCompletedDelivery(result Result, contractVersion uint8) string {
 	if contractVersion == 0 {
 		if strings.TrimSpace(result.Text) != "" || len(bytes.TrimSpace(result.StructuredOutput)) != 0 {
@@ -52,9 +65,6 @@ func classifyCompletedDelivery(result Result, contractVersion uint8) string {
 		raw = json.RawMessage(strings.TrimSpace(result.Text))
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		if strings.TrimSpace(result.Text) != "" {
-			return "ready_for_review"
-		}
 		return "invalid"
 	}
 	var fields map[string]json.RawMessage

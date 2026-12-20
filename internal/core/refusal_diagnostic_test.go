@@ -31,7 +31,7 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 		response   string
 		nextAction string
 	}{
-		{name: "plain refusal text remains a completed response", status: execmod.ChildCompleted, delivery: "ready_for_review", nextAction: "inspect_evidence_and_review"},
+		{name: "plain refusal text remains distinct but lacks the delivery contract", status: execmod.ChildCompleted, delivery: "invalid", nextAction: "reject_or_replan"},
 		{name: "structured provider refusal blocks the child", structured: true, status: execmod.ChildFailed, delivery: "refused", nextAction: "reject_or_replan"},
 		{name: "valid zero finding delivery", status: execmod.ChildCompleted, delivery: "ready_for_review", nextAction: "inspect_evidence_and_review", response: `{"status":"ready_for_review","summary":"No findings","findings":[],"evidence":["Reviewed README.md"]}`},
 		{name: "partial delivery", status: execmod.ChildCompleted, delivery: "partial", nextAction: "inspect_evidence_and_review", response: `{"status":"partial","summary":"Review incomplete","findings":["README examples not checked"],"evidence":["Read README.md"]}`},

@@ -11,6 +11,7 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 	tests := []struct {
 		name         string
 		structured   string
+		storedState  string
 		wantDelivery string
 		acceptable   bool
 	}{
@@ -19,6 +20,12 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			structured:   `{"status":"ready_for_review","summary":"No defects found","findings":[],"evidence":["Reviewed parser.go and parser_test.go"]}`,
 			wantDelivery: "ready_for_review",
 			acceptable:   true,
+		},
+		{
+			name:         "versioned plain text is not a delivery contract",
+			storedState:  "ready_for_review",
+			wantDelivery: "invalid",
+			acceptable:   false,
 		},
 		{
 			name:         "partial delivery",
@@ -53,6 +60,7 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			work := NewWork(store, 2, 1)
 			child := Child{
 				ID: "child-run", ParentID: "root", Status: ChildCompleted,
+				DeliveryState:           test.storedState,
 				DeliveryContractVersion: 1,
 				Outcome:                 Result{ID: "child-run", State: "completed", Text: "delivery summary", StructuredOutput: json.RawMessage(test.structured)},
 				attempt:                 1,
@@ -63,7 +71,7 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			plan := DelegationPlan{
 				Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
 				Decision: "delegate", Reason: "review the structured result",
-				Nodes: []DelegationNode{{ID: "review", Objective: "Inspect parser", Deliverable: "Report findings", Owner: "child", State: "review", ChildID: child.ID, Attempt: 1}},
+				Nodes: []DelegationNode{{ID: "review", Objective: "Inspect parser", Deliverable: "Report findings", Owner: "child", State: "review", DeliveryState: test.storedState, ChildID: child.ID, Attempt: 1}},
 			}
 			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
 				t.Fatal(err)
@@ -142,6 +150,99 @@ func TestLegacyStructuredOutputRemainsReviewableWithoutDeliveryContractVersion(t
 	}
 	if got := childDeliveryState(child); got != "ready_for_review" {
 		t.Fatalf("legacy structured delivery state = %q, want ready_for_review", got)
+	}
+}
+
+func TestVersionedDeliveryWithoutLinkedChildCannotBeAccepted(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	plan := DelegationPlan{
+		Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
+		Decision: "delegate", Reason: "review versioned delivery",
+		Nodes: []DelegationNode{{
+			ID: "review", Owner: "child", State: "review", DeliveryState: "ready_for_review",
+			DeliveryContractVersion: 1, ChildID: "missing-child", Attempt: 1,
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "review", "accept", "Reviewed the current attempt.", 1); err == nil {
+		t.Fatal("accepted a versioned delivery without its linked child evidence")
+	}
+}
+
+func TestVersionedNodeValidatesLinkedChildWithNodeContract(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{ID: "legacy-child", ParentID: "root", Status: ChildCompleted, Outcome: Result{ID: "legacy-child", State: "completed", Text: "unstructured legacy text"}}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
+		Decision: "delegate", Reason: "validate linked child with the plan contract",
+		Nodes: []DelegationNode{{
+			ID: "review", Owner: "child", State: "review", DeliveryState: "ready_for_review",
+			DeliveryContractVersion: 1, ChildID: child.ID, Attempt: 1,
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "review", "accept", "Reviewed the current attempt.", 1); err == nil {
+		t.Fatal("accepted unstructured linked child output under a versioned plan")
+	}
+}
+
+func TestClaimClearsDeliveryClassificationAndStaleDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	approval := Child{
+		ID: "approval-child", ParentID: "root", Status: ChildWaitingApproval,
+		DeliveryState: "blocked", DeliveryContractVersion: 1, Error: "stale execution diagnostic",
+		LegacyResult: json.RawMessage(`{"text":"stale result"}`),
+		Outcome:      Result{ID: "approval-child", State: "awaiting_approval", ExitCode: 3, Text: "stale result", Approval: &Approval{ID: "approve-1"}},
+		attempt:      1,
+	}
+	if err := store.Put(ctx, "children", approval.ID, approval); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := work.claimChild(ctx, approval.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.Status != ChildRunning || claimed.DeliveryState != "" || claimed.DeliveryContractVersion != 1 || claimed.Error != "" || len(claimed.LegacyResult) != 0 || claimed.Outcome.State != "running" || claimed.Outcome.Text != "" || claimed.Outcome.Approval != nil {
+		t.Fatalf("claimed attempt retained stale delivery diagnostics or lost its contract: %+v", claimed)
+	}
+}
+
+func TestCancelRefreshesBlockedDeliveryClassification(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{
+		ID: "approval-child", ParentID: "root", Status: ChildWaitingApproval,
+		DeliveryState: "blocked", DeliveryContractVersion: 1,
+		Outcome: Result{ID: "approval-child", State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "approve-1"}},
+		attempt: 1,
+	}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := work.CancelChild(ctx, "root", child.ID); err != nil {
+		t.Fatal(err)
+	}
+	canceled, err := work.child(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canceled.Status != ChildCanceled || canceled.DeliveryState != "canceled" || canceled.DeliveryContractVersion != 1 {
+		t.Fatalf("canceled attempt retained a stale delivery classification: %+v", canceled)
 	}
 }
 
