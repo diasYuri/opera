@@ -31,21 +31,23 @@ type SupervisionPlan struct {
 }
 
 type SupervisionAssignment struct {
-	Elapsed        *time.Duration     `json:"-"` // Local display only. Keep the supervision wire format stable.
-	NodeID         string             `json:"node_id,omitempty"`
-	RunID          string             `json:"run_id,omitempty"`
-	State          string             `json:"state"`
-	RunState       string             `json:"run_state,omitempty"`
-	DeliveryState  string             `json:"delivery_state,omitempty"`
-	Archived       bool               `json:"archived,omitempty"`
-	CurrentNodeID  string             `json:"current_node_id,omitempty"`
-	CurrentAttempt uint64             `json:"current_attempt,omitempty"`
-	Reason         string             `json:"reason"`
-	Attempt        uint64             `json:"attempt"`
-	Evidence       EvidenceProjection `json:"evidence"`
-	NextAction     string             `json:"next_action"`
-	RetryAt        *time.Time         `json:"retry_at,omitempty"`
-	Legacy         bool               `json:"legacy,omitempty"`
+	Elapsed         *time.Duration     `json:"-"`
+	NodeID          string             `json:"node_id,omitempty"`
+	RunID           string             `json:"run_id,omitempty"`
+	AssignmentOwner string             `json:"assignment_owner,omitempty"`
+	State           string             `json:"state"`
+	RunState        string             `json:"run_state,omitempty"`
+	DeliveryState   string             `json:"delivery_state,omitempty"`
+	Archived        bool               `json:"archived,omitempty"`
+	CurrentNodeID   string             `json:"current_node_id,omitempty"`
+	CurrentAttempt  uint64             `json:"current_attempt,omitempty"`
+	CurrentOwner    string             `json:"current_owner,omitempty"`
+	Reason          string             `json:"reason"`
+	Attempt         uint64             `json:"attempt"`
+	Evidence        EvidenceProjection `json:"evidence"`
+	NextAction      string             `json:"next_action"`
+	RetryAt         *time.Time         `json:"retry_at,omitempty"`
+	Legacy          bool               `json:"legacy,omitempty"`
 }
 
 type EvidenceProjection struct {
@@ -100,6 +102,22 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 			current, hasCurrent := currentDelegationAttempt(plan, archived)
 			currentAssignment, hasCurrentAssignment := byNode[current.ID]
 			view.Assignments = append(view.Assignments, projectArchivedRejection(archived, child, hasChild, current, hasCurrent && hasCurrentAssignment, currentAssignment, now))
+			for _, prior := range archived.History {
+				priorChild, hasPriorChild := byID[prior.ChildID]
+				if hasPriorChild {
+					usedChildren[priorChild.ID] = true
+				}
+				view.Assignments = append(view.Assignments, projectArchivedAttempt(archived, current, hasCurrent && hasCurrentAssignment, prior, priorChild, hasPriorChild, now))
+			}
+		}
+		for _, node := range plan.Nodes {
+			for _, archived := range node.History {
+				child, hasChild := byID[archived.ChildID]
+				if hasChild {
+					usedChildren[child.ID] = true
+				}
+				view.Assignments = append(view.Assignments, projectArchivedAttempt(node, node, true, archived, child, hasChild, now))
+			}
 		}
 		view.Assignments = append(view.Assignments, activeAssignments...)
 		view.Plan.State, view.Plan.NextAction = projectPlanState(plan.Decision, view.Assignments)
@@ -158,10 +176,11 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		attempt = 1
 	}
 	assignment := SupervisionAssignment{
-		NodeID:        node.ID,
-		State:         state,
-		DeliveryState: deliveryStateForPlanState(state),
-		Attempt:       attempt,
+		NodeID:          node.ID,
+		AssignmentOwner: node.Owner,
+		State:           state,
+		DeliveryState:   deliveryStateForPlanState(state),
+		Attempt:         attempt,
 	}
 	if hasChild {
 		assignment.RunID = child.ID
@@ -189,14 +208,15 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 
 func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, current DelegationNode, hasCurrent bool, currentAssignment SupervisionAssignment, now time.Time) SupervisionAssignment {
 	assignment := SupervisionAssignment{
-		NodeID:        node.ID,
-		State:         "rejected",
-		DeliveryState: "rejected",
-		Archived:      true,
-		Attempt:       node.Attempt,
-		Reason:        "rejected_archived",
-		NextAction:    "inspect_history_and_current_attempt",
-		Evidence:      EvidenceProjection{Available: strings.TrimSpace(node.Rejected) != "", Kind: "review_recorded"},
+		NodeID:          node.ID,
+		AssignmentOwner: node.Owner,
+		State:           "rejected",
+		DeliveryState:   "rejected",
+		Archived:        true,
+		Attempt:         node.Attempt,
+		Reason:          "rejected_archived",
+		NextAction:      "inspect_history_and_current_attempt",
+		Evidence:        EvidenceProjection{Available: strings.TrimSpace(node.Rejected) != "", Kind: "review_recorded"},
 	}
 	if hasChild {
 		assignment.RunID = child.ID
@@ -210,9 +230,36 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 	if hasCurrent {
 		assignment.CurrentNodeID = current.ID
 		assignment.CurrentAttempt = current.Attempt
+		assignment.CurrentOwner = currentAssignment.AssignmentOwner
 		if currentAssignment.Attempt > assignment.CurrentAttempt {
 			assignment.CurrentAttempt = currentAssignment.Attempt
 		}
+	}
+	return assignment
+}
+
+func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior DelegationAttempt, child Child, hasChild bool, now time.Time) SupervisionAssignment {
+	assignment := SupervisionAssignment{
+		NodeID:          node.ID,
+		AssignmentOwner: prior.Owner,
+		State:           prior.State,
+		DeliveryState:   deliveryStateForPlanState(prior.State),
+		Archived:        true,
+		Reason:          "attempt_archived",
+		Attempt:         prior.Attempt,
+		NextAction:      "inspect_history_and_current_attempt",
+		Evidence:        EvidenceProjection{Available: strings.TrimSpace(prior.Evidence+prior.Rejected) != "", Kind: "review_recorded"},
+	}
+	if hasCurrent {
+		assignment.CurrentNodeID = current.ID
+		assignment.CurrentAttempt = current.Attempt
+		assignment.CurrentOwner = current.Owner
+	}
+	if hasChild {
+		assignment.RunID = child.ID
+		assignment.RunState = string(child.Status)
+		assignment.Elapsed = childElapsed(child, now)
+		assignment.Evidence = childEvidence(child)
 	}
 	return assignment
 }
@@ -243,7 +290,7 @@ func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 	}
 	state := childPlanState(child.Status)
 	assignment := SupervisionAssignment{
-		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, RunState: string(child.Status),
+		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, RunState: string(child.Status), AssignmentOwner: "child",
 		DeliveryState: deliveryStateForPlanState(state), Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
 	}
 	if !child.retryAt.IsZero() {
@@ -537,7 +584,7 @@ func safeEventEnvelope(event agent.EventEnvelope) (agent.EventEnvelope, []string
 func isSupervisionMutation(names []string) bool {
 	for _, name := range names {
 		switch name {
-		case "subagent_plan", "subagent_review", "subagent_spawn", "subagent_wait", "subagent_cancel":
+		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_spawn", "subagent_wait", "subagent_cancel":
 			return true
 		}
 	}

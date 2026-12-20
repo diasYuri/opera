@@ -140,6 +140,10 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						return tools.ToolResponse{}, supervisionErr
 					}
 					byRun := make(map[string]SupervisionAssignment, len(supervision.Assignments))
+					planRevision := uint64(0)
+					if supervision.Plan != nil {
+						planRevision = supervision.Plan.Revision
+					}
 					for _, assignment := range supervision.Assignments {
 						if assignment.RunID != "" {
 							byRun[assignment.RunID] = assignment
@@ -158,10 +162,15 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						if err != nil {
 							return tools.ToolResponse{}, err
 						}
+						c.Extra["plan_revision"], err = json.Marshal(planRevision)
+						if err != nil {
+							return tools.ToolResponse{}, err
+						}
 						if hasAssignment {
 							for key, value := range map[string]any{
 								"node_id": assignment.NodeID, "run_state": assignment.RunState,
 								"delivery_state": assignment.DeliveryState, "archived": assignment.Archived,
+								"assignment_owner": assignment.AssignmentOwner,
 							} {
 								c.Extra[key], err = json.Marshal(value)
 								if err != nil {
@@ -174,6 +183,10 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 									return tools.ToolResponse{}, err
 								}
 								c.Extra["current_attempt"], err = json.Marshal(assignment.CurrentAttempt)
+								if err != nil {
+									return tools.ToolResponse{}, err
+								}
+								c.Extra["current_owner"], err = json.Marshal(assignment.CurrentOwner)
 								if err != nil {
 									return tools.ToolResponse{}, err
 								}

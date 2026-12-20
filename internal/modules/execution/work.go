@@ -770,6 +770,11 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 	for _, node := range plan.RejectedHistory {
 		rejected[node.ChildID] = true
 	}
+	for _, node := range plan.Nodes {
+		for _, attempt := range node.History {
+			rejected[attempt.ChildID] = true
+		}
+	}
 	items := []evidence{}
 	for _, child := range children {
 		if rejected[child.ID] {

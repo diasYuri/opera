@@ -272,13 +272,16 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 	}
 	items := make([]ui.SubagentItem, 0, len(snapshot.Assignments))
 	for _, assignment := range snapshot.Assignments {
+		if assignment.Archived {
+			continue
+		}
 		name := assignment.NodeID
 		if name == "" {
 			name = "Agent"
 		}
 		items = append(items, ui.SubagentItem{
-			ID: assignment.RunID, Name: name, Status: assignment.State,
-			Elapsed: assignment.Elapsed,
+			ID: assignment.RunID, Name: name, Owner: assignment.AssignmentOwner,
+			Status: assignment.State, Attempt: assignment.Attempt, Elapsed: assignment.Elapsed,
 		})
 	}
 	return items, nil

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/diasYuri/opera/internal/adapters/credentials"
+	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
 	providercatalog "github.com/diasYuri/opera/internal/modules/providers/catalog"
@@ -33,6 +34,88 @@ func TestSessionsInspectionDoesNotLoadProviderOrCredentials(t *testing.T) {
 	}
 	if strings.Contains(f.err.String(), "provider") {
 		t.Fatal("inspection tried to configure a provider", f.err.String())
+	}
+}
+
+func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
+	f := newFixture(t)
+	var providerCalls atomic.Int32
+	cat, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
+		return countingCLIProvider{ScriptProvider: agenttest.NewScriptProvider(t, agenttest.TextTurn("seed complete")), calls: &providerCalls}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.ProviderCatalog = cat
+	f.app.OpenStore = func(string, string) (credentials.Store, error) {
+		return &extensionSecrets{value: "fixture-credential"}, nil
+	}
+	if code := f.app.Run([]string{"run", "seed a completed run", "--provider=custom-cli", "--model=scripted", "--format=jsonl"}); code != 0 {
+		t.Fatalf("seed run failed with code %d: %s", code, f.err.String())
+	}
+	var result execution.Result
+	for _, line := range strings.Split(strings.TrimSpace(f.out.String()), "\n") {
+		var event struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("invalid run JSONL %q: %v", line, err)
+		}
+		if event.Type == "execution.result" {
+			if err := json.Unmarshal(event.Data, &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if result.ID == "" {
+		t.Fatalf("seed run omitted its run ID: %s", f.out.String())
+	}
+	f.out.Reset()
+	f.err.Reset()
+	paths, err := f.app.Paths(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := config.Load(config.Options{Paths: paths, Env: f.app.Env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := core.Open(context.Background(), resolved, core.Options{Offline: true, Profile: core.ProfileInspection})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := result.ID
+	childID := "old-child"
+	if err := runtime.Service.Records.Put(context.Background(), "children", childID, execution.Child{
+		ID: childID, ParentID: runID, Status: execution.ChildFailed, Outcome: execution.Result{ID: childID, State: "failed", ExitCode: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Service.Records.Put(context.Background(), "delegation_plans", runID, execution.DelegationPlan{
+		ParentID: runID, RootID: runID, Workspace: resolved.Paths.Workspace, Revision: 5, Decision: "delegate",
+		Nodes: []execution.DelegationNode{{
+			ID: "repair", Owner: "parent", State: "running", Attempt: 2,
+			History: []execution.DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: childID}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := runtime.Service.InspectRecords(ctx, runID, "supervision", execution.InspectFilter{Limit: 100}); err != nil {
+		t.Fatalf("seeded supervision could not be inspected: %v", err)
+	}
+	if err := runtime.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := f.app.Run([]string{"sessions", "supervision", runID, "--format=jsonl"}); code != 0 {
+		t.Fatalf("sessions supervision returned %d: %s", code, f.err.String())
+	}
+	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Fatalf("sessions supervision omitted %s: %s", want, f.out.String())
+		}
 	}
 }
 

@@ -230,7 +230,7 @@ func IsDelegationExtensionTool(name string) bool {
 }
 
 func isNewDelegationTool(name string) bool {
-	return name == "subagent_plan" || name == "subagent_review"
+	return name == "subagent_plan" || name == "subagent_review" || name == "subagent_takeover"
 }
 
 func isMutatingTool(name string) bool {

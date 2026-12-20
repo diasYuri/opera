@@ -72,7 +72,7 @@ func (m *model) showReport(title, text string) {
 			if json.Unmarshal(report.Plan, &plan) == nil && plan.Decision != "" {
 				items = append(items, inspectionChoice{
 					"Plan · " + plan.Decision + " · " + plan.State,
-					plan.Reason + " · next: " + plan.NextAction,
+					plan.Reason + " · next: " + compactSupervisionAction(plan.NextAction),
 					string(report.Plan),
 				})
 			}
@@ -107,22 +107,24 @@ func (m *model) showReport(title, text string) {
 	running, completed, archived := 0, 0, 0
 	for _, row := range rows {
 		var entry struct {
-			ID             string `json:"id"`
-			Name           string `json:"name"`
-			Status         string `json:"status"`
-			State          string `json:"state"`
-			Description    string `json:"description"`
-			NodeID         string `json:"node_id"`
-			RunID          string `json:"run_id"`
-			RunState       string `json:"run_state"`
-			DeliveryState  string `json:"delivery_state"`
-			Archived       bool   `json:"archived"`
-			CurrentNodeID  string `json:"current_node_id"`
-			CurrentAttempt uint64 `json:"current_attempt"`
-			Reason         string `json:"reason"`
-			NextAction     string `json:"next_action"`
-			Attempt        uint64 `json:"attempt"`
-			Evidence       struct {
+			ID              string `json:"id"`
+			Name            string `json:"name"`
+			Status          string `json:"status"`
+			State           string `json:"state"`
+			Description     string `json:"description"`
+			NodeID          string `json:"node_id"`
+			RunID           string `json:"run_id"`
+			RunState        string `json:"run_state"`
+			DeliveryState   string `json:"delivery_state"`
+			Archived        bool   `json:"archived"`
+			CurrentNodeID   string `json:"current_node_id"`
+			CurrentAttempt  uint64 `json:"current_attempt"`
+			CurrentOwner    string `json:"current_owner"`
+			AssignmentOwner string `json:"assignment_owner"`
+			Reason          string `json:"reason"`
+			NextAction      string `json:"next_action"`
+			Attempt         uint64 `json:"attempt"`
+			Evidence        struct {
 				Available bool `json:"available"`
 			} `json:"evidence"`
 		}
@@ -166,8 +168,11 @@ func (m *model) showReport(title, text string) {
 		if entry.RunState != "" {
 			detail = "run " + entry.RunState
 		}
-		if entry.DeliveryState != "" {
+		if entry.DeliveryState != "" && !entry.Archived {
 			detail += " · delivery " + entry.DeliveryState
+		}
+		if entry.AssignmentOwner != "" {
+			detail += " · owner " + entry.AssignmentOwner
 		}
 		if entry.Archived {
 			label += " · archived"
@@ -177,17 +182,20 @@ func (m *model) showReport(title, text string) {
 			if entry.CurrentAttempt > 0 {
 				detail += fmt.Sprintf(" #%d", entry.CurrentAttempt)
 			}
+			if entry.CurrentOwner != "" {
+				detail += " · " + entry.CurrentOwner
+			}
 		}
-		if entry.Attempt > 0 && !entry.Archived {
+		if entry.Attempt > 0 {
 			detail += fmt.Sprintf(" · attempt %d", entry.Attempt)
 		}
 		if entry.Evidence.Available && !entry.Archived {
-			detail += " · evidence available"
+			detail += " · evidence"
 		} else if !entry.Archived && (entry.NodeID != "" || entry.RunID != "") {
 			detail += " · evidence unavailable"
 		}
 		if entry.NextAction != "" && !entry.Archived {
-			detail += " · next: " + entry.NextAction
+			detail += " · next: " + compactSupervisionAction(entry.NextAction)
 		}
 		items = append(items, inspectionChoice{label, detail, string(row)})
 	}
@@ -204,4 +212,19 @@ func (m *model) showReport(title, text string) {
 	items = append(items, inspectionChoice{"Full report", "Inspect all fields", text})
 	m.openSelector(title, items, m.modelDelegate())
 	m.overlay.selectionKind = "inspection"
+}
+
+func compactSupervisionAction(action string) string {
+	switch action {
+	case "inspect_evidence_and_review":
+		return "review"
+	case "continue_dependent_work", "continue_parent_work":
+		return "continue"
+	case "monitor_child":
+		return "monitor"
+	case "reconcile_uncertain_effect":
+		return "reconcile"
+	default:
+		return action
+	}
 }
