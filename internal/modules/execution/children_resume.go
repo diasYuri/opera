@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/diasYuri/y/pkg/agent"
 )
@@ -19,7 +20,10 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 	if decision == "" {
 		decision = request.Deny
 	}
-	target := pendingApprovalChildIndex(children, decision)
+	target, err := pendingApprovalChildIndex(children, decision)
+	if err != nil {
+		return Result{ID: id, ExitCode: 1}, true, err
+	}
 	if target < 0 {
 		return Result{}, false, nil
 	}
@@ -43,24 +47,44 @@ func (s *Service) resumeChildren(ctx context.Context, id string, request Request
 	return Result{}, false, nil
 }
 
-func pendingApprovalChildIndex(children []Child, decision string) int {
-	if decision != "" {
-		for i, child := range children {
-			if child.Status != ChildCompleted && child.Outcome.Approval != nil && child.Outcome.Approval.ID == decision {
-				return i
-			}
-		}
-	}
+func pendingApprovalChildIndex(children []Child, decision string) (int, error) {
+	first := -1
+	matches := make(map[string]int)
 	for i, child := range children {
-		if child.Status != ChildCompleted && child.Outcome.Approval != nil {
-			return i
+		if child.Status == ChildCompleted || child.Status == ChildFailed || child.Status == ChildCanceled || child.Outcome.Approval == nil {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		approvalID := child.Outcome.Approval.ID
+		if prior, exists := matches[approvalID]; exists {
+			return -1, fmt.Errorf("approval ID %q is ambiguous between child runs %q and %q; resume the intended child run by its run ID", approvalID, children[prior].ID, child.ID)
+		}
+		matches[approvalID] = i
+	}
+	if decision != "" {
+		if target, exists := matches[decision]; exists {
+			return target, nil
 		}
 	}
-	return -1
+	return first, nil
 }
 
 // recoverChildRuns consumes a decision for a child before parent authorization.
 func (s *Service) recoverChildRuns(ctx context.Context, id string, request *Request, result Result) (Result, bool, error) {
+	if err := s.Work.checkRecoveryBlockers(ctx, id); err != nil {
+		if errors.Is(err, agent.ErrOperationInDoubt) {
+			result.State = "in_doubt"
+			result.ExitCode = 4
+		} else if errors.Is(err, ErrChildrenPending) {
+			result.State = "waiting_children"
+			result.ExitCode = 3
+		} else {
+			result.ExitCode = 1
+		}
+		return result, true, err
+	}
 	decision := request.Approve
 	if decision == "" {
 		decision = request.Deny

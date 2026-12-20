@@ -519,6 +519,17 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	}
 	return ctx.Err()
 }
+
+func scheduledDelegationRecoveryError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChildrenPending) || errors.Is(err, ErrChildOwned) {
+		return err
+	}
+	if errors.Is(err, ErrDelegationPlanConflict) {
+		return fmt.Errorf("delegation plan changed concurrently during recovery; retry resume to inspect the current plan: %w", err)
+	}
+	return fmt.Errorf("%w: reconcile planned children before recovery: %w; recovery stopped, resolve the persistence error and retry resume", ErrExecutionInfrastructure, err)
+}
+
 func (w *Work) Recover(ctx context.Context, parent string) error {
 	children, err := w.Children(ctx, parent)
 	if err != nil {
@@ -531,9 +542,6 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 	for _, child := range children {
 		if child.Depth > w.MaxDepth {
 			return errors.New("persisted child exceeds current depth limit")
-		}
-		if child.Outcome.ExitCode == 4 {
-			return agent.ErrOperationInDoubt
 		}
 		pending, err := w.pendingChildOperation(ctx, child.ID)
 		if err != nil {
@@ -581,12 +589,18 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			}
 			return w.pendingChildRecoveryResult(ctx, child)
 		}
+		if _, archived := superseded[child.ID]; archived {
+			continue
+		}
+		if child.Outcome.ExitCode == 4 {
+			return agent.ErrOperationInDoubt
+		}
 	}
 	if w.Service != nil && w.delegationModeForRun(parent).planned() {
 		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
 			if plan.Decision == "delegate" {
 				if _, err := w.ScheduleDelegationPlan(ctx, parent); err != nil {
-					return fmt.Errorf("reconcile planned children before recovery: %w", err)
+					return scheduledDelegationRecoveryError(err)
 				}
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -610,11 +624,11 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 				return w.pendingChildRecoveryResult(ctx, child)
 			}
 		}
-		if child.Outcome.ExitCode == 4 {
-			return agent.ErrOperationInDoubt
-		}
 		if _, archived := superseded[child.ID]; archived {
 			continue
+		}
+		if child.Outcome.ExitCode == 4 {
+			return agent.ErrOperationInDoubt
 		}
 		if child.ExplicitCancel || child.Status == ChildCompleted || child.Status == ChildWaitingApproval || child.Status == ChildFailed || child.Status == ChildCanceled {
 			continue

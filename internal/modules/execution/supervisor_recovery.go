@@ -279,24 +279,71 @@ func (w *Work) supersededDelegationChildren(ctx context.Context, parent string) 
 	}
 	superseded := make(map[string]struct{})
 	for _, node := range plan.Nodes {
-		for _, attempt := range node.History {
-			if attempt.ChildID == "" {
-				continue
-			}
-			if _, current := active[attempt.ChildID]; !current {
-				superseded[attempt.ChildID] = struct{}{}
-			}
-		}
+		collectDelegationNodeChildIDs(node, superseded)
 	}
 	for _, node := range plan.RejectedHistory {
-		if node.ChildID == "" {
-			continue
-		}
-		if _, current := active[node.ChildID]; !current {
-			superseded[node.ChildID] = struct{}{}
-		}
+		collectDelegationNodeChildIDs(node, superseded)
+	}
+	for id := range active {
+		delete(superseded, id)
 	}
 	return superseded, nil
+}
+
+func collectDelegationNodeChildIDs(node DelegationNode, ids map[string]struct{}) {
+	if node.ChildID != "" {
+		ids[node.ChildID] = struct{}{}
+	}
+	for _, attempt := range node.History {
+		if attempt.ChildID != "" {
+			ids[attempt.ChildID] = struct{}{}
+		}
+	}
+}
+
+func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
+	children, err := w.Children(ctx, parent)
+	if err != nil {
+		return recoveryPersistenceError("list child assignments before approval recovery", err)
+	}
+	superseded, err := w.supersededDelegationChildren(ctx, parent)
+	if err != nil {
+		return recoveryPersistenceError("load active delegation assignments before approval recovery", err)
+	}
+	for _, child := range children {
+		if child.Depth > w.MaxDepth {
+			return errors.New("persisted child exceeds current depth limit")
+		}
+		pending, err := w.pendingChildOperation(ctx, child.ID)
+		if err != nil {
+			return recoveryPersistenceError("inspect child operation before approval recovery", err)
+		}
+		if pending {
+			if child.Status == ChildRunning {
+				w.mu.Lock()
+				job := w.jobs[child.ID]
+				active := false
+				if job != nil {
+					select {
+					case <-job.done:
+					default:
+						active = true
+					}
+				}
+				w.mu.Unlock()
+				if active {
+					return ErrChildrenPending
+				}
+			}
+			return agent.ErrOperationInDoubt
+		}
+		if child.Outcome.ExitCode == 4 {
+			if _, archived := superseded[child.ID]; !archived {
+				return agent.ErrOperationInDoubt
+			}
+		}
+	}
+	return nil
 }
 
 func resultFromSnapshot(snapshot agent.Snapshot) Result {
