@@ -151,6 +151,9 @@ func (s *Service) executeWithClaim(ctx context.Context, request Request, deliver
 				return Result{ID: request.ID, ExitCode: 1}, ErrChildOwned
 			}
 			claim = child
+			if request.skillPrompt == "" {
+				request.skillPrompt = child.skillPrompt
+			}
 			s.Work.setActiveClaim(claim)
 		}
 	}
@@ -342,7 +345,7 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 	if s.Skills != nil {
 		skillCatalog = s.Skills.SystemPromptFor(id)
 		activations := append([]string(nil), metadata.SkillActivations...)
-		activations = append(activations, s.Skills.ExplicitNames(id, request.skillActivationText())...)
+		activations = append(activations, s.Skills.ExplicitNames(id, request.skillActivationText(metadata))...)
 		skillInstructions = s.Skills.InstructionsForNames(id, activations)
 	}
 	builtPrompt := BuildPrompt(PromptInput{

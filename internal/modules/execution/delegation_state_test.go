@@ -233,6 +233,50 @@ func TestInvalidDelegationTaskReferenceWritesNoPlan(t *testing.T) {
 	}
 }
 
+func TestReviewRejectsAggregateEvidenceBeforeCommittingAcceptance(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	firstEvidence := strings.Repeat("a", 8192)
+	secondEvidence := strings.Repeat("b", 8192)
+	plan := DelegationPlan{
+		Workspace: t.TempDir(), RootID: "root", ParentID: "root", Revision: 1, Decision: "delegate", Reason: "release dependent work after review",
+		Nodes: []DelegationNode{
+			{ID: "first", Objective: "Review first result", Deliverable: "Record first evidence", Owner: "parent", State: "running"},
+			{ID: "second", Objective: "Review second result", Deliverable: "Record second evidence", Owner: "parent", State: "running"},
+			{ID: "target", Objective: "Inspect parser", Deliverable: "Confirm parser behavior", Owner: "child", DependsOn: []string{"first", "second"}, ReadScope: []string{"internal/parser", "internal/parser/lexer"}, WriteScope: []string{"internal/parser/tests"}},
+		},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "first", "accept", firstEvidence, 0); err != nil {
+		t.Fatalf("first dependency evidence was rejected: %v", err)
+	}
+	if _, err := work.ReviewDelegationNode(ctx, "root", "second", "accept", secondEvidence, 0); err == nil || !strings.Contains(err.Error(), "target") || !strings.Contains(err.Error(), "evidence") {
+		t.Fatalf("aggregate dispatch budget error = %v, want an actionable target/evidence error", err)
+	}
+	current, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, ok := delegationNodeByID(current, "second")
+	if !ok || second.State != "running" || second.Evidence != "" {
+		t.Fatalf("over-budget evidence was committed: %+v", second)
+	}
+	ready := DelegationPlan{Nodes: append([]DelegationNode(nil), current.Nodes...)}
+	for i := range ready.Nodes {
+		if ready.Nodes[i].ID == "second" {
+			ready.Nodes[i].State = "accepted"
+			ready.Nodes[i].Evidence = secondEvidence
+		}
+	}
+	target, _ := delegationNodeByID(ready, "target")
+	if _, err := delegationBrief(ready, target); err == nil {
+		t.Fatal("multi-dependency fixture did not exceed the dispatch evidence budget")
+	}
+}
+
 func TestAdHocSpawnRejectsIdempotencyKeyPayloadReuse(t *testing.T) {
 	store := newDelegationMemoryRecords()
 	workspace := t.TempDir()

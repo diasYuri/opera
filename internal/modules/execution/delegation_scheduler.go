@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
@@ -238,25 +239,81 @@ func validateQueuedDelegationIdentity(child Child, parent string, node Delegatio
 	if child.ID != id || child.ParentID != parent || child.Request.ParentID != parent || child.Name != node.Objective || child.TaskID != node.TaskID {
 		return errors.New("queued child admission conflicts with the delegation assignment identity")
 	}
-	for _, section := range []struct{ label, value string }{
-		{"Assignment", node.ID},
-		{"Objective", node.Objective},
-		{"Acceptance criteria", node.Deliverable},
+	for _, section := range []struct {
+		label       string
+		value       string
+		legacyLimit int
+	}{
+		{label: "Assignment", value: node.ID},
+		{label: "Objective", value: node.Objective, legacyLimit: 2048},
+		{label: "Acceptance criteria", value: node.Deliverable, legacyLimit: 2048},
 	} {
-		if !strings.Contains(child.Request.Prompt, section.label+": "+strings.TrimSpace(sanitizeBoardText(section.value))+"\n") {
+		if !delegationPromptFieldMatches(child.Request.Prompt, section.label, section.value, section.legacyLimit) {
 			return errors.New("queued child admission conflicts with the delegation assignment identity")
 		}
 	}
-	if len(node.ReadScope) > 0 && !strings.Contains(child.Request.Prompt, "Declared read scope: "+strings.Join(node.ReadScope, ", ")+"\n") {
+	if len(node.ReadScope) > 0 && !delegationPromptFieldMatches(child.Request.Prompt, "Declared read scope", strings.Join(node.ReadScope, ", "), 1024) {
 		return errors.New("queued child admission conflicts with the delegation assignment scope")
 	}
-	if len(node.WriteScope) > 0 && !strings.Contains(child.Request.Prompt, "Declared write scope: "+strings.Join(node.WriteScope, ", ")+"\n") {
+	if len(node.WriteScope) > 0 && !delegationPromptFieldMatches(child.Request.Prompt, "Declared write scope", strings.Join(node.WriteScope, ", "), 1024) {
 		return errors.New("queued child admission conflicts with the delegation assignment scope")
 	}
-	if len(node.ReadScope)+len(node.WriteScope) == 0 && !strings.Contains(child.Request.Prompt, "Declared scope: unknown; do not assume parallel safety\n") {
+	if len(node.ReadScope) == 0 && delegationPromptHasField(child.Request.Prompt, "Declared read scope") ||
+		len(node.WriteScope) == 0 && delegationPromptHasField(child.Request.Prompt, "Declared write scope") {
+		return errors.New("queued child admission conflicts with the delegation assignment scope")
+	}
+	if len(node.ReadScope)+len(node.WriteScope) == 0 {
+		if !delegationPromptFieldMatches(child.Request.Prompt, "Declared scope", "unknown; do not assume parallel safety", 0) {
+			return errors.New("queued child admission conflicts with the delegation assignment scope")
+		}
+	} else if delegationPromptHasField(child.Request.Prompt, "Declared scope") {
 		return errors.New("queued child admission conflicts with the delegation assignment scope")
 	}
 	return nil
+}
+
+func delegationPromptFieldMatches(prompt, label, value string, legacyLimit int) bool {
+	expected := strings.TrimSpace(value)
+	if label == "Assignment" || label == "Objective" || label == "Acceptance criteria" {
+		expected = strings.TrimSpace(sanitizeBoardText(value))
+	}
+	if delegationPromptHasValue(prompt, label, expected) {
+		return true
+	}
+	if legacyLimit <= 0 || len(expected) <= legacyLimit {
+		return false
+	}
+	clipped := expected[:legacyLimit]
+	for len(clipped) > 0 && !utf8.ValidString(clipped) {
+		clipped = clipped[:len(clipped)-1]
+	}
+	return delegationPromptHasValue(prompt, label, clipped)
+}
+
+func delegationPromptHasField(prompt, label string) bool {
+	_, found := delegationPromptFieldStart(prompt, label)
+	return found
+}
+
+func delegationPromptHasValue(prompt, label, expected string) bool {
+	start, found := delegationPromptFieldStart(prompt, label)
+	return found && strings.HasPrefix(prompt[start:], expected+"\n")
+}
+
+func delegationPromptFieldStart(prompt, label string) (int, bool) {
+	marker := label + ": "
+	for from := 0; from < len(prompt); {
+		relative := strings.Index(prompt[from:], marker)
+		if relative < 0 {
+			return 0, false
+		}
+		start := from + relative
+		if start == 0 || prompt[start-1] == '\n' {
+			return start + len(marker), true
+		}
+		from = start + len(marker)
+	}
+	return 0, false
 }
 
 func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent string, child Child, node DelegationNode, prompt string) error {
@@ -273,6 +330,7 @@ func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent strin
 	metadata.ParentID = parent
 	metadata.TaskID = node.TaskID
 	metadata.InitialPrompt = prompt
+	metadata.SkillPrompt = node.Objective + "\n" + node.Deliverable
 	metadata.SkillActivations = nil
 	metadata.Pending = nil
 	metadata.Worker = false
@@ -293,12 +351,12 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 		return "", err
 	}
 	if len(node.ReadScope) > 0 {
-		if err := appendDelegationBriefSection(&brief, "Declared read scope", strings.Join(node.ReadScope, ", ")); err != nil {
+		if err := appendDelegationScopeSection(&brief, "Declared read scope", node.ReadScope); err != nil {
 			return "", err
 		}
 	}
 	if len(node.WriteScope) > 0 {
-		if err := appendDelegationBriefSection(&brief, "Declared write scope", strings.Join(node.WriteScope, ", ")); err != nil {
+		if err := appendDelegationScopeSection(&brief, "Declared write scope", node.WriteScope); err != nil {
 			return "", err
 		}
 	}
@@ -351,6 +409,18 @@ func appendDelegationBriefSection(brief *strings.Builder, label, value string) e
 		return nil
 	}
 	section := label + ": " + value + "\n"
+	if brief.Len()+len(section) > maxDelegationBriefBytes {
+		return fmt.Errorf("delegation brief section %q exceeds %d bytes", label, maxDelegationBriefBytes)
+	}
+	brief.WriteString(section)
+	return nil
+}
+
+func appendDelegationScopeSection(brief *strings.Builder, label string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	section := label + ": " + strings.Join(paths, ", ") + "\n"
 	if brief.Len()+len(section) > maxDelegationBriefBytes {
 		return fmt.Errorf("delegation brief section %q exceeds %d bytes", label, maxDelegationBriefBytes)
 	}
@@ -498,6 +568,22 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	if decision == "reject" && node.Owner == "child" && node.State != "review" && node.State != "blocked" {
 		return DelegationPlan{}, errors.New("child assignment must settle before it can be rejected")
 	}
+	if decision == "accept" {
+		preview := plan
+		preview.Nodes = append([]DelegationNode(nil), plan.Nodes...)
+		for i := range preview.Nodes {
+			if preview.Nodes[i].ID == nodeID {
+				preview.Nodes[i].State = "accepted"
+				preview.Nodes[i].Evidence = strings.TrimSpace(evidence)
+				break
+			}
+		}
+		for _, candidate := range newlyReadyDelegationNodes(plan, preview, nodeID) {
+			if _, err := delegationBrief(preview, candidate); err != nil {
+				return DelegationPlan{}, fmt.Errorf("accepted evidence cannot be dispatched to assignment %q: %w", candidate.ID, err)
+			}
+		}
+	}
 	updated, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 		for i := range current.Nodes {
 			if current.Nodes[i].ID != nodeID {
@@ -523,6 +609,47 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		return w.ScheduleDelegationPlan(ctx, parent)
 	}
 	return updated, nil
+}
+
+func newlyReadyDelegationNodes(before, after DelegationPlan, acceptedID string) []DelegationNode {
+	var ready []DelegationNode
+	for _, candidate := range after.Nodes {
+		if candidate.Owner != "child" || candidate.State != "" && candidate.State != "pending" || !containsDelegationID(candidate.DependsOn, acceptedID) {
+			continue
+		}
+		wasReady := true
+		for _, dependencyID := range candidate.DependsOn {
+			prior, found := delegationNodeByID(before, dependencyID)
+			if !found || prior.State != "accepted" {
+				wasReady = false
+				break
+			}
+		}
+		if wasReady {
+			continue
+		}
+		isReady := true
+		for _, dependencyID := range candidate.DependsOn {
+			current, found := delegationNodeByID(after, dependencyID)
+			if !found || current.State != "accepted" {
+				isReady = false
+				break
+			}
+		}
+		if isReady {
+			ready = append(ready, candidate)
+		}
+	}
+	return ready
+}
+
+func containsDelegationID(ids []string, target string) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
 }
 
 func rejectedDelegationNodeByID(nodes []DelegationNode, id string) (DelegationNode, bool) {

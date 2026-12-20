@@ -6,7 +6,8 @@ import (
 )
 
 func TestDelegationBriefPreservesRequiredSectionsUnderAggregateBudget(t *testing.T) {
-	dependencyEvidence := "selected-evidence-marker-" + strings.Repeat("e", 8192-len("selected-evidence-marker-"))
+	firstEvidence := "first-selected-evidence-marker-" + strings.Repeat("e", 5600-len("first-selected-evidence-marker-"))
+	secondEvidence := "second-selected-evidence-marker-" + strings.Repeat("f", 5600-len("second-selected-evidence-marker-"))
 	readScope := []string{
 		"read-a-" + strings.Repeat("a", 300),
 		"read-b-" + strings.Repeat("b", 300),
@@ -25,14 +26,15 @@ func TestDelegationBriefPreservesRequiredSectionsUnderAggregateBudget(t *testing
 		Decision: "delegate",
 		Reason:   "include all approved assignment details",
 		Nodes: []DelegationNode{
-			{ID: "dependency", Objective: "Find relevant evidence", Deliverable: "Select useful evidence", Owner: "child", State: "accepted", Evidence: dependencyEvidence},
-			{ID: "target", Objective: objective, Deliverable: deliverable, Owner: "child", DependsOn: []string{"dependency"}, ReadScope: readScope, WriteScope: writeScope},
+			{ID: "prerequisite", Objective: "Find relevant evidence", Deliverable: "Select useful evidence", Owner: "child", State: "accepted", Evidence: firstEvidence},
+			{ID: "sibling", Objective: "Find sibling evidence", Deliverable: "Select complementary evidence", Owner: "child", State: "accepted", Evidence: secondEvidence},
+			{ID: "target", Objective: objective, Deliverable: deliverable, Owner: "child", DependsOn: []string{"prerequisite", "sibling"}, ReadScope: readScope, WriteScope: writeScope},
 		},
 	}
 	if err := ValidateDelegationPlan(plan, "/workspace"); err != nil {
 		t.Fatalf("valid aggregate brief fixture was rejected: %v", err)
 	}
-	brief, err := delegationBrief(plan, plan.Nodes[1])
+	brief, err := delegationBrief(plan, plan.Nodes[2])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,13 +43,69 @@ func TestDelegationBriefPreservesRequiredSectionsUnderAggregateBudget(t *testing
 		"Acceptance criteria: " + deliverable + "\n",
 		"Declared read scope: " + strings.Join(readScope, ", ") + "\n",
 		"Declared write scope: " + strings.Join(writeScope, ", ") + "\n",
-		"Parent accepted: " + dependencyEvidence,
+		"Parent accepted: " + firstEvidence,
+		"Parent accepted: " + secondEvidence,
 	} {
 		if !strings.Contains(brief, section) {
 			t.Errorf("brief omitted or clipped required section %q", section[:min(len(section), 80)])
 		}
 	}
+	for _, path := range append(append([]string(nil), readScope...), writeScope...) {
+		if !strings.Contains(brief, path) {
+			t.Errorf("brief omitted scope path %q", path)
+		}
+	}
+	for _, marker := range []string{"first-selected-evidence-marker-", "second-selected-evidence-marker-"} {
+		if !strings.Contains(brief, marker) {
+			t.Errorf("brief omitted dependency evidence item %q", marker)
+		}
+	}
 	if len(brief) > maxDelegationBriefBytes {
 		t.Errorf("brief has %d bytes, exceeds budget %d", len(brief), maxDelegationBriefBytes)
+	}
+}
+
+func TestQueuedIdentityAcceptsLegacyClippedLongAssignmentFields(t *testing.T) {
+	objective := strings.Repeat("o", 4096)
+	deliverable := strings.Repeat("d", 4096)
+	readScope := []string{"src/" + strings.Repeat("a", 600), "src/" + strings.Repeat("b", 600)}
+	node := DelegationNode{ID: "review", Objective: objective, Deliverable: deliverable, Owner: "child", ReadScope: readScope}
+	child := queuedIdentityFixture(node, "child-review", "Objective: "+objective[:2048]+"\nAcceptance criteria: "+deliverable[:2048]+"\nDeclared read scope: "+strings.Join(readScope, ", ")[:1024]+"\n")
+	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err != nil {
+		t.Fatalf("unchanged assignment with base-version clipped fields was rejected: %v", err)
+	}
+}
+
+func TestQueuedIdentityRejectsRemovedWriteScopeWithMatchingReadScope(t *testing.T) {
+	node := DelegationNode{ID: "review", Objective: "Inspect parser", Deliverable: "Confirm behavior", Owner: "child", ReadScope: []string{"internal/parser"}}
+	child := queuedIdentityFixture(node, "child-review", "Objective: Inspect parser\nAcceptance criteria: Confirm behavior\nDeclared read scope: internal/parser\nDeclared write scope: internal/parser\n")
+	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err == nil {
+		t.Fatal("queued child retained a removed write scope")
+	}
+}
+
+func TestDelegationBriefPreservesCredentialLikeScopePath(t *testing.T) {
+	path := "src/token=parser.go"
+	plan := DelegationPlan{
+		Decision: "delegate",
+		Reason:   "preserve the validated parser source path",
+		Nodes:    []DelegationNode{{ID: "review", Objective: "Inspect parser", Deliverable: "Confirm behavior", Owner: "child", ReadScope: []string{path}}},
+	}
+	if err := ValidateDelegationPlan(plan, "/workspace"); err != nil {
+		t.Fatalf("valid path fixture was rejected: %v", err)
+	}
+	brief, err := delegationBrief(plan, plan.Nodes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(brief, "Declared read scope: "+path+"\n") {
+		t.Fatalf("brief rewrote validated scope path %q: %s", path, brief)
+	}
+}
+
+func queuedIdentityFixture(node DelegationNode, id, scopePrompt string) Child {
+	return Child{
+		ID: id, ParentID: "parent", Name: node.Objective, TaskID: node.TaskID,
+		Request: ChildRequest{ParentID: "parent", Prompt: "Assignment: " + node.ID + "\n" + scopePrompt},
 	}
 }

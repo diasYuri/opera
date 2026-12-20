@@ -19,6 +19,7 @@ import (
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
+	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
@@ -189,6 +190,7 @@ func TestDelegatedChildReceivesSafeBriefAndDistinctRunSessionIdentity(t *testing
 		t.Fatal(err)
 	}
 	defer closeRuntime(t, runtime)
+	script.work = runtime.Service.Work
 
 	parentObjective := "PARENT_PRIVATE_PAYLOAD_MARKER Review the parser contract and keep the existing blank-line behavior." + strings.Repeat(" Preserve relevant API compatibility.", 700)
 	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: parentObjective}, nil)
@@ -208,6 +210,18 @@ func TestDelegatedChildReceivesSafeBriefAndDistinctRunSessionIdentity(t *testing
 	}
 	if !boardShared {
 		t.Fatal("dependent child did not receive the prerequisite's authorized board message")
+	}
+	siblingID := childIDForNode(script.childNodes, "sibling")
+	siblingDoc, err := runtime.Service.Work.Store.Get(ctx, "children", siblingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sibling execmod.Child
+	if err := json.Unmarshal(siblingDoc.Data, &sibling); err != nil {
+		t.Fatal(err)
+	}
+	if sibling.Outcome.Text != "" || !strings.Contains(string(sibling.Outcome.StructuredOutput), "SIBLING_STRUCTURED_PRIVATE_MARKER") {
+		t.Fatalf("sibling fixture did not retain structured-only private output: %+v", sibling.Outcome)
 	}
 	briefText := providerUserText(brief)
 	for _, want := range []string{
@@ -232,6 +246,7 @@ func TestDelegatedChildReceivesSafeBriefAndDistinctRunSessionIdentity(t *testing
 		"PARENT_PRIVATE_PAYLOAD_MARKER",
 		"PREREQUISITE_PRIVATE_RESULT_MARKER",
 		"SIBLING_PRIVATE_RESULT_MARKER",
+		"SIBLING_STRUCTURED_PRIVATE_MARKER",
 		"parent-password-secret",
 		"parent-token-secret",
 		"parent-secret-secret",
@@ -315,6 +330,314 @@ func TestBaseVersionQueuedDelegationResumesSameChildOnce(t *testing.T) {
 			t.Errorf("resumed child provider request retained legacy content %q", private)
 		}
 	}
+}
+
+func TestParentRecoveryReconcilesLegacyQueuedDelegationBeforeLaunching(t *testing.T) {
+	cfg := configuration(t)
+	initialCtx := context.Background()
+	script := &parentRecoveryScript{childStarted: make(chan struct{}), parentResumed: make(chan struct{})}
+	openRuntime := func(ctx context.Context, resumeID string) *core.Runtime {
+		runtime, err := core.Open(ctx, cfg, core.Options{ResumeID: resumeID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return parentRecoveryProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runtime
+	}
+	runtime := openRuntime(initialCtx, "")
+	seed, err := runtime.Service.Execute(initialCtx, execmod.Request{Prompt: "Persist the parent checkpoint."}, nil)
+	if err != nil || seed.ExitCode != 0 {
+		t.Fatalf("seed parent run = %+v, %v", seed, err)
+	}
+	state, err := runtime.Service.Store.Load(initialCtx, seed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Status = agent.RunRecoverable
+	state.Agent.State = agent.StateIdle
+	state.Agent.Transcript = nil
+	state.Owner = ""
+	state.Result = nil
+	if err := runtime.Service.Store.Save(initialCtx, seed.ID, state.Version, state); err != nil {
+		t.Fatalf("persist recoverable parent checkpoint: %v", err)
+	}
+	childID := coreAdmissionChildID(seed.ID, "review")
+	if err := seedLegacyQueuedDelegation(initialCtx, runtime, seed.ID, childID, cfg.Paths.Workspace); err != nil {
+		t.Fatal(err)
+	}
+	closeRuntime(t, runtime)
+
+	resumeCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resumed := openRuntime(resumeCtx, seed.ID)
+	defer closeRuntime(t, resumed)
+	completed := make(chan error, 1)
+	go func() {
+		_, runErr := resumed.Service.Execute(resumeCtx, execmod.Request{ID: seed.ID}, nil)
+		completed <- runErr
+	}()
+	select {
+	case <-script.childStarted:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("parent recovery did not reconcile the queued child")
+	}
+	select {
+	case <-script.parentResumed:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("parent provider did not resume")
+	}
+	cancel()
+	select {
+	case runErr := <-completed:
+		if runErr == nil {
+			t.Fatal("canceled parent recovery completed without an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent recovery did not stop after cancellation")
+	}
+	script.mu.Lock()
+	childCalls := script.childCalls
+	request := script.childRequest
+	observedID := script.childID
+	script.mu.Unlock()
+	if childCalls != 1 || observedID != childID || request.Options.RunID != childID {
+		t.Fatalf("recovered child start = id %q, run %q, count %d; want original ID %q exactly once", observedID, request.Options.RunID, childCalls, childID)
+	}
+	brief := providerUserText(request)
+	for _, private := range []string{"PARENT_PRIVATE_RECOVERY_MARKER", "DEPENDENCY_PRIVATE_RECOVERY_MARKER", "STRUCTURED_PRIVATE_RECOVERY_MARKER", "old delegation rationale"} {
+		if strings.Contains(brief, private) {
+			t.Errorf("recovered child request leaked legacy content %q", private)
+		}
+	}
+	for _, required := range []string{"Assignment: review", "Objective: Inspect the parser contract", "Accepted dependency evidence prerequisite", "Parent accepted: selected parser evidence"} {
+		if !strings.Contains(brief, required) {
+			t.Errorf("recovered child brief omitted %q: %s", required, brief)
+		}
+	}
+}
+
+func TestResumedChildUsesDurableAssignmentForSkillActivation(t *testing.T) {
+	cfg := configuration(t)
+	ctx := context.Background()
+	script := &skillResumeScript{}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return skillResumeProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	parent, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Persist parent metadata."}, nil)
+	if err != nil || parent.ExitCode != 0 {
+		t.Fatalf("parent run = %+v, %v", parent, err)
+	}
+	parentMetadata, err := runtime.Service.Metadata(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := "child-skill-evidence-resume"
+	childMetadata := parentMetadata
+	childMetadata.ParentID = parent.ID
+	childMetadata.SessionID = childID
+	childMetadata.InitialPrompt = "Accepted dependency evidence: $opera confirmed this parser behavior."
+	childMetadata.SkillActivations = nil
+	rawMetadata, err := json.Marshal(childMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Service.Store.PutMetadata(ctx, "run:"+childID, rawMetadata); err != nil {
+		t.Fatal(err)
+	}
+	state := agent.NewSnapshot(childID, agent.AgentSnapshot{RunID: childID})
+	state.Status = agent.RunRecoverable
+	if err := runtime.Service.Store.Save(ctx, childID, 0, state); err != nil {
+		t.Fatalf("persist empty child checkpoint: %v", err)
+	}
+	plan := execmod.DelegationPlan{
+		Workspace: cfg.Paths.Workspace, RootID: parent.ID, ParentID: parent.ID, Revision: 1, Decision: "delegate", Reason: "resume the parser assignment",
+		Nodes: []execmod.DelegationNode{{ID: "review", Objective: "Inspect parser behavior", Deliverable: "Confirm the blank-line contract", Owner: "child", State: "running", ChildID: childID}},
+	}
+	if err := runtime.Service.Work.Store.Put(ctx, "delegation_plans", parent.ID, plan); err != nil {
+		t.Fatal(err)
+	}
+	child := execmod.Child{
+		ID: childID, ParentID: parent.ID, Depth: 1, Name: "Inspect parser behavior", Mode: "durable", Status: execmod.ChildInterrupted,
+		Request: execmod.ChildRequest{ParentID: parent.ID, Name: "Inspect parser behavior", Prompt: childMetadata.InitialPrompt},
+	}
+	childWire, err := json.Marshal(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childFields map[string]json.RawMessage
+	if err := json.Unmarshal(childWire, &childFields); err != nil {
+		t.Fatal(err)
+	}
+	childWire, err = json.Marshal(childFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Service.Work.Store.Put(ctx, "children", childID, json.RawMessage(childWire)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.Service.Execute(ctx, execmod.Request{ID: childID}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("resumed child = %+v, %v", result, err)
+	}
+	script.mu.Lock()
+	request := script.childRequest
+	script.mu.Unlock()
+	if request.Options.RunID != childID {
+		t.Fatalf("captured child request for %q, want %q", request.Options.RunID, childID)
+	}
+	if strings.Contains(request.Context.SystemPrompt, "references/develop.md") {
+		t.Fatal("skill mention in restored dependency evidence activated Opera instructions")
+	}
+	metadata, err := runtime.Service.Metadata(ctx, childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.SkillPrompt != "Inspect parser behavior\nConfirm the blank-line contract" {
+		t.Fatalf("persisted skill activation prompt = %q", metadata.SkillPrompt)
+	}
+	for _, activation := range metadata.SkillActivations {
+		if activation == "opera" {
+			t.Fatal("evidence mention was persisted as a skill activation")
+		}
+	}
+}
+
+type skillResumeScript struct {
+	mu           sync.Mutex
+	rootID       string
+	childRequest providers.StreamRequest
+}
+
+type skillResumeProvider struct {
+	*providertest.FakeProvider
+	script *skillResumeScript
+}
+
+func (skillResumeProvider) ID() string { return "openai" }
+
+func (p skillResumeProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID != rootID {
+		p.script.childRequest = request
+		p.script.mu.Unlock()
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Resumed child result."})
+	}
+	p.script.mu.Unlock()
+	return fakeEvents(ctx, request, ai.TextDelta{Text: "Parent result."})
+}
+
+func seedLegacyQueuedDelegation(ctx context.Context, runtime *core.Runtime, parent, childID, workspace string) error {
+	wire, err := os.ReadFile(filepath.Join("testdata", "base_version_queued_child.json"))
+	if err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		return err
+	}
+	for name, value := range map[string]string{"id": childID, "parent_id": parent} {
+		fields[name], err = json.Marshal(value)
+		if err != nil {
+			return err
+		}
+	}
+	var requestFields map[string]json.RawMessage
+	if err := json.Unmarshal(fields["request"], &requestFields); err != nil {
+		return err
+	}
+	requestFields["parent_id"], err = json.Marshal(parent)
+	if err != nil {
+		return err
+	}
+	requestFields["prompt"], err = json.Marshal("Assignment: review\nObjective: Inspect the parser contract\nAcceptance criteria: Identify the blank-line behavior\nDeclared read scope: internal/parser\nParent objective: PARENT_PRIVATE_RECOVERY_MARKER\nDependency output: DEPENDENCY_PRIVATE_RECOVERY_MARKER STRUCTURED_PRIVATE_RECOVERY_MARKER\nDelegation rationale: old delegation rationale\n")
+	if err != nil {
+		return err
+	}
+	fields["request"], err = json.Marshal(requestFields)
+	if err != nil {
+		return err
+	}
+	childWire, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	if err := runtime.Service.Work.Store.Put(ctx, "children", childID, json.RawMessage(childWire)); err != nil {
+		return err
+	}
+	dependencyChildren := []execmod.Child{
+		{ID: "dependency-raw-" + parent, ParentID: parent, Depth: 1, Name: "Find parser evidence", Mode: "durable", Status: execmod.ChildCompleted, Request: execmod.ChildRequest{ParentID: parent, Prompt: "find evidence"}, Outcome: execmod.Result{Text: "DEPENDENCY_PRIVATE_RECOVERY_MARKER"}},
+		{ID: "dependency-structured-" + parent, ParentID: parent, Depth: 1, Name: "Find structured evidence", Mode: "durable", Status: execmod.ChildCompleted, Request: execmod.ChildRequest{ParentID: parent, Prompt: "find structured evidence"}, Outcome: execmod.Result{StructuredOutput: json.RawMessage(`{"private":"STRUCTURED_PRIVATE_RECOVERY_MARKER"}`)}},
+	}
+	for _, child := range dependencyChildren {
+		if err := runtime.Service.Work.Store.Put(ctx, "children", child.ID, child); err != nil {
+			return err
+		}
+	}
+	plan := execmod.DelegationPlan{
+		Workspace: workspace, RootID: parent, ParentID: parent, Revision: 1, Decision: "delegate", Reason: "review the parser contract",
+		Nodes: []execmod.DelegationNode{
+			{ID: "prerequisite", Objective: "Find parser evidence", Deliverable: "Select relevant evidence", Owner: "child", State: "accepted", ChildID: dependencyChildren[0].ID, Evidence: "selected parser evidence"},
+			{ID: "structured", Objective: "Find structured evidence", Deliverable: "Select no additional evidence", Owner: "child", State: "accepted", ChildID: dependencyChildren[1].ID, Evidence: "selected evidence summary"},
+			{ID: "review", Objective: "Inspect the parser contract", Deliverable: "Identify the blank-line behavior", Owner: "child", State: "queued", ChildID: childID, DependsOn: []string{"prerequisite", "structured"}, ReadScope: []string{"internal/parser"}},
+		},
+	}
+	return runtime.Service.Work.Store.Put(ctx, "delegation_plans", parent, plan)
+}
+
+type parentRecoveryScript struct {
+	mu            sync.Mutex
+	rootID        string
+	rootCalls     int
+	childID       string
+	childCalls    int
+	childRequest  providers.StreamRequest
+	childStarted  chan struct{}
+	parentResumed chan struct{}
+}
+
+type parentRecoveryProvider struct {
+	*providertest.FakeProvider
+	script *parentRecoveryScript
+}
+
+func (parentRecoveryProvider) ID() string { return "openai" }
+
+func (p parentRecoveryProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.script.mu.Lock()
+	if p.script.rootID == "" {
+		p.script.rootID = request.Options.RunID
+	}
+	rootID := p.script.rootID
+	if request.Options.RunID != rootID {
+		p.script.childID = request.Options.RunID
+		p.script.childCalls++
+		p.script.childRequest = request
+		if p.script.childCalls == 1 {
+			close(p.script.childStarted)
+		}
+		p.script.mu.Unlock()
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Recovered child result."})
+	}
+	p.script.rootCalls++
+	rootCalls := p.script.rootCalls
+	p.script.mu.Unlock()
+	if rootCalls == 1 {
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Parent checkpoint persisted."})
+	}
+	close(p.script.parentResumed)
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 type queuedBriefScript struct {
@@ -415,6 +738,7 @@ func coreAdmissionChildID(parent, node string) string {
 
 type briefScript struct {
 	mu            sync.Mutex
+	work          *execmod.Work
 	rootID        string
 	rootTurn      int
 	parentSession string
@@ -491,6 +815,31 @@ func (p briefProvider) Stream(ctx context.Context, request providers.StreamReque
 	case 2:
 		return fakeEvents(ctx, request, toolCall("brief-accept-prerequisite", "subagent_review", `{"node_id":"prerequisite","decision":"accept","evidence":"docs/parser-contract.md confirms blank lines are ignored. $opera {\"password\":\"parent-password-secret\",\"token\":\"parent-token-secret\",\"secret\":\"parent-secret-secret\",\"api_key\":\"parent-api-key-secret\",\"authorization\":\"parent-authorization-secret\"}"}`))
 	case 4:
+		plan, err := scriptPlan(request)
+		if err != nil {
+			return nil, err
+		}
+		siblingID := childID(plan, "sibling")
+		doc, err := p.script.work.Store.Get(ctx, "children", siblingID)
+		if err != nil {
+			return nil, err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(doc.Data, &fields); err != nil {
+			return nil, err
+		}
+		outcome, err := json.Marshal(execmod.Result{ID: siblingID, State: "completed", StructuredOutput: json.RawMessage(`{"private":"SIBLING_STRUCTURED_PRIVATE_MARKER"}`)})
+		if err != nil {
+			return nil, err
+		}
+		fields["outcome"] = outcome
+		updated, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.script.work.Store.Put(ctx, "children", siblingID, json.RawMessage(updated)); err != nil {
+			return nil, err
+		}
 		return fakeEvents(ctx, request, toolCall("brief-accept-sibling", "subagent_review", `{"node_id":"sibling","decision":"accept","evidence":"the independent note was checked."}`))
 	case 6:
 		return fakeEvents(ctx, request, toolCall("brief-accept-dependent", "subagent_review", `{"node_id":"dependent","decision":"accept","evidence":"the compatibility regression preserves the accepted behavior."}`))

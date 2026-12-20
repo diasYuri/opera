@@ -341,9 +341,9 @@ func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 		if !resume {
 			req.newRun = true
 			req.Prompt = child.Request.Prompt
-			req.skillPrompt = child.skillPrompt
 			req.SessionID = ""
 		}
+		req.skillPrompt = child.skillPrompt
 		_, err := w.Service.Execute(ctx, req, nil)
 		job.err = err
 	}()
@@ -481,6 +481,17 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	return ctx.Err()
 }
 func (w *Work) Recover(ctx context.Context, parent string) error {
+	if w.Service != nil && w.delegationModeForRun(parent) == delegationPlanned {
+		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
+			if plan.Decision == "delegate" {
+				if _, err := w.ScheduleDelegationPlan(ctx, parent); err != nil {
+					return fmt.Errorf("reconcile planned children before recovery: %w", err)
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("load delegation plan before recovery: %w", err)
+		}
+	}
 	children, err := w.Children(ctx, parent)
 	if err != nil {
 		return err
