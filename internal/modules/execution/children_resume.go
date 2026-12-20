@@ -89,19 +89,23 @@ func pendingApprovalChildIndex(children []Child, decision string) (int, error) {
 	return first, nil
 }
 
+func recoveryErrorResult(result Result, err error) Result {
+	if errors.Is(err, agent.ErrOperationInDoubt) {
+		result.State = "in_doubt"
+		result.ExitCode = 4
+	} else if errors.Is(err, ErrChildrenPending) {
+		result.State = "waiting_children"
+		result.ExitCode = 3
+	} else {
+		result.ExitCode = 1
+	}
+	return result
+}
+
 // recoverChildRuns consumes a decision for a child before parent authorization.
 func (s *Service) recoverChildRuns(ctx context.Context, id string, request *Request, result Result) (Result, bool, error) {
 	if err := s.Work.checkRecoveryBlockers(ctx, id); err != nil {
-		if errors.Is(err, agent.ErrOperationInDoubt) {
-			result.State = "in_doubt"
-			result.ExitCode = 4
-		} else if errors.Is(err, ErrChildrenPending) {
-			result.State = "waiting_children"
-			result.ExitCode = 3
-		} else {
-			result.ExitCode = 1
-		}
-		return result, true, err
+		return recoveryErrorResult(result, err), true, err
 	}
 	decision := request.Approve
 	if decision == "" {
@@ -125,13 +129,7 @@ func (s *Service) recoverChildRuns(ctx context.Context, id string, request *Requ
 		request.Deny = ""
 	}
 	if err := s.Work.Recover(ctx, id); err != nil {
-		if errors.Is(err, agent.ErrOperationInDoubt) {
-			result.State = "in_doubt"
-			result.ExitCode = 4
-		} else {
-			result.ExitCode = 1
-		}
-		return result, true, err
+		return recoveryErrorResult(result, err), true, err
 	}
 	return Result{}, false, nil
 }

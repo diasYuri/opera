@@ -28,6 +28,24 @@ type supervisorExecutionStore struct {
 	metadata      Metadata
 }
 
+type pendingAfterFirstReadStore struct {
+	*supervisorExecutionStore
+	targetRun string
+	pending   agent.OperationRecord
+	reads     int
+}
+
+func (s *pendingAfterFirstReadStore) Operations(ctx context.Context, runID string) ([]agent.OperationRecord, error) {
+	if runID == s.targetRun {
+		s.reads++
+		if s.reads == 1 {
+			return nil, nil
+		}
+		return []agent.OperationRecord{s.pending}, nil
+	}
+	return s.supervisorExecutionStore.Operations(ctx, runID)
+}
+
 func (s *supervisorExecutionStore) Operations(_ context.Context, runID string) ([]agent.OperationRecord, error) {
 	var operations []agent.OperationRecord
 	for _, operation := range s.operations {
@@ -430,6 +448,68 @@ func TestRecoverChildRunsWaitsForCanceledChildProcessBeforeClassifyingPendingEff
 	current, err := work.child(ctx, active.ID)
 	if err != nil || current.Status != ChildWaitingApproval {
 		t.Fatalf("sibling approval was applied while the canceled child process was live: child=%+v err=%v", current, err)
+	}
+}
+
+func TestRecoverChildRunsMapsRecoveryTimeBlockersAfterPreApprovalScan(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		lockHeld     bool
+		wantState    string
+		wantExitCode int
+		wantError    error
+	}{
+		{name: "live descendant", lockHeld: true, wantState: "waiting_children", wantExitCode: 3, wantError: ErrChildrenPending},
+		{name: "stopped descendant", wantState: "in_doubt", wantExitCode: 4, wantError: agent.ErrOperationInDoubt},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbPath := filepath.Join(t.TempDir(), "records.db")
+			store := openChildStore(t, ctx, dbPath)
+			closeChildStoreOnCleanup(t, store)
+			archived := queuedChild("late-pending-archived-parent")
+			archived.Status = ChildFailed
+			archived.Outcome = Result{ID: archived.ID, State: "in_doubt", ExitCode: 4}
+			if err := store.CAS(ctx, "children", archived.ID, 0, storedChild{Child: archived}); err != nil {
+				t.Fatal(err)
+			}
+			grandchild := queuedChild("late-pending-grandchild")
+			grandchild.ParentID = archived.ID
+			grandchild.Request.ParentID = archived.ID
+			grandchild.Depth = 2
+			grandchild.Status = ChildRunning
+			grandchild.attempt = 1
+			grandchild.owner = "late-pending-process"
+			if err := store.CAS(ctx, "children", grandchild.ID, 0, storedChild{Child: grandchild}); err != nil {
+				t.Fatal(err)
+			}
+			plan := DelegationPlan{ParentID: archived.ParentID, RootID: archived.ParentID, Decision: "local", Revision: 2, RejectedHistory: []DelegationNode{{
+				ID: "archived", Owner: "child", State: "rejected", ChildID: archived.ID, Attempt: 1,
+			}}}
+			if err := store.Put(ctx, delegationPlanKind, archived.ParentID, plan); err != nil {
+				t.Fatal(err)
+			}
+			ledger := &pendingAfterFirstReadStore{
+				supervisorExecutionStore: &supervisorExecutionStore{},
+				targetRun:                grandchild.ID,
+				pending:                  agent.OperationRecord{RunID: grandchild.ID, IdempotencyKey: "late-pending-effect", ToolName: "write_file", State: agent.OperationPending},
+			}
+			service := &Service{Store: ledger}
+			work := NewWork(store, 1, 2)
+			service.Work = work
+			work.Service = service
+			if test.lockHeld {
+				startSupervisorLockOwner(t, dbPath, grandchild.ID)
+			}
+			request := Request{}
+			result, handled, err := service.recoverChildRuns(ctx, archived.ParentID, &request, Result{ID: archived.ParentID})
+			if !handled || !errors.Is(err, test.wantError) || result.State != test.wantState || result.ExitCode != test.wantExitCode {
+				t.Fatalf("recovery-time blocker was reported incorrectly: result=%+v handled=%t err=%v", result, handled, err)
+			}
+			if ledger.reads < 2 {
+				t.Fatalf("grandchild operation ledger was read %d times, want a pre-approval read followed by a recovery read", ledger.reads)
+			}
+		})
 	}
 }
 
