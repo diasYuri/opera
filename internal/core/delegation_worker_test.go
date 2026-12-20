@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1384,6 +1385,17 @@ func toolResultText(request providers.StreamRequest, tool string) string {
 	return result.String()
 }
 
+func toolResultFirstBlockText(request providers.StreamRequest, tool string) string {
+	for i := len(request.Context.Messages) - 1; i >= 0; i-- {
+		message := request.Context.Messages[i]
+		if message.ToolResult == nil || message.ToolResult.ToolName != tool || len(message.ToolResult.Content) == 0 {
+			continue
+		}
+		return message.ToolResult.Content[0].Text
+	}
+	return ""
+}
+
 func toolResultChildID(request providers.StreamRequest, tool string) string {
 	for _, message := range request.Context.Messages {
 		if message.ToolResult == nil || message.ToolResult.ToolName != tool {
@@ -2093,10 +2105,12 @@ type takeoverChildSummary struct {
 	Owner         string `json:"assignment_owner"`
 	DeliveryState string `json:"delivery_state"`
 	Revision      uint64 `json:"plan_revision"`
+	Archived      bool   `json:"archived"`
 }
 
 func takeoverChildResult(request providers.StreamRequest, nodeID string) (takeoverChildSummary, bool) {
-	for _, message := range request.Context.Messages {
+	for i := len(request.Context.Messages) - 1; i >= 0; i-- {
+		message := request.Context.Messages[i]
 		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
 			continue
 		}
@@ -2105,14 +2119,364 @@ func takeoverChildResult(request providers.StreamRequest, nodeID string) (takeov
 			if json.Unmarshal([]byte(block.Text), &children) != nil {
 				continue
 			}
+			var current takeoverChildSummary
+			found := false
 			for _, child := range children {
-				if child.NodeID == nodeID {
-					return child, true
+				if child.NodeID != nodeID {
+					continue
 				}
+				if !found || current.Archived && !child.Archived || current.Archived == child.Archived && child.Attempt > current.Attempt {
+					current = child
+					found = true
+				}
+			}
+			if found {
+				return current, true
 			}
 		}
 	}
 	return takeoverChildSummary{}, false
+}
+
+type compactionRecoveryProvider struct {
+	*providertest.FakeProvider
+	mu                           sync.Mutex
+	root                         string
+	parentTurn                   int
+	childCalls                   int
+	compactionCalls              int
+	compactionAfterTwoRejects    bool
+	sawPostCompactionPlan        bool
+	sawTakeoverAndAuthorizedRead bool
+	parentInputTokens            []int64
+	work                         *execmod.Work
+}
+
+func (p *compactionRecoveryProvider) ID() string { return "openai" }
+
+func (p *compactionRecoveryProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	if strings.HasPrefix(request.Options.SessionID, "compaction-") {
+		p.mu.Lock()
+		p.compactionCalls++
+		root := p.root
+		p.mu.Unlock()
+		if p.work != nil && root != "" {
+			plan, err := p.work.GetDelegationPlan(ctx, root)
+			if err == nil {
+				for _, node := range plan.Nodes {
+					if node.ID == "repair" && rejectedAttemptCount(node) >= 2 && node.State == "rejected" {
+						p.mu.Lock()
+						p.compactionAfterTwoRejects = true
+						p.mu.Unlock()
+					}
+				}
+			}
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "## Decisions and evidence\nTwo child deliveries were rejected. Recover the durable delegation plan before continuing integration.\n\n## Outcomes and open questions\nThe current assignment still needs parent takeover, authorized file inspection, and explicit acceptance."})
+	}
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	if request.Options.RunID != p.root {
+		node := compactionRecoveryAssignment(request)
+		if node == "" {
+			p.mu.Unlock()
+			return nil, errors.New("child request did not preserve its delegation node identity")
+		}
+		if node == "baseline" {
+			p.mu.Unlock()
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("The baseline finding is verified and ready for parent review.")})
+		}
+		p.childCalls++
+		attempt := p.childCalls
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse(fmt.Sprintf("Inadequate delivery attempt %d.", attempt))})
+	}
+	turn := p.parentTurn
+	p.parentTurn++
+	p.parentInputTokens = append(p.parentInputTokens, providers.EstimateTokens(request.Context))
+	p.mu.Unlock()
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan-repair", "subagent_plan", `{"decision":"delegate","reason":"delegate independent findings and preserve parent integration","nodes":[{"id":"baseline","objective":"Inspect the existing parser contract","deliverable":"A verified parser contract finding","owner":"child","read_scope":["."]},{"id":"repair","objective":"Review the current parser repair","deliverable":"A verified parser repair","owner":"child","read_scope":["."]}]}`))
+	case 1:
+		return fakeEvents(ctx, request, toolCall("wait-first-deliveries", "subagent_wait", `{}`))
+	case 2:
+		return fakeEvents(ctx, request, toolCall("list-first-deliveries", "subagent_list", `{}`))
+	case 3:
+		baseline, ok := takeoverChildResult(request, "baseline")
+		if !ok || baseline.Attempt != 1 || baseline.Owner != "child" {
+			return nil, fmt.Errorf("accepted baseline finding was not current and reviewable: %+v", baseline)
+		}
+		return fakeEvents(ctx, request, toolCall("accept-baseline", "subagent_review", `{"node_id":"baseline","attempt":1,"decision":"accept","evidence":"I reviewed the baseline parser contract finding and confirmed it."}`))
+	case 4:
+		first, ok := takeoverChildResult(request, "repair")
+		if !ok || first.Attempt != 1 || first.Revision != 1 || first.Owner != "child" {
+			return nil, fmt.Errorf("first delivery was not current and reviewable: %+v", first)
+		}
+		return fakeEvents(ctx, request, toolCall("reject-first-delivery", "subagent_review", mustJSON(map[string]any{
+			"node_id": "repair", "attempt": 1, "decision": "reject", "evidence": strings.Repeat("The delivery lacks the requested verification. ", 80),
+		})))
+	case 5:
+		return fakeEvents(ctx, request, toolCall("retry-repair", "subagent_retry", `{"node_id":"repair","revision":1,"attempt":1,"correction":"Verify the parser behavior against the parent task and include concrete evidence."}`))
+	case 6:
+		return fakeEvents(ctx, request, toolCall("wait-second-delivery", "subagent_wait", `{}`))
+	case 7:
+		return fakeEvents(ctx, request, toolCall("list-second-delivery", "subagent_list", `{}`))
+	case 8:
+		second, ok := takeoverChildResult(request, "repair")
+		if !ok || second.Attempt != 2 || second.Revision != 2 || second.Owner != "child" {
+			return nil, fmt.Errorf("second delivery was not current and reviewable: %+v; list result: %s; retry result: %s", second, toolResultContents(request, "subagent_list"), toolResultContents(request, "subagent_retry"))
+		}
+		return fakeEvents(ctx, request, toolCall("reject-second-delivery", "subagent_review", mustJSON(map[string]any{
+			"node_id": "repair", "attempt": 2, "decision": "reject", "evidence": strings.Repeat("The revised delivery still lacks verification. ", 80),
+		})))
+	case 9:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: strings.Repeat("Parent integration remains pending while the current assignment requires supervision. ", 1600)})
+	case 10, 11, 12, 13:
+		p.mu.Lock()
+		compacted := p.compactionAfterTwoRejects
+		p.mu.Unlock()
+		snapshot, hasSnapshot := supervisionToolSnapshot(request)
+		if compacted && hasSnapshot && snapshot.Plan.Revision == 2 && snapshot.Plan.State == "blocked" {
+			var active *execmod.SupervisionAssignment
+			archived := 0
+			for i := range snapshot.Assignments {
+				assignment := &snapshot.Assignments[i]
+				if assignment.Archived {
+					if assignment.State != "rejected" || assignment.CurrentNodeID != "repair" || assignment.CurrentAttempt != 2 || assignment.NextAction != "inspect_history_and_current_attempt" {
+						return nil, fmt.Errorf("historical rejected attempt is not audit-only: %+v", *assignment)
+					}
+					archived++
+				} else if assignment.NodeID == "repair" {
+					active = assignment
+				}
+			}
+			baselineAccepted := false
+			for _, assignment := range snapshot.Assignments {
+				baselineAccepted = baselineAccepted || !assignment.Archived && assignment.NodeID == "baseline" && assignment.State == "accepted"
+			}
+			if archived != 1 || active == nil || active.State != "rejected" || active.Attempt != 2 || active.NextAction != "takeover_preferred_or_change_retry_strategy" || !baselineAccepted {
+				return nil, fmt.Errorf("current and historical attempts were not separated after compaction: %+v", snapshot.Assignments)
+			}
+			p.mu.Lock()
+			p.sawPostCompactionPlan = true
+			p.mu.Unlock()
+			return fakeEvents(ctx, request, toolCall("takeover-repair-after-compaction", "subagent_takeover", mustJSON(map[string]any{
+				"node_id": "repair", "revision": snapshot.Plan.Revision, "attempt": active.Attempt,
+			})))
+		}
+		return fakeEvents(ctx, request, toolCall(fmt.Sprintf("list-after-compaction-%d", turn), "subagent_list", `{}`))
+	case 14:
+		if !toolResultContains(request, "subagent_takeover", `"owner":"parent"`) || !toolResultContains(request, "subagent_takeover", `"attempt":3`) {
+			snapshot, hasSnapshot := supervisionToolSnapshot(request)
+			p.mu.Lock()
+			compactionAfterRejects := p.compactionAfterTwoRejects
+			p.mu.Unlock()
+			return nil, fmt.Errorf("takeover after compaction did not advance the same assignment: compaction=%v snapshot=%+v found=%v", compactionAfterRejects, snapshot, hasSnapshot)
+		}
+		return fakeEvents(ctx, request, toolCall("read-authorized-parser", "read_file", `{"path":"takeover-fixture.txt"}`))
+	case 15:
+		if !toolResultContains(request, "read_file", "parent takeover evidence") {
+			return nil, errors.New("parent takeover could not read its authorized workspace evidence")
+		}
+		p.mu.Lock()
+		p.sawTakeoverAndAuthorizedRead = true
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("accept-parent-repair", "subagent_review", `{"node_id":"repair","attempt":3,"decision":"accept","evidence":"I inspected takeover-fixture.txt and verified the parent-owned repair."}`))
+	case 16, 17:
+		synthesis := childSynthesisEvidence(request)
+		if strings.Contains(synthesis, "Inadequate delivery") {
+			return nil, fmt.Errorf("superseded rejected delivery entered active synthesis: %q", synthesis)
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parent verified and completed the takeover assignment."})
+	default:
+		return nil, fmt.Errorf("unexpected compaction recovery provider turn %d", turn)
+	}
+}
+
+func supervisionToolSnapshot(request providers.StreamRequest) (execmod.SupervisionSnapshot, bool) {
+	for i := len(request.Context.Messages) - 1; i >= 0; i-- {
+		message := request.Context.Messages[i]
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			var snapshot execmod.SupervisionSnapshot
+			if json.Unmarshal([]byte(block.Text), &snapshot) == nil && snapshot.Plan != nil {
+				return snapshot, true
+			}
+		}
+	}
+	return execmod.SupervisionSnapshot{}, false
+}
+
+func compactionRecoveryAssignment(request providers.StreamRequest) string {
+	for _, message := range request.Context.Messages {
+		if message.Role != ai.RoleUser {
+			continue
+		}
+		for _, block := range message.Content {
+			for _, node := range []string{"baseline", "repair"} {
+				if strings.Contains(block.Text, "Assignment: "+node+"\n") {
+					return node
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func toolResultContents(request providers.StreamRequest, name string) string {
+	var contents []string
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != name {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			contents = append(contents, block.Text)
+		}
+	}
+	return strings.Join(contents, "\n")
+}
+
+func rejectedAttemptCount(node execmod.DelegationNode) int {
+	count := 0
+	for _, attempt := range node.History {
+		if attempt.State == "rejected" {
+			count++
+		}
+	}
+	if node.State == "rejected" {
+		count++
+	}
+	return count
+}
+
+func TestDelegationRecoveryAfterCompactionRejectsTwiceAndTakesOver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cfg := configuration(t)
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 48000, Source: "test"}
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "takeover-fixture.txt"), []byte("parent takeover evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	provider := &compactionRecoveryProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	provider.work = runtime.Service.Work
+	prompt := "Review the parser repair and preserve the existing contract."
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: prompt}, nil)
+	if err != nil || result.ExitCode != 0 {
+		provider.mu.Lock()
+		compactionCalls := provider.compactionCalls
+		inputs := append([]int64(nil), provider.parentInputTokens...)
+		provider.mu.Unlock()
+		t.Fatalf("compaction recovery run = %+v, %v; compaction calls=%d parent inputs=%v", result, err, compactionCalls, inputs)
+	}
+	provider.mu.Lock()
+	compactionCalls := provider.compactionCalls
+	compactedAfterTwoRejects := provider.compactionAfterTwoRejects
+	sawPostCompactionPlan := provider.sawPostCompactionPlan
+	sawTakeoverAndRead := provider.sawTakeoverAndAuthorizedRead
+	provider.mu.Unlock()
+	if compactionCalls == 0 || !compactedAfterTwoRejects || !sawPostCompactionPlan || !sawTakeoverAndRead {
+		t.Fatalf("recovery coverage: compactions=%d after_two_rejections=%v current_plan=%v takeover_and_read=%v", compactionCalls, compactedAfterTwoRejects, sawPostCompactionPlan, sawTakeoverAndRead)
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil || len(plan.Nodes) != 2 {
+		t.Fatalf("recovered delegation plan = %+v, %v", plan, err)
+	}
+	var node, baseline execmod.DelegationNode
+	for _, candidate := range plan.Nodes {
+		if candidate.ID == "repair" {
+			node = candidate
+		} else if candidate.ID == "baseline" {
+			baseline = candidate
+		}
+	}
+	if node.ID != "repair" || node.Owner != "parent" || node.State != "accepted" || node.Attempt != 3 || len(node.History) != 2 || node.ChildID != "" {
+		t.Fatalf("takeover did not preserve assignment identity and both rejected attempts: %+v", node)
+	}
+	if baseline.ID != "baseline" || baseline.State != "accepted" || baseline.Evidence == "" {
+		t.Fatalf("accepted baseline node was not preserved across compaction and takeover: %+v", baseline)
+	}
+	for i, attempt := range node.History {
+		if attempt.Attempt != uint64(i+1) || attempt.State != "rejected" || attempt.ChildID == "" || !strings.Contains(attempt.Rejected, "delivery") {
+			t.Fatalf("historical rejection %d was not retained: %+v", i+1, attempt)
+		}
+	}
+	children, err := runtime.Service.Work.Children(ctx, result.ID)
+	if err != nil || len(children) != 3 {
+		t.Fatalf("child audit records = %+v, %v", children, err)
+	}
+	rejectedChildren := 0
+	baselineChild := false
+	for _, child := range children {
+		if strings.Contains(child.Outcome.Text, "Inadequate delivery attempt") {
+			rejectedChildren++
+		} else if strings.Contains(child.Outcome.Text, "baseline finding") {
+			baselineChild = true
+		} else {
+			t.Fatalf("rejected child result was not preserved in history: %+v", child)
+		}
+	}
+	if rejectedChildren != 2 || !baselineChild {
+		t.Fatalf("rejected child audit and accepted baseline records = rejected %d, baseline %v", rejectedChildren, baselineChild)
+	}
+	snapshot, err := runtime.Service.Work.Supervision(ctx, result.ID)
+	if err != nil || snapshot.Plan == nil || snapshot.Plan.State != "accepted" || len(snapshot.Assignments) != 4 {
+		t.Fatalf("final supervision projection = %+v, %v", snapshot, err)
+	}
+	for _, assignment := range snapshot.Assignments {
+		if assignment.Archived && (assignment.State != "rejected" || assignment.CurrentNodeID != "repair" || assignment.CurrentAttempt != 3 || assignment.NextAction != "inspect_history_and_current_attempt") {
+			t.Fatalf("final supervision lost archived audit state: %+v", assignment)
+		}
+	}
+	command, err := runtime.Command(ctx, "/agents "+result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var commandSnapshot execmod.SupervisionSnapshot
+	if err := json.Unmarshal([]byte(command), &commandSnapshot); err != nil {
+		t.Fatalf("decode CLI /agents projection: %v", err)
+	}
+	expectedSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actualSnapshot, err := json.Marshal(commandSnapshot)
+	if err != nil || string(actualSnapshot) != string(expectedSnapshot) {
+		t.Fatalf("CLI /agents projection diverged from canonical supervision: %s %v", command, err)
+	}
+	manifests, err := runtime.Service.ContextArchive.Store.ListManifests(ctx)
+	if err != nil {
+		t.Fatalf("list context manifests: %v", err)
+	}
+	var rootManifest *summarizer.Manifest
+	for i := range manifests {
+		if manifests[i].Scope.Workspace == cfg.Paths.Workspace && manifests[i].HeadRun == result.ID {
+			rootManifest = &manifests[i]
+			break
+		}
+	}
+	if rootManifest == nil || rootManifest.Boundary.PrefixCount == 0 || rootManifest.Summary.Content() == "" {
+		t.Fatalf("runner did not publish a root compaction summary: %+v", manifests)
+	}
+	if rootManifest.Task.Attempt < 2 || len(rootManifest.Task.RejectedAttempts) != 2 || len(rootManifest.Task.AcceptedOutcomes) != 1 || !strings.Contains(rootManifest.Task.AcceptedOutcomes[0], "baseline") {
+		t.Fatalf("compacted task state did not preserve current attempt and both rejections: %+v", rootManifest.Task)
+	}
+	for _, outcome := range append(slices.Clone(rootManifest.Task.AcceptedOutcomes), rootManifest.Task.ConfirmedDecisions...) {
+		if strings.Contains(outcome, "Inadequate delivery") || strings.Contains(outcome, "child-") {
+			t.Fatalf("rejected delivery leaked into compacted synthesis: %q", outcome)
+		}
+	}
 }
 
 func TestParentTakesOverAndAcceptsAssignmentThroughExecute(t *testing.T) {
@@ -2323,7 +2687,7 @@ func (p *closeRunningChildScriptProvider) Stream(ctx context.Context, request pr
 			Attempt      uint64 `json:"attempt"`
 			PlanRevision uint64 `json:"plan_revision"`
 		}
-		if err := json.Unmarshal([]byte(toolResultText(request, "subagent_list")), &children); err != nil {
+		if err := json.Unmarshal([]byte(toolResultFirstBlockText(request, "subagent_list")), &children); err != nil {
 			return nil, err
 		}
 		for _, child := range children {

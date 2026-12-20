@@ -96,6 +96,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 			var value any
 			var err error
 			var noProgress *NoProgressDiagnostic
+			var supervisionSnapshot *SupervisionSnapshot
 			var listedChildren []Child
 			switch name {
 			case "subagent_spawn":
@@ -143,6 +144,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					if supervisionErr != nil {
 						return tools.ToolResponse{}, supervisionErr
 					}
+					supervisionSnapshot = &supervision
 					noProgress = supervision.NoProgress
 					byRun := make(map[string]SupervisionAssignment, len(supervision.Assignments))
 					planRevision := uint64(0)
@@ -272,6 +274,13 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 			if noProgress != nil {
 				message := fmt.Sprintf("No progress detected for %s after %d attempts (threshold %d). Preferred action: %s. Available actions: %s.", strings.ReplaceAll(noProgress.Kind, "_", " "), noProgress.Count, noProgress.Threshold, noProgress.NextAction, strings.Join(noProgress.AvailableActions, ", "))
 				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: message})
+			}
+			if supervisionSnapshot != nil && (supervisionSnapshot.Plan != nil || len(supervisionSnapshot.Assignments) > 0) {
+				supervisionJSON, marshalErr := json.Marshal(supervisionSnapshot)
+				if marshalErr != nil {
+					return tools.ToolResponse{}, marshalErr
+				}
+				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: string(supervisionJSON)})
 			}
 			return response, nil
 		})); err != nil {

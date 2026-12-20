@@ -554,6 +554,79 @@ func TestPlannedSubagentListReportsLogicalAssignmentAttempt(t *testing.T) {
 	}
 }
 
+func TestPlannedSubagentListIncludesCurrentSupervisionProjection(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	for _, id := range []string{"rejected-run-1", "rejected-run-2"} {
+		child := Child{
+			ID: id, ParentID: "root", Status: ChildCompleted,
+			Outcome: Result{ID: id, State: "completed", Text: "private rejected delivery"},
+		}
+		if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate", Revision: 5,
+		Nodes: []DelegationNode{{
+			ID: "repair", Owner: "parent", State: "running", Attempt: 3,
+			History: []DelegationAttempt{
+				{Attempt: 1, Owner: "child", State: "rejected", ChildID: "rejected-run-1", Rejected: "inadequate first delivery"},
+				{Attempt: 2, Owner: "child", State: "rejected", ChildID: "rejected-run-2", Rejected: "inadequate second delivery"},
+			},
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var supervision SupervisionSnapshot
+	for _, block := range response.Content[1:] {
+		if json.Unmarshal([]byte(block.Text), &supervision) == nil && supervision.Plan != nil {
+			break
+		}
+	}
+	if supervision.Plan == nil {
+		t.Fatalf("subagent_list omitted the current supervision projection: %+v", response.Content)
+	}
+	if supervision.Plan.Revision != 5 || supervision.Plan.State != "in_progress" || supervision.Plan.NextAction != "continue_parent_work" {
+		t.Fatalf("current plan projection = %+v", supervision.Plan)
+	}
+	if len(supervision.Assignments) != 3 {
+		t.Fatalf("projected assignments = %+v", supervision.Assignments)
+	}
+	current := supervision.Assignments[len(supervision.Assignments)-1]
+	if current.NodeID != "repair" || current.AssignmentOwner != "parent" || current.State != "running" || current.Attempt != 3 || current.NextAction != "continue_parent_work" {
+		t.Fatalf("current parent attempt projection = %+v", current)
+	}
+	for _, assignment := range supervision.Assignments[:2] {
+		if !assignment.Archived || assignment.State != "rejected" || assignment.CurrentNodeID != "repair" || assignment.CurrentAttempt != 3 || assignment.NextAction != "inspect_history_and_current_attempt" {
+			t.Fatalf("historical rejection projection = %+v", assignment)
+		}
+	}
+	for _, block := range response.Content {
+		if strings.Contains(block.Text, "private rejected delivery") {
+			t.Fatal("subagent_list exposed private rejected delivery content")
+		}
+	}
+	if strings.Contains(string(response.Details), "private rejected delivery") {
+		t.Fatal("legacy child-list details exposed private rejected delivery content")
+	}
+	var children []json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil || len(children) != 2 {
+		t.Fatalf("legacy child list details changed: %s %v", response.Details, err)
+	}
+}
+
 func TestBoardOnlySubagentListRedactsArchivedPlannedHistory(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()
