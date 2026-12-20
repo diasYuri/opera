@@ -579,6 +579,28 @@ func TestWaitChildrenHonorsExplicitCancellationBeforeChildJobError(t *testing.T)
 	}
 }
 
+func TestWaitChildrenPreservesInfrastructureErrorAfterExplicitCancellation(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child-with-infrastructure-error")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	jobErr := fmt.Errorf("%w: injected child persistence failure", ErrExecutionInfrastructure)
+	work.jobs[child.ID] = &childJob{done: done, err: jobErr}
+
+	if err := work.WaitChildren(ctx, child.ParentID); !errors.Is(err, ErrExecutionInfrastructure) {
+		t.Fatalf("explicitly canceled child hid registered job infrastructure error: %v", err)
+	}
+}
+
 type childrenListFailureRecords struct {
 	Records
 	err error
