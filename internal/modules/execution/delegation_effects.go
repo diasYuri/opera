@@ -228,7 +228,8 @@ func effectRequestsConflict(left, right *effectWaiter) bool {
 				continue
 			}
 			bothMissingAtDeepestAncestor := a.deepest && b.deepest && a.targetMissing && b.targetMissing
-			if scopesOverlap(a.suffix, b.suffix) || (bothMissingAtDeepestAncestor && (a.hasOpaqueAncestor || b.hasOpaqueAncestor)) {
+			missingTargetWrite := (a.deepest && a.targetMissing && left.write) || (b.deepest && b.targetMissing && right.write)
+			if scopesOverlap(a.suffix, b.suffix) || ((bothMissingAtDeepestAncestor || missingTargetWrite) && (a.hasOpaqueAncestor || b.hasOpaqueAncestor)) {
 				return true
 			}
 		}

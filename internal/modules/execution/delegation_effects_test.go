@@ -553,6 +553,126 @@ func TestGuardedEffectsSerializeSearchOnlyDirectoryAliasOverlaps(t *testing.T) {
 	})
 }
 
+func TestGuardedEffectsSerializeMissingWriteAliasAfterCreation(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	searchOnly := filepath.Join(workspace, "search-only")
+	canonicalDirectory := filepath.Join(searchOnly, "Caf\u00e9Dir")
+	aliasDirectory := filepath.Join(searchOnly, "cafe\u0301dir")
+	if err := os.MkdirAll(canonicalDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalDirectoryInfo, err := os.Stat(canonicalDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasDirectoryInfo, err := os.Stat(aliasDirectory)
+	if err != nil || !os.SameFile(canonicalDirectoryInfo, aliasDirectoryInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive")
+	}
+	probe := filepath.Join(canonicalDirectory, "aliascheck.go")
+	probeAlias := filepath.Join(aliasDirectory, "ALIASCHECK.GO")
+	if err := os.WriteFile(probe, []byte("probe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probeInfo, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeAliasInfo, err := os.Stat(probeAlias)
+	if err != nil || !os.SameFile(probeInfo, probeAliasInfo) {
+		t.Skip("workspace filesystem is case sensitive for file names")
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(searchOnly, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(searchOnly, 0700) })
+	if _, err := os.ReadDir(searchOnly); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+
+	canonicalPath := filepath.Join("search-only", "Caf\u00e9Dir", "new.go")
+	aliasPath := filepath.Join("search-only", "cafe\u0301dir", "NEW.GO")
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	writeDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", canonicalPath)
+		request.RunID = "writer"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			if err := os.WriteFile(filepath.Join(workspace, canonicalPath), []byte("content"), 0600); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			close(writeEntered)
+			select {
+			case <-releaseWrite:
+				return tools.ToolResponse{}, nil
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+		})
+		writeDone <- err
+	}()
+	select {
+	case <-writeEntered:
+	case <-ctx.Done():
+		t.Fatal("missing-target write did not create its file under the held lock")
+	}
+
+	readEntered := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", aliasPath)
+		request.RunID = "reader"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(readEntered)
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	select {
+	case <-readEntered:
+		t.Fatal("aliased read entered while the created file write lock was held")
+	case err := <-readDone:
+		t.Fatalf("aliased read completed while the write lock was held: %v", err)
+	default:
+	}
+
+	release()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("aliased read did not proceed after the write lock released")
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("write did not finish after the lock released")
+	}
+}
+
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 	workspace := t.TempDir()
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
