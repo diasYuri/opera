@@ -161,6 +161,12 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, providers.ErrStreamClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -170,14 +176,16 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 		return nil, ctx.Err()
 	}
 	defer func() { <-s.readSlot }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil, providers.ErrStreamClosed
 	}
+	s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
 	if s.terminal {
 		s.mu.Unlock()
 		return nil, io.EOF
@@ -185,13 +193,10 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	s.mu.Unlock()
 	event, err := s.EventStream.Next(ctx)
 	s.mu.Lock()
-	closed := s.closed
+	closed = s.closed
 	s.mu.Unlock()
 	if closed {
 		return nil, providers.ErrStreamClosed
-	}
-	if callerErr := ctx.Err(); callerErr != nil {
-		return nil, callerErr
 	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {

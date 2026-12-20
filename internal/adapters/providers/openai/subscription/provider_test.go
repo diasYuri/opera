@@ -468,7 +468,65 @@ func TestSubscriptionNextAfterCloseReturnsStreamClosed(t *testing.T) {
 	if _, err := stream.Next(context.Background()); !errors.Is(err, providers.ErrStreamClosed) {
 		t.Fatalf("Next after Close returned %v, want providers.ErrStreamClosed", err)
 	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := stream.Next(canceled); !errors.Is(err, providers.ErrStreamClosed) {
+		t.Fatalf("Next after Close with a canceled context returned %v, want providers.ErrStreamClosed", err)
+	}
 }
+
+func TestCompletedStreamKeepsEventDeliveredDuringLateCancellation(t *testing.T) {
+	for _, fixture := range []struct {
+		name       string
+		structured bool
+	}{
+		{name: "completed stop event"},
+		{name: "structured refusal completion", structured: true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			state := &streamState{}
+			if fixture.structured {
+				state.observeEvent(observedEvent{Type: "response.refusal.delta"})
+			}
+			var completed observedEvent
+			if err := json.Unmarshal([]byte(`{"type":"response.completed","response":{"status":"completed"}}`), &completed); err != nil {
+				t.Fatal(err)
+			}
+			state.observeEvent(completed)
+			stream := &completedStream{
+				EventStream: cancelOnNextStream{event: ai.StopEvent{Reason: ai.StopReasonStop}, cancel: cancel},
+				state:       state,
+				readSlot:    make(chan struct{}, 1),
+			}
+			event, err := stream.Next(ctx)
+			if fixture.structured {
+				if !errors.Is(err, ErrStructuredRefusal) {
+					t.Fatalf("delivered refusal completion returned %T, %v", event, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("delivered stop event was replaced by cancellation: %v", err)
+			}
+			if _, ok := event.(ai.StopEvent); !ok {
+				t.Fatalf("delivered event = %T, want ai.StopEvent", event)
+			}
+		})
+	}
+}
+
+type cancelOnNextStream struct {
+	event  ai.Event
+	cancel context.CancelFunc
+}
+
+func (s cancelOnNextStream) Next(context.Context) (ai.Event, error) {
+	s.cancel()
+	return s.event, nil
+}
+
+func (cancelOnNextStream) Close() error { return nil }
 
 func TestCompletedStreamPreservesContextErrorsOverObservedBodyError(t *testing.T) {
 	for _, fixture := range []struct {

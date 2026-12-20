@@ -39,6 +39,10 @@ Spec: [Supervisão e recuperação de subagentes](../spec.md)
   já registrado. `TestCompletedStreamDeadlineCanExpireWhileAnotherNextIsBlocked`
   verifica que um segundo `Next` retorna seu deadline enquanto outra leitura do
   SDK ainda está bloqueada.
+- `TestSubscriptionNextAfterCloseReturnsStreamClosed` verifica que `Close`
+  prevalece sobre contexto já cancelado. `TestCompletedStreamKeepsEventDeliveredDuringLateCancellation`
+  verifica que um evento terminal consumido pelo SDK é processado mesmo quando o
+  contexto cancela na mesma fronteira, incluindo a classificação de recusa.
 - `TestDelegatedSubscriptionRequestCapturesScopeToolsAndCompaction` executa uma
   delegação real por `Service.Execute`; somente o filho passa pelo adapter de
   assinatura e um `RoundTripper` local captura o corpo HTTP já transformado. As
