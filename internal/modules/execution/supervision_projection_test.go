@@ -548,6 +548,52 @@ func TestVersionedReviewWithoutLinkedChildAdvisesRejectOrReplan(t *testing.T) {
 	}
 }
 
+func TestPlanStateInvalidDeliveryActionWinsInEitherAssignmentOrder(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		nodes []DelegationNode
+	}{
+		{
+			name: "ready_first",
+			nodes: []DelegationNode{
+				{ID: "ready", Owner: "child", State: "review", ChildID: "ready-child"},
+				{ID: "invalid", Owner: "child", State: "review", DeliveryState: "ready_for_review", DeliveryContractVersion: 1, ChildID: "missing-child"},
+			},
+		},
+		{
+			name: "invalid_first",
+			nodes: []DelegationNode{
+				{ID: "invalid", Owner: "child", State: "review", DeliveryState: "ready_for_review", DeliveryContractVersion: 1, ChildID: "missing-child"},
+				{ID: "ready", Owner: "child", State: "review", ChildID: "ready-child"},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newDelegationMemoryRecords()
+			work := NewWork(store, 1, 1)
+			child := Child{ID: "ready-child", ParentID: "root", Status: ChildCompleted, Outcome: Result{ID: "ready-child", State: "completed", Text: "legacy result"}}
+			if err := store.Put(ctx, "children", child.ID, child); err != nil {
+				t.Fatal(err)
+			}
+			plan := DelegationPlan{
+				Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
+				Decision: "delegate", Nodes: test.nodes,
+			}
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
+			view, err := work.Supervision(ctx, "root")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Plan == nil || view.Plan.State != "review" || view.Plan.NextAction != "reject_or_replan" {
+				t.Fatalf("plan action for %s = %+v, want reject_or_replan", test.name, view.Plan)
+			}
+		})
+	}
+}
+
 func TestArchivedRejectedAttemptUsesLinkedLegacyChildDeliveryState(t *testing.T) {
 	for _, test := range []struct {
 		name         string
