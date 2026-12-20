@@ -30,6 +30,7 @@ type Service struct {
 	PreDelegationGenerationSource    func() string
 	PreTakeoverGenerationSource      func() string
 	PreContextReadGenerationSource   func() string
+	PreCloseGenerationSource         func() string
 	cursorKeyOnce                    sync.Once
 	cursorKey                        []byte
 	cursorKeyErr                     error

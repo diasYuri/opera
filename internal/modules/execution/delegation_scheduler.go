@@ -655,6 +655,9 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	if currentAttempt != attempt {
 		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect current owner %s and supply current attempt %d", attempt, node.Owner, currentAttempt)
 	}
+	if node.State == "abandoned" {
+		return DelegationPlan{}, errors.New("abandoned delegation assignment cannot be reviewed as accepted or rejected")
+	}
 	if node.State == "accepted" || node.State == "rejected" {
 		sameDecision := decision == "accept" && node.State == "accepted" && strings.TrimSpace(node.Evidence) == strings.TrimSpace(evidence) ||
 			decision == "reject" && node.State == "rejected" && strings.TrimSpace(node.Rejected) == strings.TrimSpace(evidence)
@@ -806,7 +809,7 @@ func (w *Work) archivedReviewError(ctx context.Context, plan DelegationPlan, arc
 			return fmt.Errorf("inspect successor for archived delegation node %q: %w", archived.ID, err)
 		}
 	}
-	assignment := projectDelegationAssignment(current, child, hasChild, hasAcceptedDependencies(current, plan.Nodes), time.Now().UTC())
+	assignment := projectDelegationAssignment(current, child, hasChild, hasAcceptedDependencies(current, plan.Nodes), hasAbandonedDependency(current, plan.Nodes), time.Now().UTC())
 	if assignment.Attempt > 0 {
 		return fmt.Errorf("delegation node %q is archived rejected history from attempt %d; inspect its history and current node %q at attempt %d; next action: %s", archived.ID, archived.Attempt, current.ID, assignment.Attempt, assignment.NextAction)
 	}
@@ -936,11 +939,11 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	var needsReview, pending bool
-	var rejected, failed []string
+	var rejected, failed, blockedDependencies []string
 	allAccepted := true
 	for _, node := range plan.Nodes {
 		switch node.State {
-		case "accepted":
+		case "accepted", "abandoned":
 		case "review":
 			needsReview = true
 			allAccepted = false
@@ -948,7 +951,11 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			pending = true
 			allAccepted = false
 		case "pending":
-			pending = true
+			if hasAbandonedDependency(node, plan.Nodes) {
+				blockedDependencies = append(blockedDependencies, node.ID)
+			} else {
+				pending = true
+			}
 			allAccepted = false
 		case "blocked_approval":
 			return agent.CompletionAllow, ErrChildrenPending
@@ -1018,6 +1025,9 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and takeover or replanning", strings.Join(failed, ", "))
 			}
 		}
+	}
+	if len(blockedDependencies) > 0 {
+		text += fmt.Sprintf(" Assignments %s are blocked because a required prerequisite was abandoned. Revise the plan or close each dependent assignment with subagent_close and an explicit reason.", strings.Join(blockedDependencies, ", "))
 	}
 	a.Steer(summarizer.TagMessageDetails(
 		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: text}}},

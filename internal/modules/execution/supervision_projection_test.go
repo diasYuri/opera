@@ -102,6 +102,42 @@ func TestSupervisionProjectsTakeoverHistoryAndCurrentOwner(t *testing.T) {
 	}
 }
 
+func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	plan := DelegationPlan{
+		ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 3,
+		Decision: "delegate",
+		Nodes: []DelegationNode{
+			{ID: "optional", Owner: "parent", State: "abandoned", AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 1},
+			{ID: "dependent", Owner: "child", State: "pending", DependsOn: []string{"optional"}},
+		},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 2 {
+		t.Fatalf("assignments = %+v", view.Assignments)
+	}
+	byID := make(map[string]SupervisionAssignment, len(view.Assignments))
+	for _, assignment := range view.Assignments {
+		byID[assignment.NodeID] = assignment
+	}
+	closed := byID["optional"]
+	if closed.State != "abandoned" || closed.Reason != "assignment_abandoned" || closed.AbandonedBy != "root" || closed.AbandonReason != "No longer needed" || closed.DeliveryState == "accepted" {
+		t.Fatalf("abandonment was projected as acceptance or omitted: %+v", closed)
+	}
+	blocked := byID["dependent"]
+	if blocked.State != "blocked_dependency" || blocked.Reason != "required_dependency_abandoned" || blocked.NextAction != "revise_or_close_assignment" || blocked.DeliveryState != "blocked" {
+		t.Fatalf("required dependent was not observably blocked: %+v", blocked)
+	}
+}
+
 func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()
@@ -387,7 +423,7 @@ func TestSupervisionRetryProjectionExcludesProcessOwner(t *testing.T) {
 func TestSupervisionElapsedTracksOnlyCurrentAttempt(t *testing.T) {
 	now := time.Now()
 	child := Child{ID: "child", Status: ChildRunning, StartedAt: now.Add(-80 * time.Second)}
-	running := projectDelegationAssignment(DelegationNode{ID: "read"}, child, true, true, now)
+	running := projectDelegationAssignment(DelegationNode{ID: "read"}, child, true, true, false, now)
 	if running.Elapsed == nil || *running.Elapsed != 80*time.Second {
 		t.Fatalf("running: %+v", running)
 	}

@@ -220,7 +220,7 @@ func delegationToolAllowed(mode delegationAccess, name string) bool {
 	case delegationBoardOnly:
 		return name != "subagent_spawn" && !isNewDelegationTool(name)
 	case delegationPreTakeover:
-		return name != "subagent_takeover" && name != "subagent_retry"
+		return name != "subagent_takeover" && name != "subagent_retry" && name != "subagent_close"
 	default:
 		return name != "subagent_spawn" && !IsDelegationExtensionTool(name)
 	}
@@ -232,7 +232,7 @@ func IsDelegationExtensionTool(name string) bool {
 }
 
 func isNewDelegationTool(name string) bool {
-	return name == "subagent_plan" || name == "subagent_review" || name == "subagent_takeover" || name == "subagent_retry"
+	return name == "subagent_plan" || name == "subagent_review" || name == "subagent_takeover" || name == "subagent_retry" || name == "subagent_close"
 }
 
 func isMutatingTool(name string) bool {

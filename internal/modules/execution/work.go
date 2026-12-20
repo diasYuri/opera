@@ -863,10 +863,10 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return agent.CompletionAllow, err
 	}
-	rejected := supersededChildIDs(plan)
+	excluded := excludedDelegationChildIDs(plan)
 	items := []evidence{}
 	for _, child := range children {
-		if rejected[child.ID] {
+		if excluded[child.ID] {
 			continue
 		}
 		text := child.Outcome.Text
@@ -898,7 +898,7 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 	return agent.CompletionContinue, nil
 }
 
-func supersededChildIDs(plan DelegationPlan) map[string]bool {
+func excludedDelegationChildIDs(plan DelegationPlan) map[string]bool {
 	ids := map[string]bool{}
 	add := func(id string) {
 		if id != "" {
@@ -912,6 +912,9 @@ func supersededChildIDs(plan DelegationPlan) map[string]bool {
 		}
 	}
 	for _, node := range plan.Nodes {
+		if node.State == "abandoned" {
+			add(node.ChildID)
+		}
 		for _, attempt := range node.History {
 			add(attempt.ChildID)
 		}

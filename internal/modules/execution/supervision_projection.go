@@ -43,6 +43,8 @@ type SupervisionAssignment struct {
 	CurrentNodeID   string             `json:"current_node_id,omitempty"`
 	CurrentAttempt  uint64             `json:"current_attempt,omitempty"`
 	CurrentOwner    string             `json:"current_owner,omitempty"`
+	AbandonedBy     string             `json:"abandoned_by,omitempty"`
+	AbandonReason   string             `json:"abandon_reason,omitempty"`
 	Reason          string             `json:"reason"`
 	Attempt         uint64             `json:"attempt"`
 	Evidence        EvidenceProjection `json:"evidence"`
@@ -91,7 +93,7 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 			if hasChild {
 				usedChildren[child.ID] = true
 			}
-			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), now)
+			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
 			activeAssignments = append(activeAssignments, assignment)
 			byNode[node.ID] = assignment
 		}
@@ -164,10 +166,24 @@ func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
 	return true
 }
 
-func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted bool, now time.Time) SupervisionAssignment {
+func hasAbandonedDependency(node DelegationNode, nodes []DelegationNode) bool {
+	for _, dependencyID := range node.DependsOn {
+		for _, candidate := range nodes {
+			if candidate.ID == dependencyID && candidate.State == "abandoned" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted, dependencyAbandoned bool, now time.Time) SupervisionAssignment {
 	state := node.State
 	if hasChild && (state == "" || state == "pending" || state == "queued" || state == "running" || state == "blocked_approval") {
 		state = childPlanState(child.Status)
+	}
+	if state == "pending" && dependencyAbandoned {
+		state = "blocked_dependency"
 	}
 	attempt := node.Attempt
 	if hasChild && child.attempt > attempt {
@@ -181,6 +197,8 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		AssignmentOwner: node.Owner,
 		State:           state,
 		DeliveryState:   deliveryStateForPlanState(state),
+		AbandonedBy:     node.AbandonedBy,
+		AbandonReason:   node.AbandonReason,
 		Attempt:         attempt,
 	}
 	if node.DeliveryState != "" {
@@ -328,7 +346,13 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 
 func deliveryStateForPlanState(state string) string {
 	switch state {
-	case "accepted", "rejected":
+	case "accepted":
+		return "ready_for_review"
+	case "abandoned":
+		return "abandoned"
+	case "blocked_dependency":
+		return "blocked"
+	case "rejected":
 		return "ready_for_review"
 	case "review":
 		return "ready_for_review"
@@ -439,6 +463,12 @@ func childEvidence(child Child) EvidenceProjection {
 }
 
 func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted bool, now time.Time) (string, string) {
+	if state == "abandoned" {
+		return "assignment_abandoned", "inspect_abandonment"
+	}
+	if state == "blocked_dependency" {
+		return "required_dependency_abandoned", "revise_or_close_assignment"
+	}
 	if hasChild {
 		switch child.Outcome.State {
 		case "in_doubt":
@@ -503,7 +533,7 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 		return "planned", "inspect_supervision_state"
 	}
 	for _, assignment := range assignments {
-		if !assignment.Archived && (assignment.State == "blocked" || assignment.State == "blocked_approval" || assignment.State == "rejected" || assignment.State == "interrupted" || assignment.State == "canceled") {
+		if !assignment.Archived && (assignment.State == "blocked" || assignment.State == "blocked_dependency" || assignment.State == "blocked_approval" || assignment.State == "rejected" || assignment.State == "interrupted" || assignment.State == "canceled") {
 			return "blocked", assignment.NextAction
 		}
 	}
@@ -512,10 +542,21 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 			return "review", "inspect_evidence_and_review"
 		}
 	}
+	anyAbandoned := false
 	for _, assignment := range assignments {
-		if !assignment.Archived && assignment.State != "accepted" {
+		if assignment.Archived {
+			continue
+		}
+		if assignment.State == "abandoned" {
+			anyAbandoned = true
+			continue
+		}
+		if assignment.State != "accepted" {
 			return "in_progress", assignment.NextAction
 		}
+	}
+	if anyAbandoned {
+		return "closed", "inspect_abandonment"
 	}
 	return "accepted", "continue_dependent_work"
 }
@@ -674,7 +715,7 @@ func safeEventEnvelope(event agent.EventEnvelope) (agent.EventEnvelope, []string
 func isSupervisionMutation(names []string) bool {
 	for _, name := range names {
 		switch name {
-		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_spawn", "subagent_wait", "subagent_cancel":
+		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close", "subagent_spawn", "subagent_wait", "subagent_cancel":
 			return true
 		}
 	}

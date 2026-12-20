@@ -25,6 +25,10 @@ func (s *Service) preTakeover(generation string) bool {
 	return generation != "" && s.PreTakeoverGenerationSource != nil && generation == s.PreTakeoverGenerationSource()
 }
 
+func (s *Service) preClose(generation string) bool {
+	return generation != "" && s.PreCloseGenerationSource != nil && generation == s.PreCloseGenerationSource()
+}
+
 func (s *Service) withoutContext(generation string) bool {
 	return generation != "" && s.WithoutContextGenerationSource != nil && generation == s.WithoutContextGenerationSource()
 }
@@ -39,6 +43,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
+			!s.preClose(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
 			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")

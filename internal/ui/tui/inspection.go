@@ -105,6 +105,7 @@ func (m *model) showReport(title, text string) {
 		}
 	}
 	running, completed, archived := 0, 0, 0
+	closed := 0
 	for _, row := range rows {
 		var entry struct {
 			ID              string `json:"id"`
@@ -122,6 +123,8 @@ func (m *model) showReport(title, text string) {
 			CurrentAttempt  uint64 `json:"current_attempt"`
 			CurrentOwner    string `json:"current_owner"`
 			AssignmentOwner string `json:"assignment_owner"`
+			AbandonedBy     string `json:"abandoned_by"`
+			AbandonReason   string `json:"abandon_reason"`
 			Reason          string `json:"reason"`
 			NextAction      string `json:"next_action"`
 			Attempt         uint64 `json:"attempt"`
@@ -153,10 +156,12 @@ func (m *model) showReport(title, text string) {
 			archived++
 		} else {
 			switch status {
-			case "queued", "running", "in_progress", "pending", "review", "blocked", "blocked_approval", "interrupted":
+			case "queued", "running", "in_progress", "pending", "review", "blocked", "blocked_dependency", "blocked_approval", "interrupted":
 				running++
 			case "completed", "accepted":
 				completed++
+			case "abandoned":
+				closed++
 			}
 		}
 		if status != "" {
@@ -166,44 +171,58 @@ func (m *model) showReport(title, text string) {
 		if entry.Archived {
 			detail = ""
 		}
-		if entry.RunState != "" {
-			detail = "run " + entry.RunState
-		}
-		if entry.DeliveryState != "" {
-			detail += " · delivery " + entry.DeliveryState
-		}
-		if entry.AssignmentOwner != "" && !entry.Archived {
-			detail += " · owner " + entry.AssignmentOwner
-		}
-		if entry.Archived {
-			if entry.CurrentNodeID != "" {
-				label += " → " + entry.CurrentNodeID
-				if entry.CurrentAttempt > 0 {
-					label += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+		if status == "abandoned" {
+			var parts []string
+			if entry.RunState != "" {
+				parts = append(parts, "run "+entry.RunState)
+			}
+			if entry.AbandonedBy != "" {
+				parts = append(parts, "abandoned by "+safeText(entry.AbandonedBy))
+			}
+			if entry.AbandonReason != "" {
+				parts = append(parts, strings.Join(strings.Fields(safeText(entry.AbandonReason)), " "))
+			}
+			detail = strings.Join(parts, " · ")
+		} else {
+			if entry.RunState != "" {
+				detail = "run " + entry.RunState
+			}
+			if entry.DeliveryState != "" {
+				detail += " · delivery " + entry.DeliveryState
+			}
+			if entry.AssignmentOwner != "" && !entry.Archived {
+				detail += " · owner " + entry.AssignmentOwner
+			}
+			if entry.Archived {
+				if entry.CurrentNodeID != "" {
+					label += " → " + entry.CurrentNodeID
+					if entry.CurrentAttempt > 0 {
+						label += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+					}
+				} else {
+					label += " · archived"
 				}
-			} else {
-				label += " · archived"
 			}
-		}
-		if entry.CurrentNodeID != "" && !entry.Archived {
-			detail += " · current " + entry.CurrentNodeID
-			if entry.CurrentAttempt > 0 {
-				detail += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+			if entry.CurrentNodeID != "" && !entry.Archived {
+				detail += " · current " + entry.CurrentNodeID
+				if entry.CurrentAttempt > 0 {
+					detail += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+				}
+				if entry.CurrentOwner != "" && !entry.Archived {
+					detail += " · " + entry.CurrentOwner
+				}
 			}
-			if entry.CurrentOwner != "" && !entry.Archived {
-				detail += " · " + entry.CurrentOwner
+			if entry.NextAction != "" && !entry.Archived {
+				detail += " · next: " + compactSupervisionAction(entry.NextAction)
 			}
-		}
-		if entry.NextAction != "" && !entry.Archived {
-			detail += " · next: " + compactSupervisionAction(entry.NextAction)
-		}
-		if entry.Attempt > 0 {
-			detail += fmt.Sprintf(" · attempt %d", entry.Attempt)
-		}
-		if entry.Evidence.Available {
-			detail += " · evidence"
-		} else if entry.NodeID != "" || entry.RunID != "" {
-			detail += " · evidence unavailable"
+			if entry.Attempt > 0 {
+				detail += fmt.Sprintf(" · attempt %d", entry.Attempt)
+			}
+			if entry.Evidence.Available {
+				detail += " · evidence"
+			} else if entry.NodeID != "" || entry.RunID != "" {
+				detail += " · evidence unavailable"
+			}
 		}
 		items = append(items, inspectionChoice{label, detail, string(row)})
 	}
@@ -213,7 +232,7 @@ func (m *model) showReport(title, text string) {
 	}
 	switch title {
 	case "agents":
-		title += fmt.Sprintf(" · %d open · %d accepted · %d archived", running, completed, archived)
+		title += fmt.Sprintf(" · %d open · %d accepted · %d closed · %d archived", running, completed, closed, archived)
 	case "tasks":
 		title += fmt.Sprintf(" · %d running · %d completed", running, completed)
 	}
@@ -242,6 +261,10 @@ func compactSupervisionAction(action string) string {
 		return "retry or take over"
 	case "takeover_preferred_or_change_retry_strategy":
 		return "take over preferred"
+	case "inspect_abandonment":
+		return "inspect close reason"
+	case "revise_or_close_assignment":
+		return "revise or close"
 	default:
 		return action
 	}

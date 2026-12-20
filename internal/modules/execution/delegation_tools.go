@@ -98,6 +98,30 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
+	closeSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":0},"reason":{"type":"string"}},"required":["node_id","revision","attempt","reason"],"additionalProperties":false}`)
+	if err := registry.Add(tools.ToolDescriptor{
+		Name: "subagent_close", Description: "Abandon an unaccepted optional assignment with an explicit reason. This does not accept the assignment or cancel a run; dependents remain blocked until the plan changes or they are closed. Supply the current plan revision and attempt from supervision.", InputSchema: closeSchema,
+	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+		if w.delegationModeForRun(request.RunID) != delegationPlanned {
+			return tools.ToolResponse{}, errors.New("delegation close is unavailable for this execution generation")
+		}
+		var input struct {
+			NodeID   string `json:"node_id"`
+			Revision uint64 `json:"revision"`
+			Attempt  uint64 `json:"attempt"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("decode delegation close: %w", err)
+		}
+		if input.Revision == 0 {
+			return tools.ToolResponse{}, errors.New("delegation close requires the current plan revision")
+		}
+		plan, err := w.CloseDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt, input.Reason)
+		return delegationToolResponse(plan, err)
+	})); err != nil {
+		return err
+	}
 	reviewSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"Child attempt being reviewed. Defaults to the first attempt."},"decision":{"type":"string","enum":["accept","reject"]},"evidence":{"type":"string"}},"required":["node_id","decision","evidence"],"additionalProperties":false}`)
 	return registry.Add(tools.ToolDescriptor{
 		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,

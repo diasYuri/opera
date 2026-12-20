@@ -73,6 +73,15 @@ projeção de supervisão mantém o estado do run separado do estado da entrega:
 um run concluído pode aguardar revisão, ser aceito ou permanecer como entrega
 rejeitada arquivada.
 
+O pai pode encerrar uma atribuição ainda não aceita com `subagent_close`,
+registrando seu ID como autor, motivo obrigatório e revisão de origem. A mesma
+revisão, tentativa e motivo repetem a decisão sem mutação; outro pedido contra a
+atribuição encerrada é rejeitado. O estado `abandoned` não é aceite e não cancela
+o run filho. Atribuições dependentes continuam bloqueadas até uma revisão do
+plano ou seu próprio encerramento. Um filho ativo precisa terminar antes do
+encerramento, e aprovação pendente ou efeito `pending`/`in_doubt` exige resolução
+ou reconciliação explícita.
+
 ### Limites e autorização
 
 - Até 32 nós por plano e 64 filhos por pai; `agents.max_concurrent` começa em 4
@@ -111,14 +120,14 @@ posse de processo.
 
 ### Compatibilidade
 
-Execuções novas usam o planejador por padrão. `subagent_takeover` altera o
-conjunto de descritores e, portanto, a geração de ferramentas das novas
-composições. Checkpoints planejados anteriores continuam retomáveis com sua
-geração original: a composição reconhece a geração sem `subagent_takeover`, e
-filtros e identidade da runtime view omitem essa ferramenta. Checkpoints
+Execuções novas usam o planejador por padrão. `subagent_takeover` e
+`subagent_close` alteram o conjunto de descritores e, portanto, a geração de
+ferramentas das novas composições. Checkpoints planejados anteriores continuam
+retomáveis com sua geração original: a composição reconhece a geração sem essas
+ferramentas, e filtros e identidade da runtime view as omitem. Checkpoints
 anteriores a `session_context_read` reconhecem a composição sem essa ferramenta
-e sem `subagent_takeover`. Os IDs e dados históricos não são reescritos; outros
-digests incompatíveis continuam bloqueando a retomada.
+e sem `subagent_takeover` ou `subagent_close`. Os IDs e dados históricos não são
+reescritos; outros digests incompatíveis continuam bloqueando a retomada.
 
 Alterar as referências embutidas da skill `opera` mudaria seu digest fixado.
 Conforme ADR 012, checkpoints que dependem do conteúdo anterior podem precisar do
