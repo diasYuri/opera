@@ -96,26 +96,26 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 	if len(ids) == 0 {
 		return plan, nil
 	}
-	skipDispatch := make(map[string]bool, len(ids))
+	var dispatchIDs []string
 	reserved, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
-		for _, id := range ids {
+		dispatchIDs = nil
+		active := 0
+		for _, node := range current.Nodes {
+			if node.Owner == "child" && (node.State == "queued" || node.State == "running") {
+				active++
+			}
+		}
+		readyIDs := readyDelegationNodes(*current, w.MaxConcurrent-active)
+		for _, id := range readyIDs {
 			for i := range current.Nodes {
 				if current.Nodes[i].ID == id {
-					if current.Nodes[i].State != "" && current.Nodes[i].State != "pending" {
-						expectedChildID := childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
-						if current.Nodes[i].ChildID != expectedChildID || !committedDelegationState(current.Nodes[i].State) {
-							return ErrDelegationPlanConflict
-						}
-						if current.Nodes[i].State != "queued" {
-							skipDispatch[id] = true
-						}
-						continue
-					}
 					if current.Nodes[i].Attempt == 0 {
 						current.Nodes[i].Attempt = 1
 					}
 					current.Nodes[i].State = "queued"
 					current.Nodes[i].ChildID = childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
+					dispatchIDs = append(dispatchIDs, id)
+					break
 				}
 			}
 		}
@@ -124,10 +124,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 	if err != nil {
 		return DelegationPlan{}, err
 	}
-	for _, id := range ids {
-		if skipDispatch[id] {
-			continue
-		}
+	for _, id := range dispatchIDs {
 		node, ok := delegationNodeByID(reserved, id)
 		if !ok {
 			continue
