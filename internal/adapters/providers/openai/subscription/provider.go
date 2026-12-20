@@ -224,6 +224,9 @@ func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 		return event, nil
 	}
 	if _, ok := event.(ai.ErrorEvent); ok {
+		if callerErr := ctx.Err(); callerErr != nil {
+			return nil, callerErr
+		}
 		if !s.markTerminal() {
 			return nil, providers.ErrStreamClosed
 		}

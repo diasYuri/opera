@@ -516,6 +516,22 @@ func TestCompletedStreamKeepsEventDeliveredDuringLateCancellation(t *testing.T) 
 	}
 }
 
+func TestCompletedStreamPreservesCancellationOverDeliveredErrorEvent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &completedStream{
+		EventStream: cancelOnNextStream{event: ai.NewErrorEvent("stream_error", errors.New("stream failed")), cancel: cancel},
+		state:       &streamState{},
+		readSlot:    make(chan struct{}, 1),
+	}
+	_, err := stream.Next(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("delivered error event returned %v, want context.Canceled", err)
+	}
+	if strings.Contains(err.Error(), "ChatGPT stream read failed") {
+		t.Fatalf("delivered error event exposed a stream read failure: %v", err)
+	}
+}
+
 type cancelOnNextStream struct {
 	event  ai.Event
 	cancel context.CancelFunc
