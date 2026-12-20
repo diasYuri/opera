@@ -97,7 +97,7 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 		Nodes: []execution.DelegationNode{{
 			ID: "repair", Owner: "parent", State: "running", Attempt: 2,
 			History: []execution.DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: childID}},
-		}},
+		}, {ID: "retryable", Owner: "child", State: "rejected", Attempt: 1, Rejected: "missing regression check"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	if code := f.app.Run([]string{"sessions", "supervision", runID, "--format=jsonl"}); code != 0 {
 		t.Fatalf("sessions supervision returned %d: %s", code, f.err.String())
 	}
-	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`} {
+	for _, want := range []string{`"type":"sessions.supervision"`, `"assignment_owner":"parent"`, `"assignment_owner":"child"`, `"attempt":2`, `"attempt":1`, `"current_attempt":2`, `"current_owner":"parent"`, `"archived":true`, `"next_action":"request_correction_retry_or_takeover"`} {
 		if !strings.Contains(f.out.String(), want) {
 			t.Fatalf("sessions supervision omitted %s: %s", want, f.out.String())
 		}

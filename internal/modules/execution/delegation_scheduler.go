@@ -69,7 +69,9 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 				for i := range current.Nodes {
 					if current.Nodes[i].ID == node.ID {
 						current.Nodes[i].ChildID = child.ID
-						current.Nodes[i].Attempt = child.attempt
+						if child.attempt > current.Nodes[i].Attempt {
+							current.Nodes[i].Attempt = child.attempt
+						}
 					}
 				}
 				return nil
@@ -102,7 +104,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 						return ErrDelegationPlanConflict
 					}
 					current.Nodes[i].State = "queued"
-					current.Nodes[i].ChildID = childIDForAdmission(parent, delegationAdmissionKey(id))
+					current.Nodes[i].ChildID = childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
 				}
 			}
 		}
@@ -133,7 +135,9 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 			for i := range current.Nodes {
 				if current.Nodes[i].ID == id {
 					current.Nodes[i].ChildID = child.ID
-					current.Nodes[i].Attempt = child.attempt
+					if child.attempt > current.Nodes[i].Attempt {
+						current.Nodes[i].Attempt = child.attempt
+					}
 					current.Nodes[i].State = "queued"
 				}
 			}
@@ -160,8 +164,8 @@ func (w *Work) spawnPlanned(ctx context.Context, parent string, plan DelegationP
 	if err != nil {
 		return Child{}, err
 	}
-	key := delegationAdmissionKey(node.ID)
-	skillPrompt := node.Objective + "\n" + node.Deliverable
+	key := delegationAdmissionKey(node.ID, node.Attempt)
+	skillPrompt := delegationSkillPrompt(node)
 	id := childIDForAdmission(parent, key)
 	child, childErr := w.child(ctx, id)
 	if childErr == nil {
@@ -258,6 +262,9 @@ func delegationAssignmentMatches(prompt string, node DelegationNode) bool {
 		{label: "Assignment", value: node.ID},
 		{label: "Objective", value: node.Objective, legacyLimit: 2048, allowLeadingText: true},
 		{label: "Acceptance criteria", value: node.Deliverable, legacyLimit: 2048},
+	}
+	if node.CorrectionContext != "" {
+		fields = append(fields, field{label: "Requested correction", value: node.CorrectionContext})
 	}
 	if len(node.ReadScope) > 0 {
 		fields = append(fields, field{label: "Declared read scope", value: strings.Join(node.ReadScope, ", "), legacyLimit: 1024})
@@ -405,7 +412,7 @@ func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent strin
 	metadata.ParentID = parent
 	metadata.TaskID = node.TaskID
 	metadata.InitialPrompt = prompt
-	metadata.SkillPrompt = node.Objective + "\n" + node.Deliverable
+	metadata.SkillPrompt = delegationSkillPrompt(node)
 	metadata.SkillActivations = nil
 	metadata.Pending = nil
 	metadata.Worker = false
@@ -424,6 +431,11 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 	}
 	if err := appendDelegationBriefSection(&brief, "Acceptance criteria", node.Deliverable); err != nil {
 		return "", err
+	}
+	if node.CorrectionContext != "" {
+		if err := appendDelegationBriefSection(&brief, "Requested correction", node.CorrectionContext); err != nil {
+			return "", err
+		}
 	}
 	if len(node.ReadScope) > 0 {
 		if err := appendDelegationScopeSection(&brief, "Declared read scope", node.ReadScope); err != nil {
@@ -506,8 +518,18 @@ func appendDelegationScopeSection(brief *strings.Builder, label string, paths []
 	return nil
 }
 
-func delegationAdmissionKey(nodeID string) string {
-	return "delegation:" + nodeID
+func delegationAdmissionKey(nodeID string, attempt uint64) string {
+	if attempt <= 1 {
+		return "delegation:" + nodeID
+	}
+	return fmt.Sprintf("delegation:%s:attempt:%d", nodeID, attempt)
+}
+
+func delegationSkillPrompt(node DelegationNode) string {
+	if node.CorrectionContext == "" {
+		return node.Objective + "\n" + node.Deliverable
+	}
+	return node.Objective + "\n" + node.Deliverable + "\nRequested correction: " + node.CorrectionContext
 }
 
 func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (DelegationPlan, error) {
@@ -568,7 +590,7 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 			node.DeliveryState = deliveryState
 			changed = true
 		}
-		if node.Attempt != child.attempt {
+		if child.attempt > node.Attempt {
 			node.Attempt = child.attempt
 			changed = true
 		}
@@ -968,16 +990,25 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
 	}
 	if len(rejected) > 0 {
-		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_takeover with the existing node ID, current attempt, and plan revision to preserve its identity and archive the old attempt, or submit a complete revised subagent_plan with a fresh ID and the same task_id when changing scope or delegating a retry. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_retry with the existing node ID, current attempt, plan revision, and a concise correction to start a new child run under the same assignment, or call subagent_takeover to continue as the parent. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		var repeated []string
+		for _, node := range plan.Nodes {
+			if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+				repeated = append(repeated, node.ID)
+			}
+		}
+		if len(repeated) > 0 {
+			text = fmt.Sprintf("Rejected assignments %s need supervision. Assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If you choose subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt. Submit a revised subagent_plan with a fresh ID only when changing scope. Preserve other committed nodes and dependencies, and verify prior effects before retrying.", strings.Join(rejected, ", "), strings.Join(repeated, ", "))
+		}
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require takeover or replacement", strings.Join(rejected, ", "))
+				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require correction retry, takeover, or replacement", strings.Join(rejected, ", "))
 			}
 		}
 	}
 	if len(failed) > 0 {
-		text = fmt.Sprintf("Failed child assignments: %s. inspect the current attempt for each assignment with subagent_list or subagent_wait. Call subagent_takeover with its existing node ID, current plan revision, and attempt to continue as the parent; pending approvals or uncertain effects must be reconciled first. If you reject a completed result, use subagent_review with its current attempt, then take over or submit a complete revised subagent_plan with a new node ID and the same task_id when changing scope or delegating a retry. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		text = fmt.Sprintf("Failed child assignments: %s. Inspect the current attempt for each assignment with subagent_list or subagent_wait. Call subagent_takeover with its existing node ID, current plan revision, and attempt to continue as the parent; pending approvals or uncertain effects must be reconciled first. If you reject a completed result, use subagent_retry with the current plan revision and attempt plus a concise correction to delegate a new child run, or take over as the parent. Use a revised plan with a new node ID only when changing scope. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
 		if len(rejected) > 0 {
 			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}

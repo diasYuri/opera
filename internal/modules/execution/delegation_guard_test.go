@@ -15,7 +15,7 @@ import (
 
 func TestDelegationModeGatesPlanAndSpawnAdvertisementAndCalls(t *testing.T) {
 	guard := &Guard{}
-	advertised := []ai.Tool{{Name: "subagent_plan"}, {Name: "subagent_review"}, {Name: "subagent_takeover"}, {Name: "subagent_spawn"}, {Name: "subagent_list"}, {Name: "subagent_post"}, {Name: "subagent_read"}}
+	advertised := []ai.Tool{{Name: "subagent_plan"}, {Name: "subagent_review"}, {Name: "subagent_takeover"}, {Name: "subagent_retry"}, {Name: "subagent_spawn"}, {Name: "subagent_list"}, {Name: "subagent_post"}, {Name: "subagent_read"}}
 
 	guard.SetDelegationMode("restricted", delegationRestricted)
 	if got := toolNames(guard.FilterTools("restricted", advertised)); got != "subagent_list" {
@@ -35,7 +35,7 @@ func TestDelegationModeGatesPlanAndSpawnAdvertisementAndCalls(t *testing.T) {
 	}
 
 	guard.SetDelegationMode("enabled", delegationPlanned)
-	if got := toolNames(guard.FilterTools("enabled", advertised)); got != "subagent_plan,subagent_review,subagent_takeover,subagent_spawn,subagent_list,subagent_post,subagent_read" {
+	if got := toolNames(guard.FilterTools("enabled", advertised)); got != "subagent_plan,subagent_review,subagent_takeover,subagent_retry,subagent_spawn,subagent_list,subagent_post,subagent_read" {
 		t.Fatalf("enabled advertised %q", got)
 	}
 
@@ -82,7 +82,7 @@ func TestEnabledWorkRegistersPlanningReviewAndBoardTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = registry.Close(context.Background()) }()
-	for _, name := range []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_post", "subagent_read"} {
+	for _, name := range []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_post", "subagent_read"} {
 		descriptor, _, ok := registry.Get(name)
 		if !ok {
 			t.Errorf("enabled tool %q was not registered", name)

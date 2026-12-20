@@ -61,7 +61,7 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "d22c8b29edc0a38f8638680a7a8c4fd80d04553c21cc18bac8fa5d44acb523c8" {
+			if got := r.Extensions.ToolGeneration(); got != "d8a88199a82ec13ae82153314b1213939ad98b724715c2a75279fb652d8e0f9a" {
 				t.Errorf("default tool generation = %s", got)
 			}
 			if got := r.Extensions.PreTakeoverGeneration(); got != "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456" {
@@ -76,12 +76,15 @@ func TestDefaultCompositionContracts(t *testing.T) {
 				removed  map[string]bool
 				wantHash string
 			}{
-				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true}, wantHash: "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456"},
-				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, execution.SessionContextReadToolName: true}, wantHash: "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f"},
+				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true}, wantHash: "4eab6fb8da5b22d3395f21f362fbd591a1333ffcfbf499148bbca06e10536456"},
+				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, execution.SessionContextReadToolName: true}, wantHash: "6d7ab10f29b098f907cf6e3dfcbdc33fb81da6f76491499bb4e68060706a2b3f"},
 			} {
 				priorTools := slices.DeleteFunc(slices.Clone(currentTools), func(tool tools.ToolDescriptor) bool { return historical.removed[tool.Name] })
 				if slices.ContainsFunc(priorTools, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_takeover" }) {
 					t.Fatalf("%s registry still contains subagent_takeover", historical.name)
+				}
+				if slices.ContainsFunc(priorTools, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_retry" }) {
+					t.Fatalf("%s registry still contains subagent_retry", historical.name)
 				}
 				raw, err := json.Marshal(priorTools)
 				if err != nil {

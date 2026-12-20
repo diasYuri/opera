@@ -71,6 +71,10 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 				ReviewDecision: "",
 				Evidence:       execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
 			},
+			{
+				NodeID: "retry-ready", RunID: "retry-run", AssignmentOwner: "child", State: "rejected", RunState: "completed", DeliveryState: "rejected", Attempt: 1,
+				NextAction: "request_correction_retry_or_takeover",
+			},
 		},
 	}
 	raw, err := json.Marshal(report)
@@ -82,7 +86,7 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
 	}
 	view := ansi.Strip(m.View().Content)
-	for _, want := range []string{"old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review"} {
+	for _, want := range []string{"old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review", "retry-ready · rejected"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
 		}
@@ -105,6 +109,15 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		if ansi.StringWidth(line) > m.width {
 			t.Fatalf("resized agents view exceeds terminal width: %q", line)
 		}
+	}
+}
+
+func TestCorrectionRetryActionIsReadableInAgentsView(t *testing.T) {
+	if got := compactSupervisionAction("request_correction_retry_or_takeover"); got != "retry or take over" {
+		t.Fatalf("correction retry action = %q", got)
+	}
+	if got := compactSupervisionAction("takeover_preferred_or_change_retry_strategy"); got != "take over preferred" {
+		t.Fatalf("repeated rejection action = %q", got)
 	}
 }
 

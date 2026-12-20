@@ -64,7 +64,7 @@ func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T)
 		noop := tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
 			return tools.ToolResponse{}, nil
 		})
-		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover"} {
+		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"} {
 			if excludedNames[name] {
 				continue
 			}
@@ -90,8 +90,8 @@ func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T)
 	}
 
 	current, _ := makeManager()
-	preTakeover, _ := makeManager("subagent_takeover")
-	preContextRead, _ := makeManager("subagent_takeover", execution.SessionContextReadToolName)
+	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry")
+	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", execution.SessionContextReadToolName)
 	if got := current.PreTakeoverGeneration(); got != preTakeover.ToolGeneration() {
 		t.Fatalf("pre-takeover generation = %q, genuine pre-takeover composition = %q", got, preTakeover.ToolGeneration())
 	}

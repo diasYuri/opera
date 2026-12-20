@@ -61,14 +61,15 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			return DelegationPlan{}, err
 		}
 		plan.Nodes[index].History = append(plan.Nodes[index].History, DelegationAttempt{
-			Attempt:          node.Attempt,
-			Owner:            node.Owner,
-			State:            node.State,
-			DeliveryState:    node.DeliveryState,
-			ChildID:          node.ChildID,
-			Evidence:         node.Evidence,
-			Rejected:         node.Rejected,
-			TakeoverRevision: revision,
+			Attempt:           node.Attempt,
+			Owner:             node.Owner,
+			State:             node.State,
+			DeliveryState:     node.DeliveryState,
+			ChildID:           node.ChildID,
+			Evidence:          node.Evidence,
+			Rejected:          node.Rejected,
+			CorrectionContext: node.CorrectionContext,
+			TakeoverRevision:  revision,
 		})
 		plan.Nodes[index].Owner = "parent"
 		plan.Nodes[index].State = "running"

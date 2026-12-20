@@ -77,7 +77,7 @@ func (w *Work) skillActivationPrompt(ctx context.Context, parent, childID string
 	}
 	for _, node := range plan.Nodes {
 		if node.Owner == "child" && node.ChildID == childID {
-			return node.Objective + "\n" + node.Deliverable, nil
+			return delegationSkillPrompt(node), nil
 		}
 	}
 	return "", nil
@@ -236,6 +236,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.Rejected = prior.Rejected
 			node.DeliveryState = prior.DeliveryState
 			node.DeliveryContractVersion = prior.DeliveryContractVersion
+			node.CorrectionContext = prior.CorrectionContext
 		}
 	}
 	rejectedByTask := make(map[string]int)
@@ -287,6 +288,7 @@ func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.Attempt, right.Attempt = 0, 0
 	left.Evidence, right.Evidence = "", ""
 	left.Rejected, right.Rejected = "", ""
+	left.CorrectionContext, right.CorrectionContext = "", ""
 	left.History, right.History = nil, nil
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)

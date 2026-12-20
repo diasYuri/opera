@@ -61,19 +61,22 @@ type DelegationNode struct {
 	History                 []DelegationAttempt   `json:"history,omitempty"`
 	Evidence                string                `json:"evidence,omitempty"`
 	Rejected                string                `json:"rejected,omitempty"`
+	CorrectionContext       string                `json:"correction_context,omitempty"`
 	SupersededBy            string                `json:"superseded_by,omitempty"`
 	ContextReadGrant        *ContextReadRootGrant `json:"context_read_grant,omitempty"`
 }
 
 type DelegationAttempt struct {
-	Attempt          uint64 `json:"attempt"`
-	Owner            string `json:"owner"`
-	State            string `json:"state"`
-	DeliveryState    string `json:"delivery_state,omitempty"`
-	ChildID          string `json:"child_id,omitempty"`
-	Evidence         string `json:"evidence,omitempty"`
-	Rejected         string `json:"rejected,omitempty"`
-	TakeoverRevision uint64 `json:"takeover_revision,omitempty"`
+	Attempt           uint64 `json:"attempt"`
+	Owner             string `json:"owner"`
+	State             string `json:"state"`
+	DeliveryState     string `json:"delivery_state,omitempty"`
+	ChildID           string `json:"child_id,omitempty"`
+	Evidence          string `json:"evidence,omitempty"`
+	Rejected          string `json:"rejected,omitempty"`
+	CorrectionContext string `json:"correction_context,omitempty"`
+	TakeoverRevision  uint64 `json:"takeover_revision,omitempty"`
+	RetryRevision     uint64 `json:"retry_revision,omitempty"`
 }
 
 // ValidateDelegationPlan checks the complete proposed graph before it can be
@@ -210,6 +213,7 @@ func normalizeDelegationPlan(plan DelegationPlan, workspace string) (DelegationP
 		copyPlan.Nodes[i].Attempt = 0
 		copyPlan.Nodes[i].Evidence = ""
 		copyPlan.Nodes[i].Rejected = ""
+		copyPlan.Nodes[i].CorrectionContext = ""
 		copyPlan.Nodes[i].History = nil
 		copyPlan.Nodes[i].SupersededBy = ""
 	}

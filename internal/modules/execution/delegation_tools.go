@@ -77,6 +77,27 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
+	retrySchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":1},"correction":{"type":"string","maxLength":4096}},"required":["node_id","revision","attempt","correction"],"additionalProperties":false}`)
+	if err := registry.Add(tools.ToolDescriptor{
+		Name: "subagent_retry", Description: "Request a bounded correction and start one new child run for the current rejected assignment attempt. Supply its current plan revision and attempt; unresolved or uncertain effects block retry.", InputSchema: retrySchema,
+	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+		if w.delegationModeForRun(request.RunID) != delegationPlanned {
+			return tools.ToolResponse{}, errors.New("delegation retry is unavailable for this execution generation")
+		}
+		var input struct {
+			NodeID     string `json:"node_id"`
+			Revision   uint64 `json:"revision"`
+			Attempt    uint64 `json:"attempt"`
+			Correction string `json:"correction"`
+		}
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("decode delegation retry: %w", err)
+		}
+		plan, err := w.RetryDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt, input.Correction)
+		return delegationToolResponse(plan, err)
+	})); err != nil {
+		return err
+	}
 	reviewSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"Child attempt being reviewed. Defaults to the first attempt."},"decision":{"type":"string","enum":["accept","reject"]},"evidence":{"type":"string"}},"required":["node_id","decision","evidence"],"additionalProperties":false}`)
 	return registry.Add(tools.ToolDescriptor{
 		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,
