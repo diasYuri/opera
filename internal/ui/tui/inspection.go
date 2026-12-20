@@ -263,6 +263,8 @@ func compactSupervisionAction(action string) string {
 		return "take over preferred"
 	case "inspect_abandonment":
 		return "inspect close reason"
+	case "revise_plan":
+		return "revise plan"
 	case "revise_or_close_assignment":
 		return "revise or close"
 	default:

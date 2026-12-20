@@ -250,7 +250,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			assignment.DeliveryState = childDelivery
 		}
 	}
-	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, node.Optional, now)
 	if state != "abandoned" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
 		if !requiredRecoveryAction(assignment.NextAction) {
 			switch childDelivery {
@@ -451,7 +451,7 @@ func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 		retryAt := child.retryAt
 		assignment.RetryAt = &retryAt
 	}
-	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, true, true, now)
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, true, true, false, now)
 	return assignment
 }
 
@@ -522,12 +522,15 @@ func childEvidenceForState(child Child, deliveryState string) EvidenceProjection
 	return EvidenceProjection{Available: true, Kind: kind, Checkpoint: child.Outcome.Checkpoint}
 }
 
-func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted bool, now time.Time) (string, string) {
+func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted, optional bool, now time.Time) (string, string) {
 	if state == "abandoned" {
 		return "assignment_abandoned", "inspect_abandonment"
 	}
 	if state == "blocked_dependency" {
-		return "required_dependency_abandoned", "revise_or_close_assignment"
+		if optional {
+			return "required_dependency_abandoned", "revise_or_close_assignment"
+		}
+		return "required_dependency_abandoned", "revise_plan"
 	}
 	if hasChild {
 		switch child.Outcome.State {

@@ -22,9 +22,6 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	if s.preDelegation(metadata.ToolGeneration) || (metadata.ToolGeneration != "" && s.LegacyToolGenerationSource != nil && metadata.ToolGeneration == s.LegacyToolGenerationSource()) {
 		return delegationLegacy
 	}
-	if s.preRetry(metadata.ToolGeneration) {
-		return delegationPreRetry
-	}
 	if s.preTakeover(metadata.ToolGeneration) || s.preContextRead(metadata.ToolGeneration) {
 		return delegationPreTakeover
 	}

@@ -336,6 +336,27 @@ func TestTakeoverBlocksPendingAndUncertainEffects(t *testing.T) {
 
 func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	ctx := context.Background()
+	t.Run("legacy recorded close replay", func(t *testing.T) {
+		work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+		plan := DelegationPlan{
+			ParentID: "root", RootID: "root", Revision: 5, Decision: "delegate",
+			Nodes: []DelegationNode{{
+				ID: "repair", Owner: "parent", State: "abandoned", Attempt: 1,
+				AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 4,
+			}},
+		}
+		if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := work.GetDelegationPlan(ctx, "root")
+		if err != nil || stored.Nodes[0].Optional {
+			t.Fatalf("legacy close did not decode as required: %+v err=%v", stored.Nodes[0], err)
+		}
+		replayed, err := work.CloseDelegationNode(ctx, "root", "repair", 4, 1, "No longer needed")
+		if err != nil || replayed.Revision != 5 || replayed.Nodes[0].State != "abandoned" {
+			t.Fatalf("legacy close replay = %+v err=%v", replayed, err)
+		}
+	})
 	t.Run("required assignment", func(t *testing.T) {
 		work, store, plan := takeoverFixture(t, "blocked", "failed", nil)
 		plan.Nodes[0].Owner = "parent"

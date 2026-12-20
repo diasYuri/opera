@@ -50,11 +50,11 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 			return DelegationPlan{}, errors.New("delegation assignment does not belong to this parent")
 		}
 		node := plan.Nodes[index]
-		if !node.Optional {
-			return DelegationPlan{}, fmt.Errorf("delegation assignment %q is required and cannot be abandoned; only optional assignments can be closed", nodeID)
-		}
 		if node.State == "abandoned" && node.Attempt == attempt && node.AbandonedBy == parent && node.AbandonRevision == revision && node.AbandonReason == reason {
 			return plan, nil
+		}
+		if !node.Optional {
+			return DelegationPlan{}, fmt.Errorf("delegation assignment %q is required and cannot be abandoned; only optional assignments can be closed", nodeID)
 		}
 		if plan.Revision != revision {
 			return DelegationPlan{}, fmt.Errorf("delegation plan revision %d is stale; inspect current revision %d", revision, plan.Revision)
