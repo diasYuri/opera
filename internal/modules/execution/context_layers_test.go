@@ -370,6 +370,52 @@ func TestDeriveTaskStateLeavesAmbiguousLegacyRejectedHistoryUnchanged(t *testing
 	}
 }
 
+func TestDeriveTaskStateDoesNotAssignLegacyHistoryToLaterAmbiguousNode(t *testing.T) {
+	prior := summarizer.TaskState{History: []summarizer.TaskHistoryEntry{{
+		TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected", Attempt: 1,
+	}}}
+	makePlan := func(nodes ...DelegationNode) *DelegationPlan {
+		return &DelegationPlan{Decision: "delegate", RejectedHistory: nodes}
+	}
+	node := func(id, reason string) DelegationNode {
+		return DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: reason,
+		}
+	}
+	firstPlan := makePlan(node("repair-a", "node A rejection"), node("repair-b", "node B rejection"))
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	secondPlan := makePlan(node("repair-a", "node A rejection"), node("repair-b", "node B rejection"), node("repair-c", "node C rejection"))
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.RejectedAttempts) != 3 || len(second.History) != 4 || second.History[0].NodeID != "" || second.History[0].Reason != "" {
+		t.Fatalf("later replay assigned an ambiguous legacy entry: summaries=%+v history=%+v", second.RejectedAttempts, second.History)
+	}
+	last := second.History[3]
+	if last.NodeID != "repair-c" || last.Reason != "node C rejection" || last.Attempt != 1 {
+		t.Fatalf("third node did not append separately after ambiguous legacy history: %+v", second.History)
+	}
+}
+
+func TestDeriveTaskStateKeepsHistoryWindowStableOnReplay(t *testing.T) {
+	plan := &DelegationPlan{Decision: "delegate"}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"} {
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "node " + id + " rejection",
+		})
+	}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(first.History) != 10 || len(second.History) != 10 {
+		t.Fatalf("history cap changed: first=%+v second=%+v", first.History, second.History)
+	}
+	for i, id := range []string{"b", "c", "d", "e", "f", "g", "h", "i", "j", "k"} {
+		if first.History[i].NodeID != "repair-"+id || second.History[i].NodeID != first.History[i].NodeID || second.History[i].Reason != first.History[i].Reason {
+			t.Fatalf("unchanged-plan replay rotated the retained history at %d: first=%+v second=%+v", i, first.History, second.History)
+		}
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
