@@ -1114,20 +1114,24 @@ func hasArchivedChildListing(request providers.StreamRequest, archivedNodeID, cu
 		if len(raw) == 0 && len(message.ToolResult.Content) > 0 {
 			raw = json.RawMessage(message.ToolResult.Content[0].Text)
 		}
-		var children []struct {
-			NodeID         string `json:"node_id"`
-			RunState       string `json:"run_state"`
-			DeliveryState  string `json:"delivery_state"`
-			Archived       bool   `json:"archived"`
-			CurrentNodeID  string `json:"current_node_id"`
-			CurrentAttempt uint64 `json:"current_attempt"`
-		}
+		var children []json.RawMessage
 		if json.Unmarshal(raw, &children) != nil {
 			continue
 		}
-		for _, child := range children {
+		for _, rawChild := range children {
+			var child struct {
+				NodeID         string `json:"node_id"`
+				RunState       string `json:"run_state"`
+				DeliveryState  string `json:"delivery_state"`
+				Archived       bool   `json:"archived"`
+				CurrentNodeID  string `json:"current_node_id"`
+				CurrentAttempt uint64 `json:"current_attempt"`
+			}
+			if json.Unmarshal(rawChild, &child) != nil {
+				continue
+			}
 			if child.NodeID == archivedNodeID && child.RunState == "completed" && child.DeliveryState == "rejected" && child.Archived && child.CurrentNodeID == currentNodeID && child.CurrentAttempt > 0 {
-				return true
+				return !strings.Contains(string(rawChild), "Unrelated response.")
 			}
 		}
 	}
@@ -1179,6 +1183,24 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	}
 	if plan.RejectedHistory[0].SupersededBy != "retry" {
 		t.Fatalf("archived rejection points to %q, want current node retry", plan.RejectedHistory[0].SupersededBy)
+	}
+	children, err := runtime.Service.Work.Children(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectedResultPresent := false
+	for _, child := range children {
+		if child.ID != plan.RejectedHistory[0].ChildID {
+			continue
+		}
+		rawChild, err := json.Marshal(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rejectedResultPresent = strings.Contains(string(rawChild), "Unrelated response.")
+	}
+	if !rejectedResultPresent {
+		t.Fatalf("fixture did not persist the rejected child content needed to check planned subagent_list redaction: %+v", children)
 	}
 	inspection, err := runtime.Service.InspectRecords(ctx, result.ID, "supervision", execmod.InspectFilter{Limit: 100})
 	if err != nil {
