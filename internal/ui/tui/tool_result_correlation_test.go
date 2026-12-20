@@ -98,6 +98,32 @@ func TestDelayedAndDuplicateToolResultsStayCorrelated(t *testing.T) {
 	}
 }
 
+func TestDelayedCompletionUpdatesActivityWhenOnlyCheckpointWasNewer(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("run-a")
+	deliver := func(event execution.Event) {
+		t.Helper()
+		next, _ := m.Update(runUpdateMsg{
+			runIdentity: m.run.identity(),
+			open:        true,
+			update:      execution.Update{Event: &event},
+		})
+		m = next.(model)
+	}
+
+	deliver(execution.Event{RunID: "run-a", Sequence: 1, Type: "tool_started", Data: []byte(`{"tool_call":{"id":"call-1","name":"edit"}}`)})
+	deliver(execution.Event{RunID: "run-a", Sequence: 3, Type: "state_checkpointed"})
+	deliver(execution.Event{RunID: "run-a", Sequence: 2, Type: "tool_completed", Data: []byte(`{"tool_result":{"tool_call_id":"call-1","tool_name":"edit"}}`)})
+
+	if got := m.statusLine(); got != "Completed · edit" {
+		t.Fatalf("delayed result did not update its still-current live activity: %q", got)
+	}
+	entry := m.conversation.entries[m.conversation.entryIndexes[toolEntryIdentity("run-a", "call-1")]]
+	if entry.state != "Completed" {
+		t.Fatalf("historical tool entry state = %q, want Completed", entry.state)
+	}
+}
+
 func TestToolCallIdentityIncludesRunAndLateStartCannotEraseResult(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("run-a")
