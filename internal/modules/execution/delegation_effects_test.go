@@ -674,72 +674,9 @@ func TestGuardedEffectsSerializeMissingWriteAliasAfterCreation(t *testing.T) {
 }
 
 func TestGuardedEffectsSerializeCreatedDirectoryAliasDuringMissingWrite(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("search-only directory permissions are not enforced for this user or platform")
-	}
-	workspace := t.TempDir()
-	searchOnly := filepath.Join(workspace, "search-only")
-	canonicalDirectory := filepath.Join(searchOnly, "Caf\u00e9Dir")
-	aliasDirectory := filepath.Join(searchOnly, "cafe\u0301dir")
-	if err := os.MkdirAll(canonicalDirectory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(canonicalDirectory, "existing.go"), []byte("content"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	canonicalDirectoryInfo, err := os.Stat(canonicalDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	aliasDirectoryInfo, err := os.Stat(aliasDirectory)
-	if err != nil || !os.SameFile(canonicalDirectoryInfo, aliasDirectoryInfo) {
-		t.Skip("workspace filesystem is case or normalization sensitive")
-	}
-	probeDirectory := filepath.Join(canonicalDirectory, "NewDirProbe")
-	probeDirectoryAlias := filepath.Join(aliasDirectory, "NEWDIRPROBE")
-	if err := os.Mkdir(probeDirectory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	probeDirectoryInfo, err := os.Stat(probeDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeDirectoryAliasInfo, err := os.Stat(probeDirectoryAlias)
-	if err != nil || !os.SameFile(probeDirectoryInfo, probeDirectoryAliasInfo) {
-		t.Skip("workspace filesystem is case sensitive for directory names")
-	}
-	if err := os.Remove(probeDirectory); err != nil {
-		t.Fatal(err)
-	}
-	probeFile := filepath.Join(canonicalDirectory, "leafprobe.go")
-	probeFileAlias := filepath.Join(aliasDirectory, "LEAFPROBE.GO")
-	if err := os.WriteFile(probeFile, []byte("probe"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	probeFileInfo, err := os.Stat(probeFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeFileAliasInfo, err := os.Stat(probeFileAlias)
-	if err != nil || !os.SameFile(probeFileInfo, probeFileAliasInfo) {
-		t.Skip("workspace filesystem is case sensitive for file names")
-	}
-	if err := os.Remove(probeFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(searchOnly, 0100); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(searchOnly, 0700) })
-	if _, err := os.ReadDir(searchOnly); err == nil {
-		t.Skip("directory read permission is not enforced")
-	} else if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("reading a search-only directory returned %v", err)
-	}
-
+	workspace := newSearchOnlyUnicodeDirectoryFixture(t)
 	canonicalTarget := filepath.Join("search-only", "Caf\u00e9Dir", "NewDir", "new.go")
 	aliasDirectoryTarget := filepath.Join("search-only", "cafe\u0301dir", "NEWDIR")
-	aliasFileTarget := filepath.Join("search-only", "cafe\u0301dir", "NEWDIR", "NEW.GO")
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
 	guard := &Guard{Workspace: workspace, Work: work}
 	work.Service = &Service{Workspace: workspace, Guard: guard}
@@ -815,50 +752,283 @@ func TestGuardedEffectsSerializeCreatedDirectoryAliasDuringMissingWrite(t *testi
 		t.Fatal("read of a distinct missing sibling waited behind the missing-target write")
 	}
 
-	readRequests := []struct {
+	release()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("write did not finish after the lock released")
+	}
+}
+
+func TestGuardedEffectsSerializeCreatedDirectoryAliasesIndependently(t *testing.T) {
+	tests := []struct {
 		name string
+		tool string
 		path string
 	}{
-		{name: "list_files", path: aliasDirectoryTarget},
-		{name: "read_file", path: aliasFileTarget},
+		{name: "list_files after creation", tool: "list_files", path: filepath.Join("search-only", "cafe\u0301dir", "NEWDIR")},
+		{name: "read_file after creation", tool: "read_file", path: filepath.Join("search-only", "cafe\u0301dir", "NEWDIR", "NEW.GO")},
 	}
-	readEntered := make([]chan struct{}, len(readRequests))
-	readDone := make([]chan error, len(readRequests))
-	for i, item := range readRequests {
-		readEntered[i] = make(chan struct{})
-		readDone[i] = make(chan error, 1)
-		go func(i int, item struct {
-			name string
-			path string
-		}) {
-			request := fileEffect(item.name, item.path)
-			request.RunID = fmt.Sprintf("reader-%d", i)
-			_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
-				close(readEntered[i])
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assertCreatedDirectoryAliasReadWaits(t, tc.tool, tc.path)
+		})
+	}
+}
+
+func assertCreatedDirectoryAliasReadWaits(t *testing.T, readTool, readPath string) {
+	t.Helper()
+	workspace := newSearchOnlyUnicodeDirectoryFixture(t)
+	canonicalTarget := filepath.Join("search-only", "Caf\u00e9Dir", "NewDir", "new.go")
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	writeEntered := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	writeDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", canonicalTarget)
+		request.RunID = "writer"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			fullPath := filepath.Join(workspace, canonicalTarget)
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			if err := os.WriteFile(fullPath, []byte("content"), 0600); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			close(writeEntered)
+			select {
+			case <-releaseWrite:
 				return tools.ToolResponse{}, nil
-			})
-			readDone[i] <- err
-		}(i, item)
-		waitForEffectWaiters(t, work, i+1)
-		select {
-		case <-readEntered[i]:
-			t.Fatalf("%s through a created directory alias entered while the write lock was held", item.name)
-		case err := <-readDone[i]:
-			t.Fatalf("%s through a created directory alias completed while the write lock was held: %v", item.name, err)
-		default:
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+		})
+		writeDone <- err
+	}()
+	select {
+	case <-writeEntered:
+	case <-ctx.Done():
+		t.Fatal("missing-target write did not create its directory and file under the held lock")
+	}
+	aliasInfo, err := os.Stat(filepath.Join(workspace, readPath))
+	if err != nil {
+		t.Skip("workspace filesystem is case or normalization sensitive for created path names")
+	}
+	expectedPath := filepath.Join(workspace, canonicalTarget)
+	if readTool == "list_files" {
+		expectedPath = filepath.Dir(expectedPath)
+	}
+	expectedInfo, err := os.Stat(expectedPath)
+	if err != nil || !os.SameFile(expectedInfo, aliasInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive for created path names")
+	}
+
+	readEntered := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect(readTool, readPath)
+		request.RunID = "reader"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(readEntered)
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	select {
+	case <-readEntered:
+		t.Fatalf("%s through a created directory alias entered while the write lock was held", readTool)
+	case err := <-readDone:
+		t.Fatalf("%s through a created directory alias completed while the write lock was held: %v", readTool, err)
+	default:
+	}
+	release()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
 		}
+	case <-ctx.Done():
+		t.Fatalf("%s did not proceed after the write lock released", readTool)
+	}
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("write did not finish after the lock released")
+	}
+}
+
+func newSearchOnlyUnicodeDirectoryFixture(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	searchOnly := filepath.Join(workspace, "search-only")
+	canonicalDirectory := filepath.Join(searchOnly, "Caf\u00e9Dir")
+	aliasDirectory := filepath.Join(searchOnly, "cafe\u0301dir")
+	if err := os.MkdirAll(canonicalDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonicalDirectory, "existing.go"), []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalDirectoryInfo, err := os.Stat(canonicalDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasDirectoryInfo, err := os.Stat(aliasDirectory)
+	if err != nil || !os.SameFile(canonicalDirectoryInfo, aliasDirectoryInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive")
+	}
+	probeDirectory := filepath.Join(canonicalDirectory, "NewDirProbe")
+	probeDirectoryAlias := filepath.Join(aliasDirectory, "NEWDIRPROBE")
+	if err := os.Mkdir(probeDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	probeDirectoryInfo, err := os.Stat(probeDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeDirectoryAliasInfo, err := os.Stat(probeDirectoryAlias)
+	if err != nil || !os.SameFile(probeDirectoryInfo, probeDirectoryAliasInfo) {
+		t.Skip("workspace filesystem is case sensitive for directory names")
+	}
+	if err := os.Remove(probeDirectory); err != nil {
+		t.Fatal(err)
+	}
+	canonicalLeaf := filepath.Join(canonicalDirectory, "n\u00e9w.go")
+	aliasLeaf := filepath.Join(aliasDirectory, "ne\u0301w.go")
+	if err := os.WriteFile(canonicalLeaf, []byte("probe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalLeafInfo, err := os.Stat(canonicalLeaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasLeafInfo, err := os.Stat(aliasLeaf)
+	if err != nil || !os.SameFile(canonicalLeafInfo, aliasLeafInfo) {
+		t.Skip("workspace filesystem is normalization sensitive for file names")
+	}
+	if err := os.Remove(canonicalLeaf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(searchOnly, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(searchOnly, 0700) })
+	if _, err := os.ReadDir(searchOnly); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+	return workspace
+}
+
+func TestGuardedEffectsSerializeNFDLeafAliasBetweenDirectoryAndFileCreation(t *testing.T) {
+	workspace := newSearchOnlyUnicodeDirectoryFixture(t)
+	canonicalTarget := filepath.Join("search-only", "Caf\u00e9Dir", "NewDir", "n\u00e9w.go")
+	aliasTarget := filepath.Join("search-only", "cafe\u0301dir", "NEWDIR", "ne\u0301w.go")
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	directoryCreated := make(chan struct{})
+	createLeaf := make(chan struct{})
+	leafCreated := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+	defer release()
+	writeDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("write_file", canonicalTarget)
+		request.RunID = "writer"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(workspace, canonicalTarget)), 0700); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			close(directoryCreated)
+			select {
+			case <-createLeaf:
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+			if err := os.WriteFile(filepath.Join(workspace, canonicalTarget), []byte("content"), 0600); err != nil {
+				return tools.ToolResponse{}, err
+			}
+			close(leafCreated)
+			select {
+			case <-releaseWrite:
+				return tools.ToolResponse{}, nil
+			case <-ctx.Done():
+				return tools.ToolResponse{}, ctx.Err()
+			}
+		})
+		writeDone <- err
+	}()
+	select {
+	case <-directoryCreated:
+	case <-ctx.Done():
+		t.Fatal("write did not create NewDir while holding its missing-target lock")
+	}
+
+	readEntered := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", aliasTarget)
+		request.RunID = "reader"
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			close(readEntered)
+			return tools.ToolResponse{}, nil
+		})
+		readDone <- err
+	}()
+	waitForEffectWaiters(t, work, 1)
+	select {
+	case <-readEntered:
+		t.Fatal("NFD leaf alias read entered before the writer created the NFC leaf")
+	case err := <-readDone:
+		t.Fatalf("NFD leaf alias read completed before the writer created the NFC leaf: %v", err)
+	default:
+	}
+
+	close(createLeaf)
+	select {
+	case <-leafCreated:
+	case <-ctx.Done():
+		t.Fatal("writer did not create the NFC leaf")
+	}
+	select {
+	case <-readEntered:
+		t.Fatal("NFD leaf alias read entered while the created leaf write lock was held")
+	case err := <-readDone:
+		t.Fatalf("NFD leaf alias read completed while the created leaf write lock was held: %v", err)
+	default:
 	}
 
 	release()
-	for i, done := range readDone {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-ctx.Done():
-			t.Fatalf("read %d did not proceed after the write lock released", i)
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
 		}
+	case <-ctx.Done():
+		t.Fatal("NFD leaf alias read did not proceed after the write lock released")
 	}
 	select {
 	case err := <-writeDone:

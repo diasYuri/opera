@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/diasYuri/y/pkg/tools"
+	"golang.org/x/text/unicode/norm"
 )
 
 type effectWaiter struct {
@@ -315,6 +316,8 @@ func effectSuffixesOverlap(left, right string) bool {
 	}
 	left = filepath.ToSlash(filepath.Clean(filepath.FromSlash(left)))
 	right = filepath.ToSlash(filepath.Clean(filepath.FromSlash(right)))
+	left = norm.NFD.String(left)
+	right = norm.NFD.String(right)
 	return strings.EqualFold(left, right)
 }
 
