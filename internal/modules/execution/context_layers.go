@@ -117,10 +117,11 @@ func DeriveTaskState(
 	}
 
 	state := summarizer.TaskState{
-		History:         slices.Clone(prior.History),
-		WorkRevision:    work.Revision,
-		UpdatedRevision: revision,
-		UpdatedAt:       now,
+		History:                 slices.Clone(prior.History),
+		ObservedRejectedHistory: slices.Clone(prior.ObservedRejectedHistory),
+		WorkRevision:            work.Revision,
+		UpdatedRevision:         revision,
+		UpdatedAt:               now,
 	}
 	if plan != nil && plan.Revision > state.WorkRevision {
 		state.WorkRevision = plan.Revision
@@ -243,15 +244,12 @@ func deriveFromWorkAndSupervision(
 		hasBlocked       bool
 		allAccepted      = plan != nil && len(plan.Nodes) > 0
 	)
-	type rejectedAttemptIdentity struct {
-		nodeID  string
-		attempt uint64
-	}
 	type rejectedAttemptRecord struct {
 		index  int
 		reason string
 	}
-	rejectedAttemptRecords := make(map[rejectedAttemptIdentity]rejectedAttemptRecord)
+	rejectedAttemptRecords := make(map[rejectedEntryKey]rejectedAttemptRecord)
+	legacyEntrySummaries := make(map[rejectedEntryKey]string)
 	var rejectedSummaryIdentities []rejectedSummaryIdentity
 	appendRejectedSummary := func(text string, id rejectedSummaryIdentity) {
 		before := len(state.RejectedAttempts)
@@ -265,21 +263,24 @@ func deriveFromWorkAndSupervision(
 		if int(rejected.Attempt) > maxAttempt {
 			maxAttempt = int(rejected.Attempt)
 		}
-		identity := rejectedAttemptIdentity{nodeID: rejected.ID, attempt: rejected.Attempt}
+		rejectedObj := truncateExecRunes(contextdata.RedactText(rejected.Objective), maxObjectiveRunes)
+		rejectedReason := truncateExecRunes(contextdata.RedactText(rejected.Rejected), maxObjectiveRunes)
+		identity := makeRejectedEntryKey(rejected.ID, int(rejected.Attempt), rejectedObj, rejectedReason)
 		reason := strings.TrimSpace(contextdata.RedactText(rejected.Rejected))
+		summary := formatRejectedAttempt(rejected)
 		if record, ok := rejectedAttemptRecords[identity]; ok {
 			if record.reason == "" && reason != "" {
-				state.RejectedAttempts[record.index] = formatRejectedAttempt(rejected)
+				state.RejectedAttempts[record.index] = summary
 				record.reason = reason
 				rejectedAttemptRecords[identity] = record
+				legacyEntrySummaries[identity] = summary
 			}
 		} else {
-			rejectedObj := truncateExecRunes(contextdata.RedactText(rejected.Objective), maxObjectiveRunes)
-			rejectedReason := truncateExecRunes(contextdata.RedactText(rejected.Rejected), maxObjectiveRunes)
 			rejectedAttemptRecords[identity] = rejectedAttemptRecord{index: len(state.RejectedAttempts), reason: reason}
-			state.RejectedAttempts = append(state.RejectedAttempts, formatRejectedAttempt(rejected))
+			legacyEntrySummaries[identity] = summary
+			state.RejectedAttempts = append(state.RejectedAttempts, summary)
 			rejectedSummaryIdentities = append(rejectedSummaryIdentities, rejectedSummaryIdentity{
-				key:         makeRejectedEntryKey(rejected.ID, int(rejected.Attempt), rejectedObj, rejectedReason),
+				key:         identity,
 				hasIdentity: rejected.ID != "" || rejectedObj != "" || rejectedReason != "",
 			})
 		}
@@ -465,11 +466,11 @@ func deriveFromWorkAndSupervision(
 	}
 
 	priorObservedOrder := extractObservedRejectedOrder(prior, state.TaskID)
-	var legacySummaries []string
-	if len(prior.ObservedRejectedHistory) == 0 && len(prior.History) >= maxTaskHistoryItems && matchesObservedTask(prior.TaskID, state.TaskID) {
-		legacySummaries = prior.RejectedAttempts
+	var legacyObservedKeys map[rejectedEntryKey]struct{}
+	if len(prior.ObservedRejectedHistory) == 0 && len(prior.History) >= maxTaskHistoryItems && matchesObservedTask(prior.TaskID, state.TaskID) && len(prior.RejectedAttempts) > 0 {
+		legacyObservedKeys = resolveUniqueLegacyObservedKeys(prior.RejectedAttempts, legacyEntrySummaries)
 	}
-	state.History = appendRejectedTaskHistory(state.History, rejectedTaskHistory, priorObservedOrder, legacySummaries)
+	state.History = appendRejectedTaskHistory(state.History, rejectedTaskHistory, priorObservedOrder, legacyObservedKeys)
 	activeObservedOrder := buildFinalRejectedHistoryOrder(priorObservedOrder, rejectedTaskHistory, state.History, state.TaskID)
 	state.ObservedRejectedHistory = mergeInactiveObservedRejectedHistory(prior.ObservedRejectedHistory, state.TaskID, activeObservedOrder)
 	state.RejectedAttempts = orderRejectedAttemptSummaries(state.RejectedAttempts, rejectedSummaryIdentities, activeObservedOrder)
@@ -688,7 +689,8 @@ func appendClosedTaskHistory(history []summarizer.TaskHistoryEntry, entry summar
 			existing.TaskID == entry.TaskID &&
 			normalizeGoalText(existing.Objective) == normalizeGoalText(entry.Objective) &&
 			existing.Status == entry.Status &&
-			existing.Attempt == entry.Attempt
+			existing.Attempt == entry.Attempt &&
+			(entry.Status != "rejected" || strings.TrimSpace(existing.Reason) == strings.TrimSpace(entry.Reason))
 		if sameNodeAttempt || sameClosedObjective {
 			if strings.TrimSpace(existing.Reason) == "" && strings.TrimSpace(entry.Reason) != "" {
 				existing.Reason = entry.Reason
@@ -703,7 +705,7 @@ func appendClosedTaskHistory(history []summarizer.TaskHistoryEntry, entry summar
 	return history
 }
 
-func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, priorRejected []observedRejectedRecord, legacySummaries []string) []summarizer.TaskHistoryEntry {
+func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, priorRejected []observedRejectedRecord, legacyObservedKeys map[rejectedEntryKey]struct{}) []summarizer.TaskHistoryEntry {
 	type taskAttempt struct {
 		taskID  string
 		attempt int
@@ -822,7 +824,7 @@ func appendRejectedTaskHistory(history, incoming []summarizer.TaskHistoryEntry, 
 			if _, seen := priorRejectedSet[entryKey]; seen {
 				continue
 			}
-			if len(legacySummaries) > 0 && hasMatchingLegacyRejectedSummary(entry, legacySummaries) {
+			if _, seenLegacy := legacyObservedKeys[entryKey]; seenLegacy {
 				continue
 			}
 		}
@@ -870,27 +872,33 @@ func (r observedRejectedRecord) valid() bool {
 	return r.nodeID != "" || normalizeGoalText(r.objective) != "" || strings.TrimSpace(r.reason) != ""
 }
 
-func hasMatchingLegacyRejectedSummary(entry summarizer.TaskHistoryEntry, summaries []string) bool {
-	if entry.NodeID == "" {
-		return false
+func stripSupersededSummarySuffix(summary string) string {
+	if idx := strings.Index(summary, " [archived; superseded by "); idx >= 0 {
+		return summary[:idx]
 	}
-	prefix := entry.NodeID
-	if entry.Attempt > 0 {
-		prefix += fmt.Sprintf(" (attempt %d)", entry.Attempt)
+	return summary
+}
+
+func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map[rejectedEntryKey]string) map[rejectedEntryKey]struct{} {
+	counts := make(map[string]int, len(entrySummaries))
+	bySummary := make(map[string]rejectedEntryKey, len(entrySummaries))
+	for key, summary := range entrySummaries {
+		base := stripSupersededSummarySuffix(summary)
+		counts[base]++
+		bySummary[base] = key
 	}
-	reason := strings.TrimSpace(entry.Reason)
-	if reason == "" {
-		reason = "rejected in review"
-	} else {
-		reason = truncateExecRunes(reason, 160)
-	}
-	expected := prefix + ": " + reason
-	for _, summary := range summaries {
-		if summary == expected || strings.HasPrefix(summary, expected+" [archived; superseded by ") {
-			return true
+	var resolved map[rejectedEntryKey]struct{}
+	for _, summary := range priorSummaries {
+		base := stripSupersededSummarySuffix(summary)
+		if counts[base] != 1 {
+			continue
 		}
+		if resolved == nil {
+			resolved = make(map[rejectedEntryKey]struct{})
+		}
+		resolved[bySummary[base]] = struct{}{}
 	}
-	return false
+	return resolved
 }
 
 func matchesObservedTask(entryTaskID, activeTaskID string) bool {

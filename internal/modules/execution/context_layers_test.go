@@ -809,6 +809,104 @@ func TestDeriveTaskStateKeepsEmptyNodeIDRejectionStableAtCapOnReplay(t *testing.
 	}
 }
 
+func TestDeriveTaskStateLegacyUpgradeDoesNotHideCollidingNewRejection(t *testing.T) {
+	firstPlan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "collision (attempt 1)", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 0, Rejected: "same reason"},
+		},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("node-%02d", i)
+		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	secondPlan := &DelegationPlan{
+		Decision:        "delegate",
+		RejectedHistory: append([]DelegationNode{}, firstPlan.RejectedHistory...),
+	}
+	secondPlan.RejectedHistory = append(secondPlan.RejectedHistory, DelegationNode{
+		ID: "collision", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "same reason",
+	})
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	foundNew := false
+	for _, entry := range got.History {
+		if entry.NodeID == "collision" && entry.Attempt == 1 {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatalf("legacy matching hid new colliding rejection: %+v", got.History)
+	}
+}
+
+func TestDeriveTaskStatePreservesObservedHistoryAcrossNoPlanSnapshot(t *testing.T) {
+	planA := &DelegationPlan{Decision: "delegate"}
+	for i := 0; i < 11; i++ {
+		id := fmt.Sprintf("a-%02d", i)
+		planA.RejectedHistory = append(planA.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-a", Objective: "Task A", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	stateA1 := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: planA}, SupervisionProjection{Plan: planA}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	noPlan := DeriveTaskState(WorkSnapshot{RunID: "root"}, SupervisionProjection{}, nil, summarizer.ClassificationContext{}, stateA1, 3)
+	stateA2 := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: planA}, SupervisionProjection{Plan: planA}, nil, summarizer.ClassificationContext{}, noPlan, 4)
+	if len(stateA2.History) != 10 || stateA2.History[0].NodeID != "a-01" || stateA2.History[9].NodeID != "a-10" {
+		t.Fatalf("no-plan replay dropped observed history: %+v", stateA2.History)
+	}
+	if !strings.Contains(stateA2.FailureOrUncertainty, "a-10") {
+		t.Fatalf("expected latest failure to stay a-10, got %q", stateA2.FailureOrUncertainty)
+	}
+}
+
+func TestDeriveTaskStateLegacyUpgradeMatchesEmptyNodeIDByChildID(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "", ChildID: "child-00", TaskID: "task-repair", Objective: "Empty node", Owner: "child", State: "rejected", Attempt: 1, Rejected: "empty failure"},
+		},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("a-%02d", i)
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	replayed := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	if len(replayed.History) != 10 || replayed.History[0].NodeID != "a-01" || replayed.History[9].NodeID != "a-10" {
+		t.Fatalf("legacy empty-ID upgrade reinserted oldest entry: %+v", replayed.History)
+	}
+	if !strings.Contains(replayed.FailureOrUncertainty, "a-10") {
+		t.Fatalf("expected latest failure to stay a-10, got %q", replayed.FailureOrUncertainty)
+	}
+}
+
+func TestDeriveTaskStateKeepsEmptyNodeIDRejectionsWithDistinctReasons(t *testing.T) {
+	plan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{ID: "", ChildID: "child-1", TaskID: "task-repair", Objective: "Same obj", Owner: "child", State: "rejected", Attempt: 1, Rejected: "first failure"},
+			{ID: "", ChildID: "child-2", TaskID: "task-repair", Objective: "Same obj", Owner: "child", State: "rejected", Attempt: 1, Rejected: "second failure"},
+		},
+	}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	if len(first.RejectedAttempts) != 2 || len(first.History) != 2 {
+		t.Fatalf("distinct empty-ID rejections collapsed: summaries=%+v history=%+v", first.RejectedAttempts, first.History)
+	}
+	if !strings.Contains(first.FailureOrUncertainty, "second failure") {
+		t.Fatalf("expected latest failure to be second failure, got %q", first.FailureOrUncertainty)
+	}
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.RejectedAttempts) != 2 || len(second.History) != 2 {
+		t.Fatalf("replay collapsed distinct empty-ID rejections: summaries=%+v history=%+v", second.RejectedAttempts, second.History)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{
