@@ -666,7 +666,7 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		currentAttempt = 1
 	}
 	if currentAttempt != attempt {
-		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect current owner %s and supply current attempt %d", attempt, node.Owner, currentAttempt)
+		return DelegationPlan{}, fmt.Errorf("review for delegation node %q refers to attempt %d, inspect current owner %s and supply current attempt %d", node.ID, attempt, node.Owner, currentAttempt)
 	}
 	if node.State == "abandoned" {
 		return DelegationPlan{}, errors.New("abandoned delegation assignment cannot be reviewed as accepted or rejected")

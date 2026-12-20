@@ -182,7 +182,7 @@ func TestVerifiedParentOperationBreaksEquivalentReplanSequence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	serviceStore.operations = []agent.OperationRecord{{ToolCallID: "write-1", ToolName: "write_file", State: "succeeded"}}
+	serviceStore.operations = []agent.OperationRecord{{ToolCallID: "write-1", ToolName: "write_file", State: agent.OperationCompleted}}
 	if _, err := registry.Handle(ctx, request); err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +192,47 @@ func TestVerifiedParentOperationBreaksEquivalentReplanSequence(t *testing.T) {
 	}
 	if snapshot.NoProgress != nil {
 		t.Fatalf("verified parent operation did not reset no-progress count: %+v", snapshot.NoProgress)
+	}
+}
+
+func TestFailedParentOperationDoesNotHidePublishedDiagnosticOrBreakPlanStreak(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	serviceStore := &supervisorExecutionStore{}
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir(), Guard: &Guard{}, Store: serviceStore}
+	work.Service.Guard.SetDelegationMode("root", delegationPlanned)
+	registry := tools.NewRegistry()
+	if err := work.registerDelegationTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	request := tools.ToolRequest{
+		RunID: "root", Name: "subagent_plan",
+		Arguments: json.RawMessage(`{"decision":"local","reason":"same plan"}`),
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := registry.Handle(ctx, request); err != nil {
+			t.Fatalf("plan attempt %d: %v", i+1, err)
+		}
+	}
+	serviceStore.operations = []agent.OperationRecord{{ToolCallID: "failed-write", ToolName: "write_file", State: agent.OperationFailed}}
+	snapshot, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.NoProgress == nil || snapshot.NoProgress.Count != 3 {
+		t.Fatalf("failed parent operation hid published diagnostic: %+v", snapshot.NoProgress)
+	}
+	if _, err := registry.Handle(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.NoProgress == nil || snapshot.NoProgress.Count != 4 {
+		t.Fatalf("failed parent operation broke equivalent-plan streak: %+v", snapshot.NoProgress)
 	}
 }
 
@@ -490,6 +531,8 @@ func TestStaleReviewsForDifferentNodesDoNotShareRepetitionCount(t *testing.T) {
 		}
 		if _, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_review", Arguments: arguments}); err == nil {
 			t.Fatalf("stale attempt for %s was reviewed", nodeID)
+		} else if !strings.Contains(err.Error(), nodeID) {
+			t.Fatalf("stale review error omitted node ID %q: %v", nodeID, err)
 		}
 	}
 	snapshot, err := work.Supervision(ctx, "root")
