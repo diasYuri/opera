@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+
 	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -93,6 +95,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 			}
 			var value any
 			var err error
+			var noProgress *NoProgressDiagnostic
 			switch name {
 			case "subagent_spawn":
 				mode := w.delegationModeForRun(req.RunID)
@@ -139,6 +142,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					if supervisionErr != nil {
 						return tools.ToolResponse{}, supervisionErr
 					}
+					noProgress = supervision.NoProgress
 					byRun := make(map[string]SupervisionAssignment, len(supervision.Assignments))
 					planRevision := uint64(0)
 					if supervision.Plan != nil {
@@ -248,7 +252,13 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				return tools.ToolResponse{}, err
 			}
 			raw, err := json.Marshal(value)
-			return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(raw)}}, Details: raw}, err
+			response := tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(raw)}}, Details: raw}
+			if err == nil && noProgress != nil {
+				noProgress.AvailableActions = w.noProgressActions(ctx, req.RunID)
+				message := fmt.Sprintf("No progress detected after %d equivalent %s attempts. Recover with: %s.", noProgress.Count, strings.ReplaceAll(noProgress.Kind, "_", " "), strings.Join(noProgress.AvailableActions, ", "))
+				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: message})
+			}
+			return response, err
 		})); err != nil {
 			return err
 		}

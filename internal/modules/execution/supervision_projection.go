@@ -20,6 +20,7 @@ type SupervisionSnapshot struct {
 	RunID       string                  `json:"run_id"`
 	Plan        *SupervisionPlan        `json:"plan,omitempty"`
 	Assignments []SupervisionAssignment `json:"assignments"`
+	NoProgress  *NoProgressDiagnostic   `json:"no_progress,omitempty"`
 }
 
 type SupervisionPlan struct {
@@ -67,6 +68,11 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 	if w == nil || w.Store == nil {
 		return view, nil
 	}
+	diagnostic, err := w.delegationNoProgress(ctx, parent)
+	if err != nil {
+		return view, err
+	}
+	view.NoProgress = diagnostic
 	plan, planErr := w.GetDelegationPlan(ctx, parent)
 	if planErr != nil && !errors.Is(planErr, sql.ErrNoRows) {
 		return view, planErr
@@ -266,7 +272,10 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			}
 		}
 	}
-	if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+	if invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
+		assignment.Reason = "repeated_invalid_delivery"
+		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
+	} else if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
 		assignment.Reason = "repeated_rejection"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
 	}
@@ -287,6 +296,19 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		assignment.ReviewDecision = "rejected"
 	}
 	return assignment
+}
+
+func invalidDeliveryCount(node DelegationNode, currentDelivery string) int {
+	count := 0
+	for _, attempt := range node.History {
+		if attempt.DeliveryState == "invalid" {
+			count++
+		}
+	}
+	if node.Owner == "child" && currentDelivery == "invalid" {
+		count++
+	}
+	return count
 }
 
 func rejectedDeliveryCount(node DelegationNode) int {

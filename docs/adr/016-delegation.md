@@ -62,8 +62,18 @@ permanece no histórico, e uma revisão da tentativa anterior aponta para a
 tentativa vigente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloqueiam
 o retry até reconciliação explícita. Retomar um checkpoint existente segue o Y
 e continua no mesmo run; não cria uma tentativa de correção. Depois de duas
-entregas rejeitadas para a mesma atribuição, a orientação e a projeção preferem
-`subagent_takeover`; um novo retry deve mudar a estratégia.
+entregas inválidas para a mesma atribuição, a orientação e a projeção preferem
+`subagent_takeover`; um novo retry deve mudar a estratégia. A supervisão persiste
+diagnósticos sanitizados de falta de progresso por run. Dois erros equivalentes
+consecutivos apresentam inspeção do estado atual e mudança de estratégia como
+recuperação. Três replanejamentos ou revisões equivalentes sem avanço apresentam a
+mesma recuperação. A assinatura e a marca de progresso persistidas são hashes;
+não contêm texto de erro, evidência ou contexto. Operações concluídas do pai e
+mudanças observáveis em atribuições ou checkpoints reiniciam a sequência de planos
+equivalentes. Replanejamentos repetidos enquanto um filho está enfileirado,
+executando ou aguardando aprovação não contam como falta de progresso. A espera por
+filho continua orientada por conclusão ou cancelamento de evento e libera a
+capacidade ocupada pelo pai enquanto aguarda.
 
 Repetir a mesma decisão para a mesma tentativa e evidência retorna o plano atual
 sem gravar uma nova decisão. Uma referência arquivada permanece consultável e,

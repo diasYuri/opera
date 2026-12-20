@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -51,8 +52,25 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 				WriteScope:  n.WriteScope,
 			}
 		}
-		plan, err := w.SubmitDelegationPlan(ctx, request.RunID, DelegationPlan{Decision: input.Decision, Reason: input.Reason, Nodes: nodes})
-		return delegationToolResponse(plan, err)
+		proposed := DelegationPlan{Decision: input.Decision, Reason: input.Reason, Nodes: nodes}
+		plan, err := w.SubmitDelegationPlan(ctx, request.RunID, proposed)
+		if err != nil {
+			return delegationToolResponse(plan, w.recordDelegationToolError(ctx, request.Name, request.RunID, err))
+		}
+		if w.hasActiveDelegationProgress(ctx, request.RunID) {
+			if err := w.clearDelegationProgress(ctx, request.RunID); err != nil {
+				return delegationToolResponseWithNotice(plan, "The plan was recorded, but the previous no-progress diagnostic could not be cleared. Refresh supervision before taking recovery action.")
+			}
+			return delegationToolResponse(plan, nil)
+		}
+		diagnostic, err := w.recordDelegationNoProgress(ctx, request.RunID, "equivalent_replanning", delegationProposalSignature(proposed), 3, "change_strategy_or_continue_useful_work", w.delegationProgressMark(ctx, request.RunID))
+		if err != nil {
+			return delegationToolResponseWithNotice(plan, "The plan was recorded, but its no-progress diagnostic could not be persisted.")
+		}
+		if diagnostic != nil {
+			diagnostic.AvailableActions = w.noProgressActions(ctx, request.RunID)
+		}
+		return delegationToolResponseWithDiagnostic(plan, diagnostic)
 	})); err != nil {
 		return err
 	}
@@ -75,6 +93,11 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 			return tools.ToolResponse{}, errors.New("delegation takeover requires the current plan revision")
 		}
 		plan, err := w.TakeoverDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt)
+		if err != nil {
+			err = w.recordDelegationToolError(ctx, request.Name, request.RunID, err)
+		} else if clearErr := w.clearDelegationProgress(ctx, request.RunID); clearErr != nil {
+			return delegationToolResponseWithNotice(plan, "The assignment was taken over, but the previous no-progress diagnostic could not be cleared. Refresh supervision before taking recovery action.")
+		}
 		return delegationToolResponse(plan, err)
 	})); err != nil {
 		return err
@@ -96,6 +119,11 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 			return tools.ToolResponse{}, fmt.Errorf("decode delegation retry: %w", err)
 		}
 		plan, err := w.RetryDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt, input.Correction)
+		if err != nil {
+			err = w.recordDelegationToolError(ctx, request.Name, request.RunID, err)
+		} else if clearErr := w.clearDelegationProgress(ctx, request.RunID); clearErr != nil {
+			return delegationToolResponseWithNotice(plan, "The correction attempt was started, but the previous no-progress diagnostic could not be cleared. Refresh supervision before taking recovery action.")
+		}
 		return delegationToolResponse(plan, err)
 	})); err != nil {
 		return err
@@ -120,6 +148,11 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 			return tools.ToolResponse{}, errors.New("delegation close requires the current plan revision")
 		}
 		plan, err := w.CloseDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt, input.Reason)
+		if err != nil {
+			err = w.recordDelegationToolError(ctx, request.Name, request.RunID, err)
+		} else if clearErr := w.clearDelegationProgress(ctx, request.RunID); clearErr != nil {
+			return delegationToolResponseWithNotice(plan, "The assignment was closed, but the previous no-progress diagnostic could not be cleared. Refresh supervision before taking recovery action.")
+		}
 		return delegationToolResponse(plan, err)
 	})); err != nil {
 		return err
@@ -143,8 +176,26 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 		if input.Attempt == 0 {
 			input.Attempt = 1
 		}
+		repeatedReview := w.reviewAlreadyRecorded(ctx, request.RunID, input.NodeID, input.Decision, input.Evidence, input.Attempt)
 		plan, err := w.ReviewDelegationNode(ctx, request.RunID, input.NodeID, input.Decision, input.Evidence, input.Attempt)
-		return delegationToolResponse(plan, err)
+		if err != nil {
+			return delegationToolResponse(plan, w.recordDelegationToolError(ctx, request.Name, request.RunID, err))
+		}
+		if !repeatedReview {
+			if err := w.clearDelegationProgress(ctx, request.RunID); err != nil {
+				return delegationToolResponseWithNotice(plan, "The review was recorded, but the previous no-progress diagnostic could not be cleared. Refresh supervision before taking recovery action.")
+			}
+			return delegationToolResponse(plan, nil)
+		}
+		signature := fmt.Sprintf("%s:%d:%s:%s", input.NodeID, input.Attempt, input.Decision, strings.TrimSpace(input.Evidence))
+		diagnostic, err := w.recordDelegationNoProgress(ctx, request.RunID, "equivalent_review", signature, 3, "inspect_current_attempt_and_choose_recovery", w.delegationProgressMark(ctx, request.RunID))
+		if err != nil {
+			return delegationToolResponseWithNotice(plan, "The review result is current, but its no-progress diagnostic could not be persisted.")
+		}
+		if diagnostic != nil {
+			diagnostic.AvailableActions = w.noProgressActions(ctx, request.RunID)
+		}
+		return delegationToolResponseWithDiagnostic(plan, diagnostic)
 	}))
 }
 

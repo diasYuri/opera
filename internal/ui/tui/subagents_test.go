@@ -137,6 +137,24 @@ func TestCorrectionRetryActionIsReadableInAgentsView(t *testing.T) {
 	}
 }
 
+func TestNoProgressDiagnosticIsVisibleInAgentsView(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","state":"blocked","next_action":"review_or_replan"},"assignments":[],"no_progress":{"kind":"repeated_error","count":2,"threshold":2,"next_action":"inspect_current_supervision_and_change_strategy"}}`)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "repeated error") || !strings.Contains(view, "inspect and change strategy") {
+		t.Fatalf("no-progress recovery diagnostic missing from agents view:\n%s", view)
+	}
+}
+
+func TestNoProgressDiagnosticRemainsReadableWithoutColor(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.showReport("agents", `{"run_id":"root","assignments":[],"no_progress":{"kind":"equivalent_replanning","count":3,"threshold":3,"next_action":"change_strategy_or_continue_useful_work"}}`)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "change strategy or continue") {
+		t.Fatalf("no-progress action is not textually readable:\n%s", view)
+	}
+}
+
 func TestStaleSubagentSnapshotIsDiscarded(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.subagentRunID, m.subagentGeneration = "current-run", 4
