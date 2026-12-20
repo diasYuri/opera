@@ -518,6 +518,42 @@ func TestLegacySubagentListPreservesChildContentShape(t *testing.T) {
 	}
 }
 
+func TestPlannedSubagentListReportsLogicalAssignmentAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "child-repair", ParentID: "root", Status: ChildCompleted, attempt: 3,
+		Outcome: Result{ID: "child-repair", State: "completed", Text: "verified result"},
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "repair", Owner: "child", State: "review", ChildID: child.ID, Attempt: 2}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children []map[string]json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || string(children[0]["attempt"]) != "2" {
+		t.Fatalf("planned child list exposed a lease counter instead of logical attempt 2: %+v", children)
+	}
+}
+
 func TestBoardOnlySubagentListRedactsArchivedPlannedHistory(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()

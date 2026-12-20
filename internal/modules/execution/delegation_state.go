@@ -307,9 +307,6 @@ func (w *Work) currentDelegationAttempt(ctx context.Context, parent string, node
 	if child.ID != node.ChildID || child.ParentID != parent {
 		return 0, ErrDelegationPlanConflict
 	}
-	if child.attempt > attempt {
-		attempt = child.attempt
-	}
 	return attempt, nil
 }
 

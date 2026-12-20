@@ -327,6 +327,87 @@ func TestQueuedChildReconciliationKeepsLogicalAssignmentAttempt(t *testing.T) {
 	}
 }
 
+func TestQueuedChildReconciliationDoesNotOverwriteNewerAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	work.MaxConcurrent = 1
+	node := DelegationNode{
+		ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair",
+		Owner: "child", State: "queued", DeliveryState: "in_progress", Attempt: 2,
+		CorrectionContext: "Continue the correction after lease reclaim.",
+	}
+	childID := childIDForAdmission("root", delegationAdmissionKey(node.ID, node.Attempt))
+	node.ChildID = childID
+	plan := DelegationPlan{
+		ParentID: "root", RootID: "root", Revision: 5, Decision: "delegate", Reason: "reconcile a queued corrected attempt",
+		Nodes: []DelegationNode{node},
+	}
+	brief, err := delegationBrief(plan, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := Child{
+		ID: childID, ParentID: "root", Name: node.Objective, TaskID: node.TaskID, Status: ChildQueued,
+		DeliveryState: "in_progress", attempt: 1, skillPrompt: delegationSkillPrompt(node),
+		Request: ChildRequest{ParentID: "root", Name: node.Objective, Prompt: brief},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.Service.activeMu.Lock()
+	work.Service.active = map[string]activeOperation{"root": {ctx: ctx}}
+	work.Service.activeMu.Unlock()
+	work.mu.Lock()
+	work.jobs[childID] = &childJob{done: make(chan struct{})}
+	work.mu.Unlock()
+	barrier := &delegationQueuedReconcileBarrierRecords{
+		delegationMemoryRecords: store,
+		reserved:                make(chan struct{}),
+		release:                 make(chan struct{}),
+	}
+	work.Store = barrier
+
+	results := make(chan DelegationPlan, 1)
+	errorsFound := make(chan error, 1)
+	go func() {
+		result, scheduleErr := work.ScheduleDelegationPlan(ctx, "root")
+		if scheduleErr != nil {
+			errorsFound <- scheduleErr
+			return
+		}
+		results <- result
+	}()
+	select {
+	case <-barrier.reserved:
+	case <-ctx.Done():
+		t.Fatalf("attempt 2 did not pause at queued reconciliation CAS: %v", ctx.Err())
+	}
+
+	newer := node
+	newer.Attempt = 3
+	newer.ChildID = childIDForAdmission("root", delegationAdmissionKey(node.ID, newer.Attempt))
+	plan.Nodes[0] = newer
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	close(barrier.release)
+
+	select {
+	case err := <-errorsFound:
+		t.Fatalf("schedule failed after the newer attempt won the CAS: %v", err)
+	case result := <-results:
+		if result.Nodes[0].Attempt != 3 || result.Nodes[0].ChildID != newer.ChildID {
+			t.Fatalf("stale reconciliation overwrote the newer attempt identity: %+v", result.Nodes[0])
+		}
+	case <-ctx.Done():
+		t.Fatalf("schedule did not finish after releasing the stale CAS: %v", ctx.Err())
+	}
+}
+
 func TestRetryReplayKeepsLogicalAttemptAfterChildLeaseReclaim(t *testing.T) {
 	ctx := context.Background()
 	work, store, _ := takeoverFixture(t, "rejected", "completed", nil)
@@ -367,6 +448,38 @@ type delegationRetryReservationBarrierRecords struct {
 	paused   bool
 	reserved chan struct{}
 	release  chan struct{}
+}
+
+type delegationQueuedReconcileBarrierRecords struct {
+	*delegationMemoryRecords
+	mu       sync.Mutex
+	paused   bool
+	reserved chan struct{}
+	release  chan struct{}
+}
+
+func (s *delegationQueuedReconcileBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	plan, isPlan := value.(DelegationPlan)
+	if bucket == delegationPlanKind && key == "root" && isPlan {
+		node, found := delegationNodeByID(plan, "repair")
+		if found && node.Attempt == 2 && node.State == "queued" {
+			s.mu.Lock()
+			pause := !s.paused
+			if pause {
+				s.paused = true
+			}
+			s.mu.Unlock()
+			if pause {
+				close(s.reserved)
+				select {
+				case <-s.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+	}
+	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
 }
 
 func (s *delegationRetryReservationBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {

@@ -466,6 +466,77 @@ func TestCloseSettledOptionalChildUsesLogicalAttemptAfterLeaseReclaim(t *testing
 	}
 }
 
+func TestDelegationActionsUseReportedLogicalAttemptAfterLeaseReclaim(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		state string
+	}{
+		{name: "close", state: "blocked"},
+		{name: "review", state: "blocked"},
+		{name: "retry", state: "rejected"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			work, store, plan := takeoverFixture(t, test.state, "failed", nil)
+			if test.name == "retry" {
+				plan, err := work.GetDelegationPlan(ctx, "root")
+				if err != nil {
+					t.Fatal(err)
+				}
+				child, childErr := work.child(ctx, plan.Nodes[0].ChildID)
+				if childErr != nil {
+					t.Fatal(childErr)
+				}
+				child.Status = ChildCompleted
+				child.Outcome = Result{ID: child.ID, State: "completed", ExitCode: 0, Text: "completed delivery"}
+				if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plan.Nodes[0].Attempt = 2
+			plan.Nodes[0].Optional = test.name == "close"
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
+			child, err := work.child(ctx, plan.Nodes[0].ChildID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child.attempt = 3
+			if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+				t.Fatal(err)
+			}
+
+			supervision, err := work.Supervision(ctx, "root")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(supervision.Assignments) != 1 || supervision.Assignments[0].Attempt != 2 {
+				t.Fatalf("supervision reported a lease counter instead of logical attempt 2: %+v", supervision.Assignments)
+			}
+			reportedAttempt := supervision.Assignments[0].Attempt
+			switch test.name {
+			case "close":
+				closed, closeErr := work.CloseDelegationNode(ctx, "root", "repair", plan.Revision, reportedAttempt, "The optional assignment is no longer needed.")
+				if closeErr != nil || closed.Nodes[0].State != "abandoned" {
+					t.Fatalf("close rejected the reported logical attempt: plan=%+v err=%v", closed, closeErr)
+				}
+			case "review":
+				reviewed, reviewErr := work.ReviewDelegationNode(ctx, "root", "repair", "reject", "The delivery still needs evidence.", reportedAttempt)
+				if reviewErr != nil || reviewed.Nodes[0].State != "rejected" {
+					t.Fatalf("review rejected the reported logical attempt: plan=%+v err=%v", reviewed, reviewErr)
+				}
+			case "retry":
+				work.MaxConcurrent = 0
+				retried, retryErr := work.RetryDelegationNode(ctx, "root", "repair", plan.Revision, reportedAttempt, "Add the missing verification evidence.")
+				if retryErr != nil || retried.Nodes[0].Attempt != 3 {
+					t.Fatalf("retry did not advance from the reported logical attempt: plan=%+v err=%v", retried, retryErr)
+				}
+			}
+		})
+	}
+}
+
 func takeoverFixture(t *testing.T, state, outcomeState string, operations []agent.OperationRecord) (*Work, *delegationMemoryRecords, DelegationPlan) {
 	t.Helper()
 	ctx := context.Background()

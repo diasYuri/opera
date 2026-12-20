@@ -67,7 +67,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 			}
 			plan, err = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 				for i := range current.Nodes {
-					if current.Nodes[i].ID == node.ID {
+					if current.Nodes[i].ID == node.ID && current.Nodes[i].State == node.State && current.Nodes[i].ChildID == node.ChildID && current.Nodes[i].Attempt == node.Attempt {
 						current.Nodes[i].ChildID = child.ID
 						if current.Nodes[i].Attempt == 0 {
 							current.Nodes[i].Attempt = 1
@@ -147,7 +147,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 		}
 		reserved, err = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 			for i := range current.Nodes {
-				if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" && current.Nodes[i].ChildID == node.ChildID {
+				if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" && current.Nodes[i].ChildID == node.ChildID && current.Nodes[i].Attempt == node.Attempt {
 					current.Nodes[i].ChildID = child.ID
 					if current.Nodes[i].Attempt == 0 {
 						current.Nodes[i].Attempt = 1

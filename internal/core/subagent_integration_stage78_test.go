@@ -101,17 +101,15 @@ func TestSubagentIntegrationRecoveryBoardReviewAndDependentOnce(t *testing.T) {
 			break
 		}
 	}
-	if aAssignment == nil || aAssignment.Attempt != 2 || aAssignment.State != "running" {
-		t.Fatalf("replacement attempt was not durably visible before review: assignment=%+v", aAssignment)
+	if aAssignment == nil || aAssignment.Attempt != 1 || aAssignment.State != "running" {
+		t.Fatalf("lease reclaim changed the logical assignment attempt before review: assignment=%+v", aAssignment)
 	}
 	script.releaseA()
 
 	select {
-	case stale := <-script.staleReviewResult:
-		if stale.accepted {
-			t.Errorf("subagent_review accepted stale attempt-1 evidence after attempt 2 completed; replay evidence %q for node a to reproduce", stage78StaleEvidence)
-		} else if !strings.Contains(stale.err, "current attempt 2") {
-			t.Errorf("stale review was rejected for an unexpected reason: %q", stale.err)
+	case review := <-script.staleReviewResult:
+		if !review.accepted {
+			t.Errorf("review for logical attempt 1 was rejected after a child lease reclaim: %q", review.err)
 		}
 	case outcome := <-finished:
 		t.Fatalf("root ended before the stale review result was checked: result=%+v err=%v", outcome.result, outcome.err)
