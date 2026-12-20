@@ -22,6 +22,9 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	if s.preDelegation(metadata.ToolGeneration) || (metadata.ToolGeneration != "" && s.LegacyToolGenerationSource != nil && metadata.ToolGeneration == s.LegacyToolGenerationSource()) {
 		return delegationLegacy
 	}
+	if s.preTakeover(metadata.ToolGeneration) || s.preContextRead(metadata.ToolGeneration) {
+		return delegationPreTakeover
+	}
 	if metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration) {
 		return delegationRestricted
 	}
@@ -85,7 +88,7 @@ func (w *Work) skillActivationPrompt(ctx context.Context, parent, childID string
 // partially admitted children.
 func (w *Work) SubmitDelegationPlan(ctx context.Context, parent string, proposed DelegationPlan) (DelegationPlan, error) {
 	mode := w.delegationModeForRun(parent)
-	if mode != delegationPlanned {
+	if !mode.planned() {
 		return DelegationPlan{}, errors.New("delegation planning is not enabled for this execution")
 	}
 	if w.Service == nil || w.Service.Workspace == "" {

@@ -15,7 +15,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 		Name: "subagent_plan", Description: "Record a local decision or a complete, validated graph of independently deliverable assignments. Only conflict-free nodes are scheduled.", InputSchema: planSchema,
 	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		mode := w.delegationModeForRun(request.RunID)
-		if mode != delegationPlanned {
+		if !mode.planned() {
 			return tools.ToolResponse{}, errors.New("delegation planning is unavailable for this execution generation")
 		}
 		type planNodeInput struct {
@@ -81,7 +81,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	return registry.Add(tools.ToolDescriptor{
 		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,
 	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
-		if w.delegationModeForRun(request.RunID) != delegationPlanned {
+		if !w.delegationModeForRun(request.RunID).planned() {
 			return tools.ToolResponse{}, errors.New("delegation review is unavailable for this execution generation")
 		}
 		var input struct {

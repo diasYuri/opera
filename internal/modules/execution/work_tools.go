@@ -42,7 +42,7 @@ func (w *Work) registerTaskTools(registry *tools.Registry) error {
 		if err := registry.Add(desc, tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
 			w.taskMu.Lock()
 			defer w.taskMu.Unlock()
-			if name == "task_complete" && w.delegationModeForRun(req.RunID) == delegationPlanned {
+			if name == "task_complete" && w.delegationModeForRun(req.RunID).planned() {
 				var input struct {
 					ID string `json:"id"`
 				}
@@ -106,7 +106,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				if idempotencyKey == "" {
 					idempotencyKey = req.ID
 				}
-				if mode == delegationPlanned {
+				if mode.planned() {
 					if in.Name == "" || in.Prompt == "" {
 						return tools.ToolResponse{}, errors.New("name and prompt are required for an ad hoc assignment")
 					}
@@ -125,7 +125,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				if listErr != nil {
 					return tools.ToolResponse{}, listErr
 				}
-				useSupervision := w.delegationModeForRun(req.RunID) == delegationPlanned
+				useSupervision := w.delegationModeForRun(req.RunID).planned()
 				if !useSupervision && w.Store != nil {
 					_, planErr := w.GetDelegationPlan(ctx, req.RunID)
 					if planErr == nil {
@@ -206,7 +206,29 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					}
 					w.yield(req.RunID)
 					err = w.Wait(ctx, in.ID)
-					value, _ = w.child(ctx, in.ID)
+					if err == nil {
+						child, err = w.child(ctx, in.ID)
+					}
+					if err == nil {
+						var supervision SupervisionSnapshot
+						supervision, err = w.Supervision(ctx, req.RunID)
+						if err == nil {
+							for _, assignment := range supervision.Assignments {
+								if assignment.RunID != child.ID || !assignment.Archived {
+									continue
+								}
+								planRevision := uint64(0)
+								if supervision.Plan != nil {
+									planRevision = supervision.Plan.Revision
+								}
+								if err = markArchivedChild(&child, assignment, planRevision); err != nil {
+									break
+								}
+								break
+							}
+							value = child
+						}
+					}
 				}
 			case "subagent_cancel":
 				if err := w.CancelChild(ctx, req.RunID, in.ID); err != nil {
@@ -227,6 +249,8 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 }
 
 func redactArchivedChild(child *Child) {
+	child.Name = ""
+	child.Request.Name = ""
 	child.Request.Prompt = ""
 	child.Request.Extra = nil
 	child.LegacyResult = nil
@@ -239,6 +263,26 @@ func redactArchivedChild(child *Child) {
 		Checkpoint: child.Outcome.Checkpoint,
 	}
 	child.Extra = nil
+}
+
+func markArchivedChild(child *Child, assignment SupervisionAssignment, revision uint64) error {
+	redactArchivedChild(child)
+	child.nodeID = assignment.NodeID
+	child.Extra = make(map[string]json.RawMessage)
+	for key, value := range map[string]any{
+		"attempt": child.attempt, "plan_revision": revision, "node_id": assignment.NodeID,
+		"run_state": assignment.RunState, "delivery_state": assignment.DeliveryState,
+		"archived": true, "assignment_owner": assignment.AssignmentOwner,
+		"current_node_id": assignment.CurrentNodeID, "current_attempt": assignment.CurrentAttempt,
+		"current_owner": assignment.CurrentOwner,
+	} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		child.Extra[key] = raw
+	}
+	return nil
 }
 
 func (w *Work) checkTaskReview(ctx context.Context, parent, task string) error {

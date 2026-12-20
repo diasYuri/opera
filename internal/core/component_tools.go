@@ -73,6 +73,10 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 			guard.SetLegacyContextRead(run, true)
 			return true
 		}
+		extensions.PreTakeoverView = func(ctx context.Context, run, generation string) bool {
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ToolGeneration == generation
+		}
 		extensions.IsChildRun = func(ctx context.Context, run string) bool {
 			if run == "" {
 				return false

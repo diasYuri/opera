@@ -45,7 +45,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			return DelegationPlan{}, errors.New("delegation assignment does not belong to this parent")
 		}
 		node := plan.Nodes[index]
-		if repeatedDelegationTakeover(node, attempt) {
+		if repeatedDelegationTakeover(node, revision, attempt) {
 			return plan, nil
 		}
 		if plan.Revision != revision {
@@ -61,12 +61,13 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			return DelegationPlan{}, err
 		}
 		plan.Nodes[index].History = append(plan.Nodes[index].History, DelegationAttempt{
-			Attempt:  node.Attempt,
-			Owner:    node.Owner,
-			State:    node.State,
-			ChildID:  node.ChildID,
-			Evidence: node.Evidence,
-			Rejected: node.Rejected,
+			Attempt:          node.Attempt,
+			Owner:            node.Owner,
+			State:            node.State,
+			ChildID:          node.ChildID,
+			Evidence:         node.Evidence,
+			Rejected:         node.Rejected,
+			TakeoverRevision: revision,
 		})
 		plan.Nodes[index].Owner = "parent"
 		plan.Nodes[index].State = "running"
@@ -88,8 +89,8 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 	return DelegationPlan{}, ErrDelegationPlanConflict
 }
 
-func repeatedDelegationTakeover(node DelegationNode, attempt uint64) bool {
-	if node.Owner != "parent" || node.State != "running" || node.ChildID != "" || len(node.History) == 0 {
+func repeatedDelegationTakeover(node DelegationNode, revision, attempt uint64) bool {
+	if node.Owner != "parent" || node.ChildID != "" || len(node.History) == 0 {
 		return false
 	}
 	prior := node.History[len(node.History)-1]
@@ -97,7 +98,7 @@ func repeatedDelegationTakeover(node DelegationNode, attempt uint64) bool {
 	if nextAttempt == 0 {
 		nextAttempt = 1
 	}
-	return node.Attempt == nextAttempt && prior.Owner == "child" && prior.Attempt == attempt && (prior.State == "blocked" || prior.State == "rejected")
+	return node.Attempt == nextAttempt && prior.Owner == "child" && prior.Attempt == attempt && prior.TakeoverRevision == revision && (prior.State == "blocked" || prior.State == "rejected")
 }
 
 func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node DelegationNode) error {
@@ -114,8 +115,8 @@ func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node De
 	if child.ParentID != parent || child.attempt != node.Attempt {
 		return ErrDelegationPlanConflict
 	}
-	if node.State == "rejected" && child.Status != ChildCompleted {
-		return errors.New("rejected assignment child is not completed")
+	if node.State == "rejected" && child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
+		return errors.New("rejected assignment child has not settled")
 	}
 	if node.State == "blocked" && child.Status != ChildFailed && child.Status != ChildCanceled {
 		return errors.New("blocked assignment child has not settled")

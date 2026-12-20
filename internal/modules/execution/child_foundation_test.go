@@ -569,6 +569,50 @@ func TestBoardOnlySubagentListRedactsArchivedPlannedHistory(t *testing.T) {
 	}
 }
 
+func TestSubagentWaitRedactsSupersededChildOutput(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := Child{
+		ID: "old-child", ParentID: "parent", Name: "old assignment", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "parent", Name: "old assignment", Prompt: "superseded prompt secret"},
+		LegacyResult: json.RawMessage(`{"text":"superseded output secret"}`),
+		Outcome:      Result{ID: "old-child", State: "completed", Text: "superseded output secret"},
+		attempt:      1,
+	}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "parent", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old", Owner: "child", State: "rejected", ChildID: child.ID, Attempt: 1, SupersededBy: "current"}},
+		Nodes:           []DelegationNode{{ID: "current", Owner: "child", State: "review", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "parent", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "parent", Name: "subagent_wait", Arguments: json.RawMessage(`{"id":"old-child"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(response.Details), "superseded prompt secret") || strings.Contains(string(response.Details), "superseded output secret") {
+		t.Fatalf("subagent_wait returned superseded output: %s", response.Details)
+	}
+	var waited Child
+	if err := json.Unmarshal(response.Details, &waited); err != nil {
+		t.Fatal(err)
+	}
+	if waited.Outcome.Text != "" || len(waited.LegacyResult) != 0 || waited.nodeID != "old" || string(waited.Extra["archived"]) != "true" || string(waited.Extra["current_node_id"]) != `"current"` {
+		t.Fatalf("subagent_wait did not mark its result as superseded metadata: %+v", waited)
+	}
+}
+
 func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	ctx := context.Background()
 	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))

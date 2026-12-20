@@ -35,7 +35,7 @@ func (w *Work) delegationModeForRun(runID string) delegationAccess {
 // the durable plan before admitting any child. Dependency release occurs only
 // after ReviewDelegationNode records explicit acceptance.
 func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (DelegationPlan, error) {
-	if w.delegationModeForRun(parent) != delegationPlanned {
+	if !w.delegationModeForRun(parent).planned() {
 		return DelegationPlan{}, errors.New("delegation execution is not enabled")
 	}
 	plan, err := w.GetDelegationPlan(ctx, parent)
@@ -542,8 +542,12 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		}
 		return DelegationPlan{}, errors.New("delegation node does not belong to this parent")
 	}
-	if node.Owner == "child" && node.Attempt != attempt {
-		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect child %s and supply current attempt %d", attempt, node.ChildID, node.Attempt)
+	currentAttempt := node.Attempt
+	if currentAttempt == 0 && attempt != 0 {
+		currentAttempt = 1
+	}
+	if currentAttempt != attempt {
+		return DelegationPlan{}, fmt.Errorf("review refers to attempt %d, inspect current owner %s and supply current attempt %d", attempt, node.Owner, currentAttempt)
 	}
 	if node.State == "accepted" || node.State == "rejected" {
 		sameDecision := decision == "accept" && node.State == "accepted" && strings.TrimSpace(node.Evidence) == strings.TrimSpace(evidence) ||
@@ -605,7 +609,7 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	if err != nil {
 		return DelegationPlan{}, err
 	}
-	if decision == "accept" && w.delegationModeForRun(parent) == delegationPlanned {
+	if decision == "accept" && w.delegationModeForRun(parent).planned() {
 		return w.ScheduleDelegationPlan(ctx, parent)
 	}
 	return updated, nil
