@@ -496,6 +496,10 @@ func TestGuardedEffectsSerializeSearchOnlyDirectoryAliasOverlaps(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(canonicalDirectory, "other.go"), []byte("content"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	otherDirectory := filepath.Join(searchOnly, "other")
+	if err := os.Mkdir(otherDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
 	canonicalInfo, err := os.Stat(canonicalDirectory)
 	if err != nil {
 		t.Fatal(err)
@@ -531,6 +535,12 @@ func TestGuardedEffectsSerializeSearchOnlyDirectoryAliasOverlaps(t *testing.T) {
 		})
 	}
 
+	t.Run("existing file and missing sibling remain disjoint", func(t *testing.T) {
+		assertGuardedEffectsAllowDisjointPaths(t, workspace, filepath.Join(canonicalDir, "existing.go"), filepath.Join(canonicalDir, "new.go"))
+	})
+	t.Run("existing file and missing path in another directory remain disjoint", func(t *testing.T) {
+		assertGuardedEffectsAllowDisjointPaths(t, workspace, filepath.Join(canonicalDir, "existing.go"), filepath.Join("search-only", "other", "new.go"))
+	})
 	t.Run("existing siblings under search-only ancestor remain disjoint", func(t *testing.T) {
 		assertGuardedEffectsAllowDisjointPaths(t, workspace, filepath.Join(canonicalDir, "existing.go"), filepath.Join(canonicalDir, "other.go"))
 	})

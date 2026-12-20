@@ -22,10 +22,11 @@ type effectWaiter struct {
 }
 
 type effectPathIdentity struct {
-	info          os.FileInfo
-	suffix        string
-	opaque        bool
-	targetMissing bool
+	info              os.FileInfo
+	suffix            string
+	hasOpaqueAncestor bool
+	deepest           bool
+	targetMissing     bool
 }
 
 func (w *Work) EffectWaiterCount(runID string) int {
@@ -77,20 +78,25 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 	targetMissing := targetErr != nil
 	current := target
 	suffix := "."
+	deepestFound := false
+	opaqueAncestor := false
 	var identities []effectPathIdentity
 	for {
 		if info, err := os.Stat(current); err == nil {
-			opaque := false
 			if info.IsDir() {
 				_, readErr := os.ReadDir(current)
-				opaque = errors.Is(readErr, os.ErrPermission)
+				if errors.Is(readErr, os.ErrPermission) {
+					opaqueAncestor = true
+				}
 			}
 			identities = append(identities, effectPathIdentity{
-				info:          info,
-				suffix:        filepath.ToSlash(suffix),
-				opaque:        opaque,
-				targetMissing: targetMissing,
+				info:              info,
+				suffix:            filepath.ToSlash(suffix),
+				hasOpaqueAncestor: opaqueAncestor,
+				deepest:           !deepestFound,
+				targetMissing:     targetMissing,
 			})
+			deepestFound = true
 		}
 		if current == root {
 			break
@@ -105,6 +111,11 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 			suffix = filepath.Join(filepath.Base(current), suffix)
 		}
 		current = parent
+	}
+	if opaqueAncestor {
+		for i := range identities {
+			identities[i].hasOpaqueAncestor = true
+		}
 	}
 	return identities
 }
@@ -216,7 +227,8 @@ func effectRequestsConflict(left, right *effectWaiter) bool {
 			if !os.SameFile(a.info, b.info) {
 				continue
 			}
-			if scopesOverlap(a.suffix, b.suffix) || (a.opaque || b.opaque) && (a.targetMissing || b.targetMissing) {
+			bothMissingAtDeepestAncestor := a.deepest && b.deepest && a.targetMissing && b.targetMissing
+			if scopesOverlap(a.suffix, b.suffix) || (bothMissingAtDeepestAncestor && (a.hasOpaqueAncestor || b.hasOpaqueAncestor)) {
 				return true
 			}
 		}
