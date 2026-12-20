@@ -2159,6 +2159,267 @@ func TestParentTakesOverAndAcceptsAssignmentThroughExecute(t *testing.T) {
 	}
 }
 
+type closeOptionalScriptProvider struct {
+	*providertest.FakeProvider
+	mu       sync.Mutex
+	root     string
+	rootTurn int
+}
+
+func (p *closeOptionalScriptProvider) ID() string { return "openai" }
+
+func (p *closeOptionalScriptProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	if request.Options.RunID != p.root {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unexpected child run %s", request.Options.RunID)
+	}
+	turn := p.rootTurn
+	p.rootTurn++
+	p.mu.Unlock()
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan-optional", "subagent_plan", `{"decision":"delegate","reason":"keep optional and dependent work explicit","nodes":[{"id":"optional","objective":"Inspect optional context","deliverable":"An optional finding","owner":"parent"},{"id":"dependent","objective":"Use the optional finding","deliverable":"A dependent finding","owner":"child","depends_on":["optional"],"read_scope":["docs"]}]}`))
+	case 1:
+		return fakeEvents(ctx, request, toolCall("close-optional", "subagent_close", `{"node_id":"optional","revision":1,"attempt":0,"reason":"The optional finding is no longer needed."}`))
+	case 2:
+		if !toolResultContains(request, "subagent_close", `"state":"abandoned"`) || !toolResultContains(request, "subagent_close", `"abandon_reason":"The optional finding is no longer needed."`) {
+			return nil, errors.New("optional assignment close did not preserve its abandonment decision")
+		}
+		return fakeEvents(ctx, request, toolCall("repeat-close-optional", "subagent_close", `{"node_id":"optional","revision":1,"attempt":0,"reason":"The optional finding is no longer needed."}`))
+	case 3:
+		return fakeEvents(ctx, request, toolCall("close-dependent", "subagent_close", `{"node_id":"dependent","revision":2,"attempt":0,"reason":"The required prerequisite was abandoned."}`))
+	case 4:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The optional assignment was closed and the blocked dependent was recorded."})
+	default:
+		return nil, fmt.Errorf("unexpected optional close provider turn %d", turn)
+	}
+}
+
+func TestParentClosesOptionalAssignmentThroughExecute(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	provider := &closeOptionalScriptProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "close optional delegated work"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("optional close flow did not complete: result=%+v err=%v", result, err)
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optional, optionalFound := findDelegationNode(plan, "optional")
+	dependent, dependentFound := findDelegationNode(plan, "dependent")
+	planJSON, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !optionalFound || optional.State != "abandoned" || !strings.Contains(string(planJSON), `"abandoned_by":"`+result.ID+`"`) || !strings.Contains(string(planJSON), `"abandon_reason":"The optional finding is no longer needed."`) || !strings.Contains(string(planJSON), `"abandon_revision":1`) {
+		t.Fatalf("optional assignment did not preserve its close decision: %+v", optional)
+	}
+	if !dependentFound || dependent.State != "abandoned" || !strings.Contains(string(planJSON), `"abandon_reason":"The required prerequisite was abandoned."`) || plan.Revision != 3 {
+		t.Fatalf("dependent close or idempotent replay changed the wrong plan state: plan=%+v dependent=%+v", plan, dependent)
+	}
+	if _, err := runtime.Service.Work.ReviewDelegationNode(ctx, result.ID, "optional", "accept", "A different decision must not accept closed work.", 0); err == nil || !strings.Contains(err.Error(), "abandoned") {
+		t.Fatalf("abandoned assignment was accepted through review: %v", err)
+	}
+	view, err := runtime.Service.Work.Supervision(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 2 {
+		t.Fatalf("supervision assignments = %+v", view.Assignments)
+	}
+	viewJSON, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(viewJSON), `"abandoned_by":"`+result.ID+`"`) || !strings.Contains(string(viewJSON), `"abandon_reason":"`) {
+		t.Fatalf("supervision omitted abandonment authorship or reason: %s", viewJSON)
+	}
+	for _, assignment := range view.Assignments {
+		if assignment.State != "abandoned" {
+			t.Fatalf("supervision omitted the abandonment decision: %+v", assignment)
+		}
+	}
+}
+
+type closeRunningChildScriptProvider struct {
+	*providertest.FakeProvider
+	mu            sync.Mutex
+	root          string
+	rootTurn      int
+	childID       string
+	childEntered  chan struct{}
+	releaseChild  chan struct{}
+	closeRejected chan struct{}
+}
+
+func (p *closeRunningChildScriptProvider) ID() string { return "openai" }
+
+func (p *closeRunningChildScriptProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	if request.Options.RunID != p.root {
+		p.mu.Unlock()
+		close(p.childEntered)
+		select {
+		case <-p.releaseChild:
+			return fakeEvents(ctx, request, ai.TextDelta{Text: "The child settled normally."})
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	turn := p.rootTurn
+	p.rootTurn++
+	childID := p.childID
+	p.mu.Unlock()
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan-running-child", "subagent_plan", `{"decision":"delegate","reason":"close optional child work only after it drains","nodes":[{"id":"optional-child","objective":"Inspect optional context","deliverable":"An optional finding","owner":"child","read_scope":["docs"]}]}`))
+	case 1:
+		var plan execmod.DelegationPlan
+		if err := json.Unmarshal([]byte(toolResultText(request, "subagent_plan")), &plan); err != nil {
+			return nil, err
+		}
+		node, ok := findDelegationNode(plan, "optional-child")
+		if !ok || node.ChildID == "" || node.Attempt == 0 {
+			return nil, fmt.Errorf("planned child was not admitted: %+v", plan)
+		}
+		p.mu.Lock()
+		p.childID = node.ChildID
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("try-close-running-child", "subagent_close", mustJSON(map[string]any{
+			"node_id": node.ID, "revision": plan.Revision, "attempt": node.Attempt, "reason": "Optional work is no longer needed.",
+		})))
+	case 2:
+		if !toolResultContains(request, "subagent_close", "must settle") {
+			return nil, errors.New("active child close did not report the drain requirement")
+		}
+		close(p.closeRejected)
+		return fakeEvents(ctx, request, toolCall("wait-before-close", "subagent_wait", mustJSON(map[string]string{"id": childID})))
+	case 3:
+		if !toolResultContains(request, "subagent_wait", "completed") {
+			return nil, errors.New("child was not drained before the close retry")
+		}
+		return fakeEvents(ctx, request, toolCall("list-before-close", "subagent_list", `{}`))
+	case 4:
+		var children []struct {
+			ID           string `json:"id"`
+			NodeID       string `json:"node_id"`
+			Attempt      uint64 `json:"attempt"`
+			PlanRevision uint64 `json:"plan_revision"`
+		}
+		if err := json.Unmarshal([]byte(toolResultText(request, "subagent_list")), &children); err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			if child.NodeID != "optional-child" || child.Attempt == 0 || child.PlanRevision == 0 {
+				continue
+			}
+			return fakeEvents(ctx, request, toolCall("close-settled-child", "subagent_close", mustJSON(map[string]any{
+				"node_id": child.NodeID, "revision": child.PlanRevision, "attempt": child.Attempt, "reason": "Optional work is no longer needed.",
+			})))
+		}
+		return nil, fmt.Errorf("settled child supervision omitted assignment identity: %s", toolResultText(request, "subagent_list"))
+	case 5:
+		if !toolResultContains(request, "subagent_close", `"state":"abandoned"`) {
+			return nil, fmt.Errorf("settled close was not recorded: %s", toolResultText(request, "subagent_close"))
+		}
+		return fakeEvents(ctx, request, toolCall("list-after-close", "subagent_list", `{}`))
+	case 6:
+		if !toolResultContains(request, "subagent_list", `"assignment_state":"abandoned"`) ||
+			!toolResultContains(request, "subagent_list", `"abandon_reason":"Optional work is no longer needed."`) ||
+			!toolResultContains(request, "subagent_list", `"abandoned_by":"`+request.Options.RunID+`"`) {
+			return nil, fmt.Errorf("subagent list omitted the close decision: %s", toolResultText(request, "subagent_list"))
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The optional assignment closed after its child settled."})
+	default:
+		return nil, fmt.Errorf("unexpected close drain provider turn %d: %s", turn, requestText(request))
+	}
+}
+
+func TestParentWaitsForChildBeforeClosingOptionalAssignmentThroughExecute(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	provider := &closeRunningChildScriptProvider{
+		FakeProvider: providertest.NewFakeProvider(), childEntered: make(chan struct{}),
+		releaseChild: make(chan struct{}), closeRejected: make(chan struct{}),
+	}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	defer func() {
+		select {
+		case <-provider.releaseChild:
+		default:
+			close(provider.releaseChild)
+		}
+	}()
+	type executionResult struct {
+		result execmod.Result
+		err    error
+	}
+	done := make(chan executionResult, 1)
+	go func() {
+		value, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "close optional child work"}, nil)
+		done <- executionResult{result: value, err: runErr}
+	}()
+	select {
+	case <-provider.childEntered:
+	case outcome := <-done:
+		t.Fatalf("child ended before close was attempted: result=%+v err=%v", outcome.result, outcome.err)
+	case <-ctx.Done():
+		t.Fatal("optional child did not enter the provider")
+	}
+	select {
+	case <-provider.closeRejected:
+	case outcome := <-done:
+		t.Fatalf("parent ended before draining the active child: result=%+v err=%v", outcome.result, outcome.err)
+	case <-ctx.Done():
+		t.Fatal("parent did not observe the active-child close rejection")
+	}
+	close(provider.releaseChild)
+	select {
+	case outcome := <-done:
+		if outcome.err != nil || outcome.result.ExitCode != 0 {
+			t.Fatalf("drained optional close flow failed: result=%+v err=%v", outcome.result, outcome.err)
+		}
+		plan, err := runtime.Service.Work.GetDelegationPlan(ctx, outcome.result.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, ok := findDelegationNode(plan, "optional-child")
+		if !ok || node.State != "abandoned" {
+			t.Fatalf("settled child assignment was not abandoned: %+v", node)
+		}
+		child, err := runtime.Service.Work.Children(ctx, outcome.result.ID)
+		if err != nil || len(child) != 1 || child[0].Status != execmod.ChildCompleted {
+			t.Fatalf("closing assignment canceled its child run: children=%+v err=%v", child, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("drained optional close flow did not complete")
+	}
+}
+
 func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
 	cfg := configuration(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

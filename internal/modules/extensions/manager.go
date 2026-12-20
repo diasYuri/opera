@@ -307,12 +307,28 @@ func (m *Manager) PreTakeoverGeneration() string {
 	return m.preTakeoverLocked(m.Registry.List())
 }
 
+func (m *Manager) PreCloseGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preCloseLocked(m.Registry.List())
+}
+
 func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	if m.PreTakeoverView == nil {
 		return ""
 	}
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == "subagent_takeover" || tool.Name == "subagent_retry"
+		return tool.Name == "subagent_takeover" || tool.Name == "subagent_retry" || tool.Name == "subagent_close"
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
+func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == "subagent_close"
 	})
 	if len(previous) == len(descriptors) {
 		return ""
@@ -325,7 +341,7 @@ func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) strin
 		return ""
 	}
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover" || tool.Name == "subagent_retry"
+		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover" || tool.Name == "subagent_retry" || tool.Name == "subagent_close"
 	})
 	if len(previous) == len(descriptors) {
 		return ""

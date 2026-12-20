@@ -236,6 +236,9 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.Rejected = prior.Rejected
 			node.DeliveryState = prior.DeliveryState
 			node.DeliveryContractVersion = prior.DeliveryContractVersion
+			node.AbandonedBy = prior.AbandonedBy
+			node.AbandonReason = prior.AbandonReason
+			node.AbandonRevision = prior.AbandonRevision
 			node.CorrectionContext = prior.CorrectionContext
 		}
 	}
@@ -273,7 +276,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 
 func committedDelegationState(state string) bool {
 	switch state {
-	case "queued", "running", "review", "accepted", "rejected", "blocked", "blocked_approval":
+	case "queued", "running", "review", "accepted", "rejected", "abandoned", "blocked", "blocked_approval":
 		return true
 	default:
 		return false
@@ -288,6 +291,9 @@ func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.Attempt, right.Attempt = 0, 0
 	left.Evidence, right.Evidence = "", ""
 	left.Rejected, right.Rejected = "", ""
+	left.AbandonedBy, right.AbandonedBy = "", ""
+	left.AbandonReason, right.AbandonReason = "", ""
+	left.AbandonRevision, right.AbandonRevision = 0, 0
 	left.CorrectionContext, right.CorrectionContext = "", ""
 	left.History, right.History = nil, nil
 	a, _ := json.Marshal(left)

@@ -5,7 +5,34 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+
+	"github.com/diasYuri/y/pkg/agent"
 )
+
+func TestPrepareAllowsPreCloseToolGeneration(t *testing.T) {
+	store := &supervisorExecutionStore{
+		metadata: Metadata{
+			ToolGeneration: "pre-close",
+			Workspace:      "/workspace",
+			Provider:       "provider",
+			Model:          "model",
+			HarnessVersion: HarnessVersion,
+		},
+		loadErr: agent.ErrStateNotFound,
+	}
+	service := &Service{
+		Store:                    store,
+		Workspace:                "/workspace",
+		Provider:                 "provider",
+		Model:                    "model",
+		ToolGenerationSource:     func() string { return "current" },
+		PreCloseGenerationSource: func() string { return "pre-close" },
+	}
+	_, _, ok, err := service.prepare(context.Background(), "run", Request{ID: "run"})
+	if err != nil || !ok {
+		t.Fatalf("prepare pre-close generation: ok=%t err=%v", ok, err)
+	}
+}
 
 func TestPrepareClassifiesInitialPersistenceFailures(t *testing.T) {
 	for _, test := range []struct {

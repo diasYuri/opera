@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -261,7 +262,7 @@ func TestSupersededChildIDsIncludeHistoryOnRejectedParentAssignment(t *testing.T
 			ID: "repair-replacement", Owner: "child", State: "review", ChildID: "replacement-child",
 		}},
 	}
-	archived := supersededChildIDs(plan)
+	archived := excludedDelegationChildIDs(plan)
 	if !archived["original-child"] {
 		t.Fatal("original child from nested takeover history was not excluded")
 	}
@@ -328,6 +329,63 @@ func TestTakeoverBlocksPendingAndUncertainEffects(t *testing.T) {
 			plan, err := work.GetDelegationPlan(context.Background(), "root")
 			if err != nil || plan.Revision != 4 || plan.Nodes[0].Owner != "child" {
 				t.Fatalf("blocked effect changed assignment: %+v err=%v", plan, err)
+			}
+		})
+	}
+}
+
+func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
+	ctx := context.Background()
+	t.Run("restricted parent", func(t *testing.T) {
+		work, _, _ := takeoverFixture(t, "blocked", "failed", nil)
+		work.Service.Guard = &Guard{}
+		work.Service.Guard.SetDelegationMode("root", delegationRestricted)
+		if _, err := work.CloseDelegationNode(ctx, "root", "repair", 4, 1, "No longer needed"); err == nil {
+			t.Fatal("restricted parent closed a delegation assignment")
+		}
+	})
+	t.Run("running child", func(t *testing.T) {
+		work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+		child := Child{ID: "child-repair", ParentID: "root", Status: ChildRunning, attempt: 1, Outcome: Result{ID: "child-repair", State: "running"}}
+		if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := work.CloseDelegationNode(ctx, "root", "repair", 4, 1, "No longer needed"); err == nil || !strings.Contains(err.Error(), "must settle") {
+			t.Fatalf("active child close error = %v", err)
+		}
+		plan, err := work.GetDelegationPlan(ctx, "root")
+		if err != nil || plan.Revision != 4 || plan.Nodes[0].State != "blocked" {
+			t.Fatalf("active child close changed the plan: %+v err=%v", plan, err)
+		}
+	})
+	for _, test := range []struct {
+		name       string
+		state      string
+		operations []agent.OperationRecord
+	}{
+		{name: "pending approval", state: "waiting_approval"},
+		{name: "pending operation", state: "failed", operations: []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}}},
+		{name: "uncertain effect", state: "in_doubt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			work, store, _ := takeoverFixture(t, "blocked", test.state, test.operations)
+			if test.name == "pending approval" {
+				child := Child{ID: "child-repair", ParentID: "root", Status: ChildWaitingApproval, attempt: 1, Outcome: Result{ID: "child-repair", State: "awaiting_approval", ExitCode: 3}}
+				if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := work.CloseDelegationNode(ctx, "root", "repair", 4, 1, "No longer needed")
+			if test.name == "pending approval" {
+				if !errors.Is(err, ErrChildrenPending) {
+					t.Fatalf("pending approval close error = %v", err)
+				}
+			} else if !errors.Is(err, agent.ErrOperationInDoubt) {
+				t.Fatalf("uncertain child close error = %v", err)
+			}
+			plan, planErr := work.GetDelegationPlan(ctx, "root")
+			if planErr != nil || plan.Revision != 4 || plan.Nodes[0].State != "blocked" {
+				t.Fatalf("unsafe close changed the plan: %+v err=%v", plan, planErr)
 			}
 		})
 	}

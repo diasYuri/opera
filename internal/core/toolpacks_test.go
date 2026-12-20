@@ -249,6 +249,9 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
 		t.Fatal("pre-context-read composition registered subagent_retry")
 	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_close"); ok {
+		t.Fatal("pre-context-read composition registered subagent_close")
+	}
 
 	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil {
@@ -361,6 +364,9 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	if _, _, ok := runtime.Extensions.Registry.Get("subagent_retry"); ok {
 		t.Fatal("pre-takeover composition registered subagent_retry")
 	}
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_close"); ok {
+		t.Fatal("pre-takeover composition registered subagent_close")
+	}
 	oldGeneration := runtime.Extensions.ToolGeneration()
 	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
@@ -422,7 +428,7 @@ func preTakeoverWorkPack(id string) ToolPack {
 			return err
 		}
 		for _, descriptor := range legacy.List() {
-			if descriptor.Name == "subagent_takeover" || descriptor.Name == "subagent_retry" {
+			if descriptor.Name == "subagent_takeover" || descriptor.Name == "subagent_retry" || descriptor.Name == "subagent_close" {
 				continue
 			}
 			_, handler, ok := legacy.Get(descriptor.Name)

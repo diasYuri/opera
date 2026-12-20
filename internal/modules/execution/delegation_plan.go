@@ -61,6 +61,9 @@ type DelegationNode struct {
 	History                 []DelegationAttempt   `json:"history,omitempty"`
 	Evidence                string                `json:"evidence,omitempty"`
 	Rejected                string                `json:"rejected,omitempty"`
+	AbandonedBy             string                `json:"abandoned_by,omitempty"`
+	AbandonReason           string                `json:"abandon_reason,omitempty"`
+	AbandonRevision         uint64                `json:"abandon_revision,omitempty"`
 	CorrectionContext       string                `json:"correction_context,omitempty"`
 	SupersededBy            string                `json:"superseded_by,omitempty"`
 	ContextReadGrant        *ContextReadRootGrant `json:"context_read_grant,omitempty"`

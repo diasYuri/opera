@@ -56,6 +56,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
 		service.PreTakeoverGenerationSource = extensions.PreTakeoverGeneration
 		service.PreContextReadGenerationSource = extensions.PreContextReadGeneration
+		service.PreCloseGenerationSource = extensions.PreCloseGeneration
 		if !opts.Management {
 			service.ModelInfo = opts.ProviderCatalog.KnownModel(cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}

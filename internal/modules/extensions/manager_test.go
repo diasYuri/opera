@@ -52,7 +52,7 @@ func TestSettingsConsentIsolationAndUnsupportedGrants(t *testing.T) {
 	}
 }
 
-func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T) {
+func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	makeManager := func(excluded ...string) (*Manager, *tools.Registry) {
@@ -64,7 +64,7 @@ func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T)
 		noop := tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
 			return tools.ToolResponse{}, nil
 		})
-		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"} {
+		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"} {
 			if excludedNames[name] {
 				continue
 			}
@@ -90,8 +90,21 @@ func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T)
 	}
 
 	current, _ := makeManager()
-	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry")
-	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", execution.SessionContextReadToolName)
+	preClose, preCloseRegistry := makeManager("subagent_close")
+	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close")
+	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close", execution.SessionContextReadToolName)
+	if _, _, ok := preCloseRegistry.Get("subagent_takeover"); !ok {
+		t.Fatal("pre-close composition omitted subagent_takeover")
+	}
+	if _, _, ok := preCloseRegistry.Get("subagent_retry"); !ok {
+		t.Fatal("pre-close composition omitted subagent_retry")
+	}
+	if _, _, ok := preCloseRegistry.Get("subagent_close"); ok {
+		t.Fatal("pre-close composition registered subagent_close")
+	}
+	if got := current.PreCloseGeneration(); got != preClose.ToolGeneration() {
+		t.Fatalf("pre-close generation = %q, genuine pre-close composition = %q", got, preClose.ToolGeneration())
+	}
 	if got := current.PreTakeoverGeneration(); got != preTakeover.ToolGeneration() {
 		t.Fatalf("pre-takeover generation = %q, genuine pre-takeover composition = %q", got, preTakeover.ToolGeneration())
 	}
