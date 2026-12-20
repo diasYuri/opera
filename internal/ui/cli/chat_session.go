@@ -281,7 +281,8 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 		}
 		items = append(items, ui.SubagentItem{
 			ID: assignment.RunID, Name: name, Owner: assignment.AssignmentOwner,
-			Status: assignment.State, Attempt: assignment.Attempt, Elapsed: assignment.Elapsed,
+			Status: assignment.State, RunState: assignment.RunState, DeliveryState: assignment.DeliveryState,
+			ReviewDecision: assignment.ReviewDecision, Attempt: assignment.Attempt, Elapsed: assignment.Elapsed,
 		})
 	}
 	return items, nil

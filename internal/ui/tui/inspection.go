@@ -116,6 +116,7 @@ func (m *model) showReport(title, text string) {
 			RunID           string `json:"run_id"`
 			RunState        string `json:"run_state"`
 			DeliveryState   string `json:"delivery_state"`
+			ReviewDecision  string `json:"review_decision"`
 			Archived        bool   `json:"archived"`
 			CurrentNodeID   string `json:"current_node_id"`
 			CurrentAttempt  uint64 `json:"current_attempt"`
@@ -161,41 +162,48 @@ func (m *model) showReport(title, text string) {
 		if status != "" {
 			label += " · " + status
 		}
-		detail := entry.Reason
+		detail := strings.ReplaceAll(entry.Reason, "_", " ")
 		if entry.Archived {
 			detail = ""
 		}
 		if entry.RunState != "" {
 			detail = "run " + entry.RunState
 		}
-		if entry.DeliveryState != "" && !entry.Archived {
+		if entry.DeliveryState != "" {
 			detail += " · delivery " + entry.DeliveryState
 		}
-		if entry.AssignmentOwner != "" {
+		if entry.AssignmentOwner != "" && !entry.Archived {
 			detail += " · owner " + entry.AssignmentOwner
 		}
 		if entry.Archived {
-			label += " · archived"
+			if entry.CurrentNodeID != "" {
+				label += " → " + entry.CurrentNodeID
+				if entry.CurrentAttempt > 0 {
+					label += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+				}
+			} else {
+				label += " · archived"
+			}
 		}
-		if entry.CurrentNodeID != "" {
+		if entry.CurrentNodeID != "" && !entry.Archived {
 			detail += " · current " + entry.CurrentNodeID
 			if entry.CurrentAttempt > 0 {
 				detail += fmt.Sprintf(" #%d", entry.CurrentAttempt)
 			}
-			if entry.CurrentOwner != "" {
+			if entry.CurrentOwner != "" && !entry.Archived {
 				detail += " · " + entry.CurrentOwner
 			}
+		}
+		if entry.NextAction != "" && !entry.Archived {
+			detail += " · next: " + compactSupervisionAction(entry.NextAction)
 		}
 		if entry.Attempt > 0 {
 			detail += fmt.Sprintf(" · attempt %d", entry.Attempt)
 		}
-		if entry.Evidence.Available && !entry.Archived {
+		if entry.Evidence.Available {
 			detail += " · evidence"
-		} else if !entry.Archived && (entry.NodeID != "" || entry.RunID != "") {
+		} else if entry.NodeID != "" || entry.RunID != "" {
 			detail += " · evidence unavailable"
-		}
-		if entry.NextAction != "" && !entry.Archived {
-			detail += " · next: " + compactSupervisionAction(entry.NextAction)
 		}
 		items = append(items, inspectionChoice{label, detail, string(row)})
 	}
@@ -224,6 +232,12 @@ func compactSupervisionAction(action string) string {
 		return "monitor"
 	case "reconcile_uncertain_effect":
 		return "reconcile"
+	case "reject_or_replan":
+		return "reject/replan"
+	case "review_or_replan":
+		return "review/replan"
+	case "inspect_history_and_current_attempt":
+		return "inspect history/current"
 	default:
 		return action
 	}

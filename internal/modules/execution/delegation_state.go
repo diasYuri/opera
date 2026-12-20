@@ -234,6 +234,8 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.History = append([]DelegationAttempt(nil), prior.History...)
 			node.Evidence = prior.Evidence
 			node.Rejected = prior.Rejected
+			node.DeliveryState = prior.DeliveryState
+			node.DeliveryContractVersion = prior.DeliveryContractVersion
 		}
 	}
 	rejectedByTask := make(map[string]int)
@@ -279,6 +281,8 @@ func committedDelegationState(state string) bool {
 
 func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.State, right.State = "", ""
+	left.DeliveryState, right.DeliveryState = "", ""
+	left.DeliveryContractVersion, right.DeliveryContractVersion = 0, 0
 	left.ChildID, right.ChildID = "", ""
 	left.Attempt, right.Attempt = 0, 0
 	left.Evidence, right.Evidence = "", ""

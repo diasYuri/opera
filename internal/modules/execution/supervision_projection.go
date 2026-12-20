@@ -38,6 +38,7 @@ type SupervisionAssignment struct {
 	State           string             `json:"state"`
 	RunState        string             `json:"run_state,omitempty"`
 	DeliveryState   string             `json:"delivery_state,omitempty"`
+	ReviewDecision  string             `json:"review_decision,omitempty"`
 	Archived        bool               `json:"archived,omitempty"`
 	CurrentNodeID   string             `json:"current_node_id,omitempty"`
 	CurrentAttempt  uint64             `json:"current_attempt,omitempty"`
@@ -165,7 +166,7 @@ func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
 
 func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted bool, now time.Time) SupervisionAssignment {
 	state := node.State
-	if hasChild && (state == "" || state == "pending") {
+	if hasChild && (state == "" || state == "pending" || state == "queued" || state == "running" || state == "blocked_approval") {
 		state = childPlanState(child.Status)
 	}
 	attempt := node.Attempt
@@ -182,6 +183,9 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		DeliveryState:   deliveryStateForPlanState(state),
 		Attempt:         attempt,
 	}
+	if node.DeliveryState != "" {
+		assignment.DeliveryState = node.DeliveryState
+	}
 	if hasChild {
 		assignment.RunID = child.ID
 		assignment.RunState = string(child.Status)
@@ -191,27 +195,57 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			assignment.RetryAt = &retryAt
 		}
 		assignment.Evidence = childEvidence(child)
+		if node.State != "accepted" && node.State != "rejected" {
+			assignment.DeliveryState = childDeliveryState(child)
+		}
 	}
 	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
+	if hasChild && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
+		switch childDeliveryState(child) {
+		case "partial":
+			assignment.Reason = "partial_delivery"
+			assignment.NextAction = "inspect_evidence_and_review"
+		case "invalid":
+			assignment.Reason = "invalid_delivery"
+			assignment.NextAction = "reject_or_replan"
+		case "refused":
+			assignment.Reason = "provider_refusal"
+			assignment.NextAction = "reject_or_replan"
+		case "blocked", "failure", "canceled":
+			assignment.Reason = "delivery_" + childDeliveryState(child)
+			assignment.NextAction = "review_or_replan"
+		}
+	}
 	if node.Owner == "parent" && state == "running" {
 		assignment.Reason = "parent_work_active"
 		assignment.NextAction = "continue_parent_work"
 	}
-	if node.State == "accepted" && strings.TrimSpace(node.Evidence) != "" {
-		assignment.Evidence = EvidenceProjection{Available: true, Kind: "parent_review"}
+	if node.State == "accepted" {
+		assignment.ReviewDecision = "accepted"
+		if strings.TrimSpace(node.Evidence) != "" {
+			assignment.Evidence = EvidenceProjection{Available: true, Kind: "parent_review"}
+		}
 	}
 	if node.State == "rejected" && strings.TrimSpace(node.Rejected) != "" && !assignment.Evidence.Available {
 		assignment.Evidence = EvidenceProjection{Available: true, Kind: "review_recorded"}
+	}
+	if node.State == "rejected" {
+		assignment.ReviewDecision = "rejected"
 	}
 	return assignment
 }
 
 func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, current DelegationNode, hasCurrent bool, currentAssignment SupervisionAssignment, now time.Time) SupervisionAssignment {
+	deliveryState := node.DeliveryState
+	if deliveryState == "" {
+		deliveryState = deliveryStateForPlanState(node.State)
+	}
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
 		AssignmentOwner: node.Owner,
 		State:           "rejected",
-		DeliveryState:   "rejected",
+		DeliveryState:   deliveryState,
+		ReviewDecision:  "rejected",
 		Archived:        true,
 		Attempt:         node.Attempt,
 		Reason:          "rejected_archived",
@@ -223,6 +257,9 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
 		assignment.Evidence = childEvidence(child)
+		if node.DeliveryState == "" {
+			assignment.DeliveryState = childDeliveryState(child)
+		}
 		if child.attempt > assignment.Attempt {
 			assignment.Attempt = child.attempt
 		}
@@ -239,11 +276,16 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 }
 
 func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior DelegationAttempt, child Child, hasChild bool, now time.Time) SupervisionAssignment {
+	deliveryState := prior.DeliveryState
+	if deliveryState == "" {
+		deliveryState = deliveryStateForPlanState(prior.State)
+	}
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
 		AssignmentOwner: prior.Owner,
 		State:           prior.State,
-		DeliveryState:   deliveryStateForPlanState(prior.State),
+		DeliveryState:   deliveryState,
+		ReviewDecision:  reviewDecisionForState(prior.State),
 		Archived:        true,
 		Reason:          "attempt_archived",
 		Attempt:         prior.Attempt,
@@ -260,18 +302,19 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
 		assignment.Evidence = childEvidence(child)
+		if prior.DeliveryState == "" && prior.State != "accepted" && prior.State != "rejected" {
+			assignment.DeliveryState = childDeliveryState(child)
+		}
 	}
 	return assignment
 }
 
 func deliveryStateForPlanState(state string) string {
 	switch state {
-	case "accepted":
-		return "accepted"
-	case "rejected":
-		return "rejected"
+	case "accepted", "rejected":
+		return "ready_for_review"
 	case "review":
-		return "awaiting_review"
+		return "ready_for_review"
 	case "pending":
 		return "pending"
 	case "queued", "running":
@@ -283,6 +326,20 @@ func deliveryStateForPlanState(state string) string {
 	}
 }
 
+func childDeliveryState(child Child) string {
+	if child.DeliveryState != "" {
+		return child.DeliveryState
+	}
+	return classifyDelivery(child.Outcome, child.Status, nil, child.DeliveryContractVersion)
+}
+
+func reviewDecisionForState(state string) string {
+	if state == "accepted" || state == "rejected" {
+		return state
+	}
+	return ""
+}
+
 func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 	attempt := child.attempt
 	if attempt == 0 {
@@ -291,7 +348,7 @@ func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 	state := childPlanState(child.Status)
 	assignment := SupervisionAssignment{
 		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, RunState: string(child.Status), AssignmentOwner: "child",
-		DeliveryState: deliveryStateForPlanState(state), Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
+		DeliveryState: childDeliveryState(child), Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
 	}
 	if !child.retryAt.IsZero() {
 		retryAt := child.retryAt
@@ -338,7 +395,23 @@ func childPlanState(status ChildStatus) string {
 }
 
 func childEvidence(child Child) EvidenceProjection {
-	if child.Outcome.State == "" && child.Outcome.Checkpoint == 0 && len(child.LegacyResult) == 0 {
+	switch childDeliveryState(child) {
+	case "refused":
+		return EvidenceProjection{Available: true, Kind: "provider_signal", Checkpoint: child.Outcome.Checkpoint}
+	case "invalid":
+		return EvidenceProjection{Available: true, Kind: "invalid_delivery", Checkpoint: child.Outcome.Checkpoint}
+	case "blocked":
+		if child.Status == ChildCompleted {
+			return EvidenceProjection{Available: true, Kind: "delivery_blocker", Checkpoint: child.Outcome.Checkpoint}
+		}
+	case "failure":
+		if child.Error != "" {
+			return EvidenceProjection{Available: true, Kind: "execution_error", Checkpoint: child.Outcome.Checkpoint}
+		}
+	case "canceled":
+		return EvidenceProjection{Available: true, Kind: "run_state", Checkpoint: child.Outcome.Checkpoint}
+	}
+	if child.Outcome.State == "" && child.Outcome.Checkpoint == 0 && child.Outcome.Text == "" && len(child.Outcome.StructuredOutput) == 0 && len(child.LegacyResult) == 0 {
 		return EvidenceProjection{}
 	}
 	kind := "execution_outcome"

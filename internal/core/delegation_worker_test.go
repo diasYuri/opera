@@ -1866,6 +1866,7 @@ func hasArchivedChildListing(request providers.StreamRequest, archivedNodeID, cu
 				NodeID         string `json:"node_id"`
 				RunState       string `json:"run_state"`
 				DeliveryState  string `json:"delivery_state"`
+				ReviewDecision string `json:"review_decision"`
 				Archived       bool   `json:"archived"`
 				CurrentNodeID  string `json:"current_node_id"`
 				CurrentAttempt uint64 `json:"current_attempt"`
@@ -1873,7 +1874,7 @@ func hasArchivedChildListing(request providers.StreamRequest, archivedNodeID, cu
 			if json.Unmarshal(rawChild, &child) != nil {
 				continue
 			}
-			if child.NodeID == archivedNodeID && child.RunState == "completed" && child.DeliveryState == "rejected" && child.Archived && child.CurrentNodeID == currentNodeID && child.CurrentAttempt > 0 {
+			if child.NodeID == archivedNodeID && child.RunState == "completed" && child.DeliveryState == "ready_for_review" && child.ReviewDecision == "rejected" && child.Archived && child.CurrentNodeID == currentNodeID && child.CurrentAttempt > 0 {
 				return !strings.Contains(string(rawChild), "Unrelated response.")
 			}
 		}
@@ -1957,7 +1958,7 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 		t.Fatalf("public supervision inspection omitted archive history: %+v", supervision)
 	}
 	archived := supervision.Assignments[0]
-	if archived.NodeID != "standards" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry" {
+	if archived.NodeID != "standards" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "ready_for_review" || archived.ReviewDecision != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry" {
 		t.Fatalf("public supervision archive = %+v", archived)
 	}
 	workSnapshot, modelSupervision, err := execmod.LoadWorkContext(ctx, runtime.Service.Work, result.ID)
@@ -2028,7 +2029,7 @@ func (p *takeoverScriptProvider) Stream(ctx context.Context, request providers.S
 		return fakeEvents(ctx, request, toolCall("list-blocked-child", "subagent_list", `{}`))
 	case 4:
 		item, ok := takeoverChildResult(request, "repair")
-		if !ok || item.Owner != "child" || item.DeliveryState != "blocked" || item.Attempt != 1 || item.Revision == 0 {
+		if !ok || item.Owner != "child" || item.DeliveryState != "failure" || item.Attempt != 1 || item.Revision == 0 {
 			return nil, fmt.Errorf("subagent_list omitted the blocked assignment, attempt, or plan revision: %+v", item)
 		}
 		p.mu.Lock()

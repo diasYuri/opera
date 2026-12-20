@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
@@ -125,6 +126,10 @@ func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID
 }
 
 func (w *Work) spawnIdempotent(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string) (Child, error) {
+	return w.spawnIdempotentWithDeliveryContract(ctx, parent, name, prompt, skillPrompt, taskID, idempotencyKey, 0)
+}
+
+func (w *Work) spawnIdempotentWithDeliveryContract(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string, deliveryContractVersion uint8) (Child, error) {
 	if prompt == "" {
 		return Child{}, errors.New("child prompt is required")
 	}
@@ -199,12 +204,46 @@ func (w *Work) spawnIdempotent(ctx context.Context, parent, name, prompt, skillP
 	} else if metadataErr != nil {
 		return child, metadataErr
 	}
+	if deliveryContractVersion > child.DeliveryContractVersion && child.Status == ChildQueued {
+		child, err = w.markChildDeliveryContract(ctx, child.ID, deliveryContractVersion)
+		if err != nil {
+			return child, err
+		}
+	}
 	if child.Status == ChildQueued {
 		if err := w.launch(ctx, child, false); err != nil && !errors.Is(err, ErrChildOwned) {
 			return child, err
 		}
 	}
 	return w.child(ctx, child.ID)
+}
+
+func (w *Work) markChildDeliveryContract(ctx context.Context, id string, version uint8) (Child, error) {
+	store, ok := w.Store.(versionedRecords)
+	if !ok {
+		return Child{}, errors.New("child delivery contract requires a versioned record store")
+	}
+	for range 8 {
+		doc, err := w.Store.Get(ctx, "children", id)
+		if err != nil {
+			return Child{}, err
+		}
+		var child Child
+		if err := json.Unmarshal(doc.Data, &child); err != nil {
+			return Child{}, err
+		}
+		if child.Status != ChildQueued || child.DeliveryContractVersion >= version {
+			return child, nil
+		}
+		child.DeliveryContractVersion = version
+		if err := store.CAS(ctx, "children", id, doc.Version, storedChild{Child: child}); errors.Is(err, records.ErrConflict) {
+			continue
+		} else if err != nil {
+			return Child{}, err
+		}
+		return child, nil
+	}
+	return Child{}, records.ErrConflict
 }
 func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 	w.mu.Lock()

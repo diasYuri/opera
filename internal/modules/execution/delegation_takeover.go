@@ -64,6 +64,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			Attempt:          node.Attempt,
 			Owner:            node.Owner,
 			State:            node.State,
+			DeliveryState:    node.DeliveryState,
 			ChildID:          node.ChildID,
 			Evidence:         node.Evidence,
 			Rejected:         node.Rejected,
@@ -78,6 +79,8 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 		plan.Nodes[index].ChildID = ""
 		plan.Nodes[index].Evidence = ""
 		plan.Nodes[index].Rejected = ""
+		plan.Nodes[index].DeliveryState = ""
+		plan.Nodes[index].DeliveryContractVersion = 0
 		plan.Revision++
 		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
 			continue

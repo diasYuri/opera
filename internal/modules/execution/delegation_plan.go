@@ -45,28 +45,31 @@ type DelegationPlan struct {
 }
 
 type DelegationNode struct {
-	ID               string                `json:"id"`
-	TaskID           string                `json:"task_id,omitempty"`
-	Objective        string                `json:"objective"`
-	Deliverable      string                `json:"deliverable"`
-	Owner            string                `json:"owner"` // "parent" or "child".
-	DependsOn        []string              `json:"depends_on,omitempty"`
-	ReadScope        []string              `json:"read_scope,omitempty"`
-	WriteScope       []string              `json:"write_scope,omitempty"`
-	State            string                `json:"state,omitempty"`
-	ChildID          string                `json:"child_id,omitempty"`
-	Attempt          uint64                `json:"attempt,omitempty"`
-	History          []DelegationAttempt   `json:"history,omitempty"`
-	Evidence         string                `json:"evidence,omitempty"`
-	Rejected         string                `json:"rejected,omitempty"`
-	SupersededBy     string                `json:"superseded_by,omitempty"`
-	ContextReadGrant *ContextReadRootGrant `json:"context_read_grant,omitempty"`
+	ID                      string                `json:"id"`
+	TaskID                  string                `json:"task_id,omitempty"`
+	Objective               string                `json:"objective"`
+	Deliverable             string                `json:"deliverable"`
+	Owner                   string                `json:"owner"` // "parent" or "child".
+	DependsOn               []string              `json:"depends_on,omitempty"`
+	ReadScope               []string              `json:"read_scope,omitempty"`
+	WriteScope              []string              `json:"write_scope,omitempty"`
+	State                   string                `json:"state,omitempty"`
+	DeliveryState           string                `json:"delivery_state,omitempty"`
+	DeliveryContractVersion uint8                 `json:"delivery_contract_version,omitempty"`
+	ChildID                 string                `json:"child_id,omitempty"`
+	Attempt                 uint64                `json:"attempt,omitempty"`
+	History                 []DelegationAttempt   `json:"history,omitempty"`
+	Evidence                string                `json:"evidence,omitempty"`
+	Rejected                string                `json:"rejected,omitempty"`
+	SupersededBy            string                `json:"superseded_by,omitempty"`
+	ContextReadGrant        *ContextReadRootGrant `json:"context_read_grant,omitempty"`
 }
 
 type DelegationAttempt struct {
 	Attempt          uint64 `json:"attempt"`
 	Owner            string `json:"owner"`
 	State            string `json:"state"`
+	DeliveryState    string `json:"delivery_state,omitempty"`
 	ChildID          string `json:"child_id,omitempty"`
 	Evidence         string `json:"evidence,omitempty"`
 	Rejected         string `json:"rejected,omitempty"`
@@ -198,6 +201,11 @@ func normalizeDelegationPlan(plan DelegationPlan, workspace string) (DelegationP
 		copyPlan.Nodes[i].ReadScope = normalizeScopes(workspace, plan.Nodes[i].ReadScope)
 		copyPlan.Nodes[i].WriteScope = normalizeScopes(workspace, plan.Nodes[i].WriteScope)
 		copyPlan.Nodes[i].State = "pending"
+		copyPlan.Nodes[i].DeliveryState = ""
+		copyPlan.Nodes[i].DeliveryContractVersion = 0
+		if copyPlan.Nodes[i].Owner == "child" {
+			copyPlan.Nodes[i].DeliveryContractVersion = 1
+		}
 		copyPlan.Nodes[i].ChildID = ""
 		copyPlan.Nodes[i].Attempt = 0
 		copyPlan.Nodes[i].Evidence = ""

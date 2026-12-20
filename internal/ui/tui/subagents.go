@@ -14,13 +14,16 @@ import (
 )
 
 type SubagentItem struct {
-	ID       string
-	Name     string
-	Owner    string
-	Status   string
-	Attempt  uint64
-	Archived bool
-	Elapsed  *time.Duration
+	ID             string
+	Name           string
+	Owner          string
+	Status         string
+	RunState       string
+	DeliveryState  string
+	ReviewDecision string
+	Attempt        uint64
+	Archived       bool
+	Elapsed        *time.Duration
 }
 
 type SubagentSnapshotReader interface {
@@ -251,6 +254,17 @@ func (m model) agentRows(rows int, header bool) string {
 			label = "Awaiting review"
 		case "blocked_approval":
 			label = "Awaiting approval"
+		}
+		if item.RunState != "" {
+			label = "Run " + activityPreview(item.RunState)
+		}
+		if item.DeliveryState != "" {
+			label += " · delivery " + activityPreview(item.DeliveryState)
+		}
+		if item.ReviewDecision != "" {
+			label += " · parent " + activityPreview(item.ReviewDecision)
+		} else if item.Status == "review" {
+			label += " · awaiting parent review"
 		}
 		if label == "" {
 			label = "unknown"

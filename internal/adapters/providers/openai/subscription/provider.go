@@ -155,7 +155,12 @@ type completedStream struct {
 // ErrStructuredRefusal marks a provider refusal event separately from an
 // ordinary text response. The provider's refusal text is intentionally not
 // copied into the error.
-var ErrStructuredRefusal = errors.New("ChatGPT provider returned a structured refusal")
+var ErrStructuredRefusal error = structuredRefusalError{}
+
+type structuredRefusalError struct{}
+
+func (structuredRefusalError) Error() string           { return "ChatGPT provider returned a structured refusal" }
+func (structuredRefusalError) StructuredRefusal() bool { return true }
 
 func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
 	if ctx == nil {
