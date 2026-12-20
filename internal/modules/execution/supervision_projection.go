@@ -315,6 +315,9 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 		if child.attempt > assignment.Attempt {
 			assignment.Attempt = child.attempt
 		}
+		if assignment.Attempt == 0 {
+			assignment.Attempt = 1
+		}
 	}
 	if hasCurrent {
 		assignment.CurrentNodeID = current.ID
@@ -354,6 +357,12 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 		assignment.CurrentOwner = current.Owner
 	}
 	if hasChild {
+		if child.attempt > assignment.Attempt {
+			assignment.Attempt = child.attempt
+		}
+		if assignment.Attempt == 0 {
+			assignment.Attempt = 1
+		}
 		assignment.RunID = child.ID
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)

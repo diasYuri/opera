@@ -19,6 +19,7 @@ const (
 	delegationRestricted
 	delegationBoardOnly
 	delegationPreTakeover
+	delegationPreRetry
 )
 const (
 	delegationPlanKind      = "delegation_plans"
@@ -27,7 +28,7 @@ const (
 )
 
 func (mode delegationAccess) planned() bool {
-	return mode == delegationPlanned || mode == delegationPreTakeover
+	return mode == delegationPlanned || mode == delegationPreTakeover || mode == delegationPreRetry
 }
 
 // DelegationPlan is one parent's versioned decision and work graph. The plan

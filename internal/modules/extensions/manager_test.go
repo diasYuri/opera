@@ -91,6 +91,7 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 
 	current, _ := makeManager()
 	preClose, preCloseRegistry := makeManager("subagent_close")
+	preRetry, _ := makeManager("subagent_retry", "subagent_close")
 	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close")
 	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close", execution.SessionContextReadToolName)
 	if _, _, ok := preCloseRegistry.Get("subagent_takeover"); !ok {
@@ -104,6 +105,9 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 	}
 	if got := current.PreCloseGeneration(); got != preClose.ToolGeneration() {
 		t.Fatalf("pre-close generation = %q, genuine pre-close composition = %q", got, preClose.ToolGeneration())
+	}
+	if got := current.PreRetryGeneration(); got != preRetry.ToolGeneration() {
+		t.Fatalf("pre-retry generation = %q, genuine pre-retry composition = %q", got, preRetry.ToolGeneration())
 	}
 	if got := current.PreTakeoverGeneration(); got != preTakeover.ToolGeneration() {
 		t.Fatalf("pre-takeover generation = %q, genuine pre-takeover composition = %q", got, preTakeover.ToolGeneration())

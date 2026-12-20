@@ -82,6 +82,20 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		if currentAttempt == ^uint64(0) {
 			return DelegationPlan{}, errors.New("delegation attempt limit reached")
 		}
+		candidateNode := node
+		candidateNode.Attempt = currentAttempt + 1
+		candidateNode.State = "pending"
+		candidateNode.DeliveryState = ""
+		candidateNode.ChildID = ""
+		candidateNode.Evidence = ""
+		candidateNode.Rejected = ""
+		candidateNode.CorrectionContext = correction
+		candidatePlan := plan
+		candidatePlan.Nodes = append([]DelegationNode(nil), plan.Nodes...)
+		candidatePlan.Nodes[index] = candidateNode
+		if _, err := delegationBrief(candidatePlan, candidateNode); err != nil {
+			return DelegationPlan{}, fmt.Errorf("validate corrected delegation brief: %w", err)
+		}
 		plan.Nodes[index].History = append(plan.Nodes[index].History, DelegationAttempt{
 			Attempt:           currentAttempt,
 			Owner:             node.Owner,
@@ -134,7 +148,7 @@ func (w *Work) validateRetryChild(ctx context.Context, parent string, node Deleg
 		}
 		return fmt.Errorf("load assignment child before retry: %w", err)
 	}
-	if child.ParentID != parent || child.attempt != node.Attempt {
+	if child.ID != node.ChildID || child.ParentID != parent {
 		return ErrDelegationPlanConflict
 	}
 	if child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {

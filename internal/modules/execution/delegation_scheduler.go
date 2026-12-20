@@ -71,6 +71,8 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 						current.Nodes[i].ChildID = child.ID
 						if child.attempt > current.Nodes[i].Attempt {
 							current.Nodes[i].Attempt = child.attempt
+						} else if current.Nodes[i].Attempt == 0 {
+							current.Nodes[i].Attempt = 1
 						}
 					}
 				}
@@ -96,12 +98,23 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 	if len(ids) == 0 {
 		return plan, nil
 	}
+	skipDispatch := make(map[string]bool, len(ids))
 	reserved, err := w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 		for _, id := range ids {
 			for i := range current.Nodes {
 				if current.Nodes[i].ID == id {
 					if current.Nodes[i].State != "" && current.Nodes[i].State != "pending" {
-						return ErrDelegationPlanConflict
+						expectedChildID := childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
+						if current.Nodes[i].ChildID != expectedChildID || current.Nodes[i].State != "queued" && current.Nodes[i].State != "running" && current.Nodes[i].State != "review" && current.Nodes[i].State != "accepted" {
+							return ErrDelegationPlanConflict
+						}
+						if current.Nodes[i].State != "queued" {
+							skipDispatch[id] = true
+						}
+						continue
+					}
+					if current.Nodes[i].Attempt == 0 {
+						current.Nodes[i].Attempt = 1
 					}
 					current.Nodes[i].State = "queued"
 					current.Nodes[i].ChildID = childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
@@ -114,6 +127,9 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 		return DelegationPlan{}, err
 	}
 	for _, id := range ids {
+		if skipDispatch[id] {
+			continue
+		}
 		node, ok := delegationNodeByID(reserved, id)
 		if !ok {
 			continue
@@ -133,12 +149,13 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 		}
 		reserved, err = w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
 			for i := range current.Nodes {
-				if current.Nodes[i].ID == id {
+				if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" && current.Nodes[i].ChildID == node.ChildID {
 					current.Nodes[i].ChildID = child.ID
 					if child.attempt > current.Nodes[i].Attempt {
 						current.Nodes[i].Attempt = child.attempt
+					} else if current.Nodes[i].Attempt == 0 {
+						current.Nodes[i].Attempt = 1
 					}
-					current.Nodes[i].State = "queued"
 				}
 			}
 			return nil
@@ -592,6 +609,9 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 		}
 		if child.attempt > node.Attempt {
 			node.Attempt = child.attempt
+			changed = true
+		} else if node.Attempt == 0 {
+			node.Attempt = 1
 			changed = true
 		}
 		if node.State != next {

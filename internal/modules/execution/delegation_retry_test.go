@@ -56,10 +56,93 @@ func TestRetryDelegationNodeRejectsOversizedCorrectionWithoutMutation(t *testing
 	}
 }
 
+func TestRetryDelegationNodeRejectsOverBudgetBriefWithoutMutation(t *testing.T) {
+	ctx := context.Background()
+	work, store, plan := takeoverFixture(t, "rejected", "completed", nil)
+	work.MaxConcurrent = 0
+	dependencyIDs := make([]string, 31)
+	for index := range dependencyIDs {
+		prefix := fmt.Sprintf("dependency-%02d-", index)
+		id := prefix + strings.Repeat("d", 80-len(prefix))
+		dependencyIDs[index] = id
+		evidenceLength := 379
+		if index == 0 {
+			evidenceLength = 391
+		}
+		plan.Nodes = append(plan.Nodes, DelegationNode{
+			ID: id, Objective: "Find evidence", Deliverable: "Evidence selected", Owner: "child",
+			State: "accepted", Evidence: strings.Repeat("e", evidenceLength),
+		})
+	}
+	target := plan.Nodes[0]
+	target.ID = strings.Repeat("r", 80)
+	target.Objective = strings.Repeat("o", 4096)
+	target.Deliverable = strings.Repeat("d", 4096)
+	target.DependsOn = dependencyIDs
+	target.ReadScope = sizedDelegationScopes("read")
+	target.WriteScope = sizedDelegationScopes("write")
+	plan.Nodes[0] = target
+	plan.Reason = "correct a rejected delivery without changing its assignment"
+	if err := ValidateDelegationPlan(plan, "/workspace"); err != nil {
+		t.Fatalf("over-budget candidate fixture is invalid: %v", err)
+	}
+	if _, err := delegationBrief(plan, target); err != nil {
+		t.Fatalf("original brief should fit the budget before correction: %v", err)
+	}
+	correction := strings.Repeat("c", maxDelegationCorrectionBytes)
+	candidate := target
+	candidate.CorrectionContext = correction
+	if _, err := delegationBrief(plan, candidate); err == nil {
+		t.Fatal("fixture correction did not exceed the complete brief budget")
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.RetryDelegationNode(ctx, "root", target.ID, plan.Revision, 1, correction); err == nil {
+		t.Fatal("over-budget correction was committed")
+	}
+	current, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil || current.Revision != plan.Revision || current.Nodes[0].Attempt != 1 || current.Nodes[0].State != "rejected" || current.Nodes[0].ChildID != target.ChildID || len(current.Nodes[0].History) != 0 {
+		t.Fatalf("over-budget correction mutated the rejected attempt: plan=%+v err=%v", current, err)
+	}
+}
+
+func sizedDelegationScopes(prefix string) []string {
+	scopes := make([]string, 4)
+	for index := range scopes {
+		start := fmt.Sprintf("%s-%d-", prefix, index)
+		scopes[index] = start + strings.Repeat("s", 500-len(start))
+	}
+	return scopes
+}
+
 func TestConcurrentRetryKeepsOneCurrentAttemptAndFencesLateReview(t *testing.T) {
 	ctx := context.Background()
-	work, store, _ := takeoverFixture(t, "rejected", "completed", nil)
-	work.MaxConcurrent = 0
+	work, store, plan := takeoverFixture(t, "rejected", "completed", nil)
+	work.MaxConcurrent = 1
+	correction := "Verify the parser fix with a regression test."
+	candidate := plan.Nodes[0]
+	candidate.Attempt = 2
+	candidate.State = "pending"
+	candidate.CorrectionContext = correction
+	candidate.ChildID = ""
+	candidate.Rejected = ""
+	brief, err := delegationBrief(DelegationPlan{Decision: "delegate", Nodes: []DelegationNode{candidate}}, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := childIDForAdmission("root", delegationAdmissionKey("repair", 2))
+	activeChild := Child{
+		ID: childID, ParentID: "root", Name: candidate.Objective, TaskID: candidate.TaskID, Status: ChildRunning,
+		DeliveryState: "in_progress", attempt: 1, owner: "active-child-owner",
+		Request: ChildRequest{ParentID: "root", Name: candidate.Objective, Prompt: brief},
+	}
+	if err := store.Put(ctx, "children", childID, storedChild{Child: activeChild}); err != nil {
+		t.Fatal(err)
+	}
+	work.Service.activeMu.Lock()
+	work.Service.active = map[string]activeOperation{"root": {ctx: ctx}}
+	work.Service.activeMu.Unlock()
 	const callers = 12
 	results := make(chan DelegationPlan, callers)
 	errorsFound := make(chan error, callers)
@@ -68,7 +151,7 @@ func TestConcurrentRetryKeepsOneCurrentAttemptAndFencesLateReview(t *testing.T) 
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			plan, err := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, "Verify the parser fix with a regression test.")
+			plan, err := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, correction)
 			if err != nil {
 				errorsFound <- err
 				return
@@ -85,7 +168,7 @@ func TestConcurrentRetryKeepsOneCurrentAttemptAndFencesLateReview(t *testing.T) 
 	count := 0
 	for plan := range results {
 		count++
-		if plan.Revision != 5 || plan.Nodes[0].Attempt != 2 || len(plan.Nodes[0].History) != 1 {
+		if plan.Revision != 5 || plan.Nodes[0].Attempt != 2 || len(plan.Nodes[0].History) != 1 || plan.Nodes[0].State != "running" || plan.Nodes[0].ChildID != childID {
 			t.Errorf("concurrent retry did not return the single attempt: %+v", plan)
 		}
 	}
@@ -105,7 +188,7 @@ func TestConcurrentRetryKeepsOneCurrentAttemptAndFencesLateReview(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Nodes[0].State != "pending" || current.Nodes[0].Attempt != 2 || current.Nodes[0].ChildID != "" || current.Nodes[0].History[0].ChildID != prior.ID {
+	if current.Nodes[0].State != "running" || current.Nodes[0].Attempt != 2 || current.Nodes[0].ChildID != childID || current.Nodes[0].History[0].ChildID != prior.ID {
 		t.Fatalf("late prior result replaced or rewrote the current attempt: %+v", current.Nodes[0])
 	}
 	if _, err := work.ReviewDelegationNode(ctx, "root", "repair", "accept", "stale evidence", 1); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("current attempt %d", 2)) {
