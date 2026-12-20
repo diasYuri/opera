@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -32,6 +33,13 @@ func TestDelegationReviewRequiresEvidenceAndBindsAcceptance(t *testing.T) {
 	}
 	if node, _ := delegationNodeByID(plan, "parent-check"); node.State != "accepted" || node.Evidence == "" {
 		t.Fatalf("review did not bind evidence to acceptance: %+v", node)
+	}
+	repeated, err := work.ReviewDelegationNode(context.Background(), "root", "parent-check", "accept", "Added test TestPlanReleasesDependent", 0)
+	if err != nil || repeated.Nodes[0].Evidence != "Added test TestPlanReleasesDependent" {
+		t.Fatalf("repeating the same accepted review was not idempotent: plan=%+v err=%v", repeated, err)
+	}
+	if _, err := work.ReviewDelegationNode(context.Background(), "root", "parent-check", "accept", "different evidence", 0); err == nil {
+		t.Fatal("a conflicting final review was accepted")
 	}
 }
 
@@ -189,6 +197,12 @@ func TestReviewRejectsEvidenceFromPriorAttempt(t *testing.T) {
 	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.Put(ctx, delegationPlanKind, "another-root", DelegationPlan{
+		ParentID: "another-root", Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "other", TaskID: "other-task", Owner: "child", State: "review", ChildID: "other-run", Attempt: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := work.ReviewDelegationNode(ctx, "root", "a", "accept", "old evidence", 1); err == nil {
 		t.Fatal("stale review accepted")
 	}
@@ -200,6 +214,38 @@ func TestReviewRejectsEvidenceFromPriorAttempt(t *testing.T) {
 	}
 	if err := work.checkTaskReview(ctx, "root", "task"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestArchivedReviewIsIdempotentAndStaleDecisionNamesCurrentAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old", TaskID: "task", Owner: "child", State: "rejected", ChildID: "old-run", Attempt: 1, Rejected: "missing check", SupersededBy: "current"}},
+		Nodes:           []DelegationNode{{ID: "current", TaskID: "task", Owner: "child", State: "review", ChildID: "current-run", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+
+	repeated, err := work.ReviewDelegationNode(ctx, "root", "old", "reject", "missing check", 1)
+	if err != nil {
+		t.Fatalf("repeating the archived rejection failed: %v", err)
+	}
+	if len(repeated.RejectedHistory) != 1 || repeated.RejectedHistory[0].ID != "old" || repeated.RejectedHistory[0].SupersededBy != "current" || repeated.Nodes[0].ID != "current" {
+		t.Fatalf("idempotent review did not return history and current attempt: %+v", repeated)
+	}
+
+	_, err = work.ReviewDelegationNode(ctx, "root", "old", "accept", "stale acceptance", 1)
+	if err == nil || !strings.Contains(err.Error(), "archived") || !strings.Contains(err.Error(), "current") || !strings.Contains(err.Error(), "attempt 1") {
+		t.Fatalf("stale archived review error = %v, want archive and current-attempt guidance", err)
+	}
+
+	_, err = work.ReviewDelegationNode(ctx, "another-root", "old", "reject", "missing check", 1)
+	if err == nil || strings.Contains(err.Error(), "current") || strings.Contains(err.Error(), "root") {
+		t.Fatalf("foreign tree review leaked archive information: %v", err)
 	}
 }
 

@@ -125,6 +125,13 @@ func TestWorkerChildrenApprovalRecoveryAndTaskIdentity(t *testing.T) {
 	if err != nil || len(children) != 2 {
 		t.Fatalf("%v %v", children, err)
 	}
+	approvalBelongsToChild := false
+	for _, child := range children {
+		approvalBelongsToChild = approvalBelongsToChild || child.ID == result.Approval.Agent
+	}
+	if !approvalBelongsToChild {
+		t.Fatalf("pending approval agent = %q, want one of the child runs %q and %q", result.Approval.Agent, children[0].ID, children[1].ID)
+	}
 	ids := []string{children[0].ID, children[1].ID}
 	closeRuntime(t, r)
 	r = workerRuntime(t, cfg)

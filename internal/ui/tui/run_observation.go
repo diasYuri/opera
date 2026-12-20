@@ -275,13 +275,14 @@ func (m *model) receiveRunEvent(event *app.Event) tea.Cmd {
 			m.run.lastSequence = event.Sequence
 		}
 	}
+	refreshSnapshot := m.isUnreconciledToolCompletion(event)
 	m.openUserQuestion(event)
 	m.updateConversationEvent(event)
 	commands := []tea.Cmd{next}
-	if event.RunID == id && m.isTaskToolCompletion(event) {
+	if refreshSnapshot && event.RunID == id && m.isTaskToolCompletion(event) {
 		commands = append(commands, m.loadTaskSnapshot(id))
 	}
-	if event.RunID == id && m.isSubagentToolCompletion(event) {
+	if refreshSnapshot && event.RunID == id && m.isSubagentToolCompletion(event) {
 		commands = append(commands, m.refreshSubagents(id))
 	}
 	return tea.Batch(commands...)

@@ -30,6 +30,14 @@ rejeitada, preservando a task e os demais nós comprometidos. Pode assumir a
 correção ou delegá-la. O plano arquiva a tentativa e o motivo da rejeição,
 reserva o ID antigo e exclui a entrega rejeitada da síntese final.
 
+Repetir a mesma decisão para a mesma tentativa e evidência retorna o plano atual
+sem gravar uma nova decisão. Uma referência arquivada permanece consultável e,
+quando substituída, aponta para o nó vigente e sua tentativa; uma decisão nova
+contra essa referência informa o histórico e a ação de revisão vigente. A
+projeção de supervisão mantém o estado do run separado do estado da entrega:
+um run concluído pode aguardar revisão, ser aceito ou permanecer como entrega
+rejeitada arquivada.
+
 ### Limites e autorização
 
 - Até 32 nós por plano e 64 filhos por pai; `agents.max_concurrent` começa em 4

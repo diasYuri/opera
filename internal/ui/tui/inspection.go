@@ -104,19 +104,25 @@ func (m *model) showReport(title, text string) {
 			}
 		}
 	}
-	running, completed := 0, 0
+	running, completed, archived := 0, 0, 0
 	for _, row := range rows {
 		var entry struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			Status      string `json:"status"`
-			Description string `json:"description"`
-			NodeID      string `json:"node_id"`
-			RunID       string `json:"run_id"`
-			Reason      string `json:"reason"`
-			NextAction  string `json:"next_action"`
-			Attempt     uint64 `json:"attempt"`
-			Evidence    struct {
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			Status         string `json:"status"`
+			State          string `json:"state"`
+			Description    string `json:"description"`
+			NodeID         string `json:"node_id"`
+			RunID          string `json:"run_id"`
+			RunState       string `json:"run_state"`
+			DeliveryState  string `json:"delivery_state"`
+			Archived       bool   `json:"archived"`
+			CurrentNodeID  string `json:"current_node_id"`
+			CurrentAttempt uint64 `json:"current_attempt"`
+			Reason         string `json:"reason"`
+			NextAction     string `json:"next_action"`
+			Attempt        uint64 `json:"attempt"`
+			Evidence       struct {
 				Available bool `json:"available"`
 			} `json:"evidence"`
 		}
@@ -136,25 +142,51 @@ func (m *model) showReport(title, text string) {
 		if label == "" {
 			label = "Assignment"
 		}
-		switch entry.Status {
-		case "queued", "running", "in_progress", "pending", "review", "blocked", "blocked_approval", "interrupted":
-			running++
-		case "completed", "accepted":
-			completed++
+		status := entry.Status
+		if status == "" {
+			status = entry.State
 		}
-		if entry.Status != "" {
-			label += " · " + entry.Status
+		if entry.Archived {
+			archived++
+		} else {
+			switch status {
+			case "queued", "running", "in_progress", "pending", "review", "blocked", "blocked_approval", "interrupted":
+				running++
+			case "completed", "accepted":
+				completed++
+			}
+		}
+		if status != "" {
+			label += " · " + status
 		}
 		detail := entry.Reason
-		if entry.Attempt > 0 {
+		if entry.Archived {
+			detail = ""
+		}
+		if entry.RunState != "" {
+			detail = "run " + entry.RunState
+		}
+		if entry.DeliveryState != "" {
+			detail += " · delivery " + entry.DeliveryState
+		}
+		if entry.Archived {
+			label += " · archived"
+		}
+		if entry.CurrentNodeID != "" {
+			detail += " · current " + entry.CurrentNodeID
+			if entry.CurrentAttempt > 0 {
+				detail += fmt.Sprintf(" #%d", entry.CurrentAttempt)
+			}
+		}
+		if entry.Attempt > 0 && !entry.Archived {
 			detail += fmt.Sprintf(" · attempt %d", entry.Attempt)
 		}
-		if entry.Evidence.Available {
+		if entry.Evidence.Available && !entry.Archived {
 			detail += " · evidence available"
-		} else if entry.NodeID != "" || entry.RunID != "" {
+		} else if !entry.Archived && (entry.NodeID != "" || entry.RunID != "") {
 			detail += " · evidence unavailable"
 		}
-		if entry.NextAction != "" {
+		if entry.NextAction != "" && !entry.Archived {
 			detail += " · next: " + entry.NextAction
 		}
 		items = append(items, inspectionChoice{label, detail, string(row)})
@@ -165,7 +197,7 @@ func (m *model) showReport(title, text string) {
 	}
 	switch title {
 	case "agents":
-		title += fmt.Sprintf(" · %d open · %d accepted", running, completed)
+		title += fmt.Sprintf(" · %d open · %d accepted · %d archived", running, completed, archived)
 	case "tasks":
 		title += fmt.Sprintf(" · %d running · %d completed", running, completed)
 	}
