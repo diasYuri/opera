@@ -36,7 +36,10 @@ altera dependências. Só o aceite explícito da tentativa do pai libera trabalh
 dependente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloqueiam a
 transferência até reconciliação explícita. O histórico guarda a revisão de
 origem do pedido; uma repetição com outra revisão é rejeitada e a repetição
-original continua idempotente depois que o pai aceita a tentativa. Quando o pai precisa alterar escopo
+original continua idempotente depois que o pai aceita a tentativa. Registros
+anteriores a esse campo inferem a repetição apenas nas revisões adjacentes que
+identificam a transferência ainda em execução ou o aceite posterior; revisões
+fora desse intervalo são rejeitadas por ambiguidade. Quando o pai precisa alterar escopo
 ou delegar uma nova execução, pode revisar o plano com um novo ID por entrega
 rejeitada, preservando a task e os demais nós comprometidos. Nesse caso, o
 plano arquiva a atribuição anterior em `RejectedHistory`, reserva o ID antigo
