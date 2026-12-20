@@ -106,6 +106,21 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 		if err != nil {
 			return nil, err
 		}
+	case "delegation-events":
+		if filter.Tool != "" {
+			return nil, errors.New("delegation event inspection does not support a tool filter")
+		}
+		rows := make([]DelegationLifecycleEvent, 0, len(view.DelegationEvents))
+		for _, event := range view.DelegationEvents {
+			if event.Sequence <= filter.After || filter.Type != "" && event.Type != filter.Type || filter.ID != "" && event.PlanID != filter.ID && event.NodeID != filter.ID && event.RunID != filter.ID && event.ReplacementNodeID != filter.ID {
+				continue
+			}
+			rows = append(rows, event)
+			if len(rows) == filter.Limit {
+				break
+			}
+		}
+		value = rows
 	case "output":
 		if filter.ID == "" {
 			return nil, errors.New("output inspection requires --operation-id <tool-call-id>")

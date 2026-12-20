@@ -148,6 +148,8 @@ Event cursors are sequences; operation/decision cursors are offsets.
 `sessions supervision <run-id>` exposes state, reason codes, attempt numbers,
 evidence availability and the next action without child prompts, private messages
 or process ownership data.
+`sessions delegation-events <run-id>` returns the sanitized local delegation
+lifecycle trail and does not start providers or child runs.
 
 `--response-format text|json_object` or `--response-schema <path>` controls generated
 model content. JSONL still transports event envelopes independently. Invalid schema,

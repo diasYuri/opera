@@ -100,6 +100,16 @@ diagnostics are suppressed as soon as their progress mark no longer matches
 current state. A parent can continue useful sibling and unrelated work while
 acting on the diagnostic.
 
+`sessions delegation-events <run-id>` returns the local lifecycle trail without
+starting a provider or child run. Events correlate the plan ID and revision,
+assignment ID, logical attempt and run ID, and expose only a type and allowlisted
+code with sequence metadata. `sessions export <run-id>` includes the same event
+projection. The trail records plan decisions, admission, delivery, review,
+waits, blocks, retries, transfers, close, recovery and no-progress observations;
+it excludes objectives, prompts, child messages, review text, credentials and
+process ownership data. Older plans derive events from their persisted attempts
+and decisions.
+
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`
 covers the directory and its descendants. File patterns such as

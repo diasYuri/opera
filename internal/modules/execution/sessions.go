@@ -102,19 +102,20 @@ func (s *Service) Sessions(ctx context.Context, offset, limit int) ([]SessionEnt
 }
 
 type Inspection struct {
-	Decisions       []policy.AuditEvent     `json:"decisions"`
-	Usage           accounting.Summary      `json:"usage"`
-	ArchivedOutputs []records.Document      `json:"archived_outputs"`
-	Controls        []records.Document      `json:"controls"`
-	Boundaries      []records.Document      `json:"boundaries"`
-	SchemaVersion   int                     `json:"schema_version"`
-	Metadata        Metadata                `json:"metadata"`
-	Snapshot        agent.Snapshot          `json:"checkpoint"`
-	Events          []agent.EventEnvelope   `json:"events"`
-	Operations      []agent.OperationRecord `json:"operations"`
-	Tasks           any                     `json:"tasks"`
-	Children        []Child                 `json:"children"`
-	Supervision     SupervisionSnapshot     `json:"supervision"`
+	Decisions        []policy.AuditEvent        `json:"decisions"`
+	Usage            accounting.Summary         `json:"usage"`
+	ArchivedOutputs  []records.Document         `json:"archived_outputs"`
+	Controls         []records.Document         `json:"controls"`
+	Boundaries       []records.Document         `json:"boundaries"`
+	SchemaVersion    int                        `json:"schema_version"`
+	Metadata         Metadata                   `json:"metadata"`
+	Snapshot         agent.Snapshot             `json:"checkpoint"`
+	Events           []agent.EventEnvelope      `json:"events"`
+	Operations       []agent.OperationRecord    `json:"operations"`
+	Tasks            any                        `json:"tasks"`
+	Children         []Child                    `json:"children"`
+	Supervision      SupervisionSnapshot        `json:"supervision"`
+	DelegationEvents []DelegationLifecycleEvent `json:"delegation_events,omitempty"`
 }
 
 func (s *Service) workspaceMetadata(ctx context.Context, id string) (Metadata, error) {
@@ -241,6 +242,10 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 			out.Children[i] = safeInspectedChild(out.Children[i])
 		}
 		out.Supervision, err = s.Work.Supervision(ctx, id)
+		if err != nil {
+			return out, err
+		}
+		out.DelegationEvents, err = s.Work.DelegationEvents(ctx, id)
 		if err != nil {
 			return out, err
 		}

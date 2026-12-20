@@ -36,6 +36,10 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 		if err := json.Unmarshal(doc.Data, &plan); err != nil {
 			return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
 		}
+		if len(plan.LifecycleEvents) == 0 && plan.Revision > 0 {
+			plan.LifecycleEvents = deriveDelegationLifecycleEvents(plan)
+		}
+		before := cloneDelegationPlanForEvents(plan)
 		if plan.ParentID != parent {
 			return DelegationPlan{}, errors.New("delegation plan does not belong to this parent")
 		}
@@ -79,6 +83,7 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 		plan.Nodes[index].AbandonReason = reason
 		plan.Nodes[index].AbandonRevision = revision
 		plan.Revision++
+		appendDelegationPlanDelta(before, &plan)
 		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {

@@ -60,7 +60,7 @@ func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) 
 			}
 		}
 		value, err = runtime.Service.Sessions(ctx, offset, limit)
-	case "events", "operations", "decisions", "output", "supervision", "plan":
+	case "events", "operations", "decisions", "output", "supervision", "plan", "delegation-events":
 		if len(args) != 2 {
 			return a.fail(2, errors.New("record inspection requires a run ID"), jsonl)
 		}
@@ -98,7 +98,7 @@ func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) 
 		value = map[string]string{"run_id": id}
 		err = e
 	default:
-		return a.fail(2, errors.New("usage: opera sessions list|inspect|export|branch"), jsonl)
+		return a.fail(2, errors.New("usage: opera sessions list|events|operations|decisions|output|supervision|delegation-events|inspect|export|branch"), jsonl)
 	}
 	closeErr := closeRuntime()
 	if joined := errors.Join(err, closeErr); joined != nil {

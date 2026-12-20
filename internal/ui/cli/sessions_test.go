@@ -96,7 +96,7 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 		ParentID: runID, RootID: runID, Workspace: resolved.Paths.Workspace, Revision: 5, Decision: "delegate",
 		Nodes: []execution.DelegationNode{{
 			ID: "repair", Owner: "parent", State: "running", Attempt: 2,
-			History: []execution.DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: childID}},
+			History: []execution.DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: childID, TakeoverRevision: 4}},
 		}, {ID: "retryable", Owner: "child", State: "rejected", Attempt: 1, Rejected: "missing regression check"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -122,6 +122,23 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 		if !strings.Contains(f.out.String(), want) {
 			t.Fatalf("sessions supervision omitted %s: %s", want, f.out.String())
 		}
+	}
+	f.out.Reset()
+	f.err.Reset()
+	providerCallsBeforeInspection := providerCalls.Load()
+	if code := f.app.Run([]string{"sessions", "delegation-events", runID, "--format=jsonl"}); code != 0 {
+		t.Fatalf("sessions delegation-events returned %d: %s", code, f.err.String())
+	}
+	if providerCalls.Load() != providerCallsBeforeInspection {
+		t.Fatal("delegation event inspection invoked the provider")
+	}
+	for _, want := range []string{`"type":"sessions.delegation-events"`, `"plan_id":"` + runID + `"`, `"node_id":"repair"`, `"run_id":"` + childID + `"`, `"type":"assignment_transferred"`} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Fatalf("delegation event export omitted %s: %s", want, f.out.String())
+		}
+	}
+	if strings.Contains(f.out.String(), "missing regression check") {
+		t.Fatalf("delegation event export exposed review text: %s", f.out.String())
 	}
 }
 
