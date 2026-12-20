@@ -336,6 +336,20 @@ func TestTakeoverBlocksPendingAndUncertainEffects(t *testing.T) {
 
 func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	ctx := context.Background()
+	t.Run("required assignment", func(t *testing.T) {
+		work, store, plan := takeoverFixture(t, "blocked", "failed", nil)
+		plan.Nodes[0].Owner = "parent"
+		if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := work.CloseDelegationNode(ctx, "root", "repair", 4, 1, "No longer needed"); err == nil || !strings.Contains(err.Error(), "optional") {
+			t.Fatalf("required assignment close error = %v", err)
+		}
+		current, err := work.GetDelegationPlan(ctx, "root")
+		if err != nil || current.Revision != 4 || current.Nodes[0].State != "blocked" {
+			t.Fatalf("required assignment changed after close attempt: %+v err=%v", current, err)
+		}
+	})
 	t.Run("restricted parent", func(t *testing.T) {
 		work, _, _ := takeoverFixture(t, "blocked", "failed", nil)
 		work.Service.Guard = &Guard{}
@@ -345,7 +359,11 @@ func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 		}
 	})
 	t.Run("running child", func(t *testing.T) {
-		work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+		work, store, plan := takeoverFixture(t, "blocked", "failed", nil)
+		plan.Nodes[0].Optional = true
+		if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+			t.Fatal(err)
+		}
 		child := Child{ID: "child-repair", ParentID: "root", Status: ChildRunning, attempt: 1, Outcome: Result{ID: "child-repair", State: "running"}}
 		if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
 			t.Fatal(err)
@@ -368,7 +386,11 @@ func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 		{name: "uncertain effect", state: "in_doubt"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			work, store, _ := takeoverFixture(t, "blocked", test.state, test.operations)
+			work, store, plan := takeoverFixture(t, "blocked", test.state, test.operations)
+			plan.Nodes[0].Optional = true
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
 			if test.name == "pending approval" {
 				child := Child{ID: "child-repair", ParentID: "root", Status: ChildWaitingApproval, attempt: 1, Outcome: Result{ID: "child-repair", State: "awaiting_approval", ExitCode: 3}}
 				if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {

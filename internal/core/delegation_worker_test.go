@@ -2182,7 +2182,7 @@ func (p *closeOptionalScriptProvider) Stream(ctx context.Context, request provid
 	p.mu.Unlock()
 	switch turn {
 	case 0:
-		return fakeEvents(ctx, request, toolCall("plan-optional", "subagent_plan", `{"decision":"delegate","reason":"keep optional and dependent work explicit","nodes":[{"id":"optional","objective":"Inspect optional context","deliverable":"An optional finding","owner":"parent"},{"id":"dependent","objective":"Use the optional finding","deliverable":"A dependent finding","owner":"child","depends_on":["optional"],"read_scope":["docs"]}]}`))
+		return fakeEvents(ctx, request, toolCall("plan-optional", "subagent_plan", `{"decision":"delegate","reason":"keep optional and dependent work explicit","nodes":[{"id":"optional","objective":"Inspect optional context","deliverable":"An optional finding","owner":"parent","optional":true},{"id":"dependent","objective":"Use the optional finding","deliverable":"A dependent finding","owner":"child","optional":true,"depends_on":["optional"],"read_scope":["docs"]}]}`))
 	case 1:
 		return fakeEvents(ctx, request, toolCall("close-optional", "subagent_close", `{"node_id":"optional","revision":1,"attempt":0,"reason":"The optional finding is no longer needed."}`))
 	case 2:
@@ -2289,7 +2289,7 @@ func (p *closeRunningChildScriptProvider) Stream(ctx context.Context, request pr
 	p.mu.Unlock()
 	switch turn {
 	case 0:
-		return fakeEvents(ctx, request, toolCall("plan-running-child", "subagent_plan", `{"decision":"delegate","reason":"close optional child work only after it drains","nodes":[{"id":"optional-child","objective":"Inspect optional context","deliverable":"An optional finding","owner":"child","read_scope":["docs"]}]}`))
+		return fakeEvents(ctx, request, toolCall("plan-running-child", "subagent_plan", `{"decision":"delegate","reason":"close optional child work only after it drains","nodes":[{"id":"optional-child","objective":"Inspect optional context","deliverable":"An optional finding","owner":"child","optional":true,"read_scope":["docs"]}]}`))
 	case 1:
 		var plan execmod.DelegationPlan
 		if err := json.Unmarshal([]byte(toolResultText(request, "subagent_plan")), &plan); err != nil {

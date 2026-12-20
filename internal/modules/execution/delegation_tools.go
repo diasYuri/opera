@@ -10,7 +10,7 @@ import (
 )
 
 func (w *Work) registerDelegationTools(registry *tools.Registry) error {
-	planSchema := json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`)
+	planSchema := json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"optional":{"type":"boolean","default":false},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`)
 	if err := registry.Add(tools.ToolDescriptor{
 		Name: "subagent_plan", Description: "Record a local decision or a complete, validated graph of independently deliverable assignments. Only conflict-free nodes are scheduled.", InputSchema: planSchema,
 	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
@@ -24,6 +24,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 			Objective   string   `json:"objective"`
 			Deliverable string   `json:"deliverable"`
 			Owner       string   `json:"owner"`
+			Optional    bool     `json:"optional,omitempty"`
 			DependsOn   []string `json:"depends_on,omitempty"`
 			ReadScope   []string `json:"read_scope,omitempty"`
 			WriteScope  []string `json:"write_scope,omitempty"`
@@ -44,6 +45,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 				Objective:   n.Objective,
 				Deliverable: n.Deliverable,
 				Owner:       n.Owner,
+				Optional:    n.Optional,
 				DependsOn:   n.DependsOn,
 				ReadScope:   n.ReadScope,
 				WriteScope:  n.WriteScope,

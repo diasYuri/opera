@@ -30,6 +30,8 @@ type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
 	PreDelegationView func(context.Context, string, string) bool
 	PreTakeoverView   func(context.Context, string, string) bool
+	PreRetryView      func(context.Context, string, string) bool
+	PreCloseView      func(context.Context, string, string) bool
 	LegacyContextView func(context.Context, string, string) bool
 	IsChildRun        func(context.Context, string) bool
 	Host              *extensionhost.Host
@@ -313,6 +315,12 @@ func (m *Manager) PreCloseGeneration() string {
 	return m.preCloseLocked(m.Registry.List())
 }
 
+func (m *Manager) PreRetryGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preRetryLocked(m.Registry.List())
+}
+
 func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	if m.PreTakeoverView == nil {
 		return ""
@@ -329,6 +337,16 @@ func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == "subagent_close"
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
+func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == "subagent_retry" || tool.Name == "subagent_close"
 	})
 	if len(previous) == len(descriptors) {
 		return ""
@@ -575,11 +593,15 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	generation := m.toolGenerationLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
 	preTakeover := m.preTakeoverLocked(descriptors)
+	preRetry := m.preRetryLocked(descriptors)
+	preClose := m.preCloseLocked(descriptors)
 	preDelegation := m.preDelegationLocked(descriptors)
 	legacy := m.legacyToolGenerationLocked(descriptors)
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
 	preTakeoverView := m.PreTakeoverView
+	preRetryView := m.PreRetryView
+	preCloseView := m.PreCloseView
 	preDelegationView := m.PreDelegationView
 	m.mu.Unlock()
 
@@ -588,6 +610,10 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 			generation = preContextRead
 		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {
 			generation = preTakeover
+		} else if preRetry != "" && preRetryView != nil && preRetryView(ctx, identity.RunID, preRetry) {
+			generation = preRetry
+		} else if preClose != "" && preCloseView != nil && preCloseView(ctx, identity.RunID, preClose) {
+			generation = preClose
 		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
 			generation = preDelegation
 		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {

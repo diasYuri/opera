@@ -73,8 +73,10 @@ projeção de supervisão mantém o estado do run separado do estado da entrega:
 um run concluído pode aguardar revisão, ser aceito ou permanecer como entrega
 rejeitada arquivada.
 
-O pai pode encerrar uma atribuição ainda não aceita com `subagent_close`,
-registrando seu ID como autor, motivo obrigatório e revisão de origem. A mesma
+O pai pode encerrar uma atribuição ainda não aceita apenas quando o nó foi
+declarado com `optional: true`; o valor ausente é `false`, inclusive em planos
+persistidos antes desse campo. `subagent_close` registra o ID do pai como autor,
+motivo obrigatório e revisão de origem. A mesma
 revisão, tentativa e motivo repetem a decisão sem mutação; outro pedido contra a
 atribuição encerrada é rejeitado. O estado `abandoned` não é aceite e não cancela
 o run filho. Atribuições dependentes continuam bloqueadas até uma revisão do

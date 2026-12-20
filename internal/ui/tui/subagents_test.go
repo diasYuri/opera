@@ -42,7 +42,7 @@ func TestSupervisionRendersBelowComposer(t *testing.T) {
 func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	m.width, m.height = 80, 24
+	m.width, m.height = 80, 32
 	m.composer.editor.SetValue("/agents")
 	m.composer.editor.Focus()
 	report := execution.SupervisionSnapshot{
@@ -55,6 +55,10 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 			},
 			{
 				NodeID: "dependent", AssignmentOwner: "child", State: "blocked_dependency", DeliveryState: "blocked",
+				Reason: "required_dependency_abandoned", NextAction: "revise_or_close_assignment",
+			},
+			{
+				NodeID: "dependent-chain", AssignmentOwner: "child", State: "blocked_dependency", DeliveryState: "blocked",
 				Reason: "required_dependency_abandoned", NextAction: "revise_or_close_assignment",
 			},
 			{
@@ -94,7 +98,7 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
 	}
 	view := ansi.Strip(m.View().Content)
-	for _, want := range []string{"optional · abandoned", "abandoned by root-run", "No longer needed", "dependent · blocked_dependency", "required dependency abandoned", "old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review", "retry-ready · rejected"} {
+	for _, want := range []string{"optional · abandoned", "abandoned by root-run", "No longer needed", "dependent · blocked_dependency", "dependent-chain · blocked_dependency", "required dependency abandoned", "old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review", "retry-ready · rejected"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
 		}

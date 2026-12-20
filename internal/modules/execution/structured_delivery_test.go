@@ -107,6 +107,38 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 	}
 }
 
+func TestAbandonedAssignmentKeepsCloseActionBesideInvalidDelivery(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := Child{
+		ID: "abandoned-child", ParentID: "root", Status: ChildCompleted, DeliveryContractVersion: 1,
+		Outcome: Result{ID: "abandoned-child", State: "completed", StructuredOutput: json.RawMessage(`{"status":"ready_for_review","summary":"No evidence","findings":[],"evidence":[]}`)},
+		attempt: 1,
+	}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "root", Revision: 2, Decision: "delegate",
+		Nodes: []DelegationNode{{
+			ID: "optional", Owner: "child", Optional: true, State: "abandoned", ChildID: child.ID,
+			Attempt: 1, DeliveryContractVersion: 1, AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 1,
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment := view.Assignments[0]
+	if assignment.State != "abandoned" || assignment.DeliveryState != "invalid" || assignment.Reason != "assignment_abandoned" || assignment.NextAction != "inspect_abandonment" || assignment.AbandonReason != "No longer needed" {
+		t.Fatalf("abandonment action was overwritten by delivery classification: %+v", assignment)
+	}
+}
+
 func TestSupervisionKeepsLegacyCompletedDeliveryReviewable(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()

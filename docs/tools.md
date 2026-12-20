@@ -54,9 +54,10 @@ the same `task_id` and updated dependencies. Keep other committed nodes intact.
 The parent can take over by setting `owner` to `parent`. Prior results remain
 available for inspection in the session. Use `subagent_list` to inspect the current attempt before reviewing a recovered run.
 
-The parent can abandon an unaccepted optional assignment with `subagent_close`,
-providing its current `node_id`, plan `revision`, `attempt` and a non-empty
-`reason`. The decision records the parent and reason, is idempotent for that
+The parent can abandon an unaccepted assignment only when its plan node was
+declared with `optional: true` (`optional` defaults to `false`). Use
+`subagent_close` with its current `node_id`, plan `revision`, `attempt` and a
+non-empty `reason`. The decision records the parent and reason, is idempotent for that
 revision and attempt, and appears as `abandoned` in supervision. It neither
 accepts the assignment nor cancels a child run. Active children must settle and
 pending or uncertain effects must be reconciled before the assignment closes.
