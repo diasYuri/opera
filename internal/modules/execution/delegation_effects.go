@@ -9,11 +9,24 @@ import (
 )
 
 type effectWaiter struct {
+	runID   string
 	paths   []string
 	write   bool
 	ready   chan struct{}
 	granted bool
 	active  bool
+}
+
+func (w *Work) EffectWaiterCount(runID string) int {
+	w.effectMu.Lock()
+	defer w.effectMu.Unlock()
+	count := 0
+	for _, waiter := range w.waitingEffects {
+		if waiter.runID == runID {
+			count++
+		}
+	}
+	return count
 }
 
 func (w *Work) acquireGuardedEffect(ctx context.Context, workspace string, request tools.ToolRequest) (func(), error) {
@@ -23,7 +36,7 @@ func (w *Work) acquireGuardedEffect(ctx context.Context, workspace string, reque
 	if !isWorkspaceScopeTool(request.Name) && !IsWorkspaceMutation(request.Name) {
 		return func() {}, nil
 	}
-	paths, recognized, err := scopedPaths(request.Name, request.Arguments)
+	paths, recognized, err := scopedPaths(workspace, request.Name, request.Arguments)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +51,7 @@ func (w *Work) acquireGuardedEffect(ctx context.Context, workspace string, reque
 		}
 		canonical = append(canonical, relative)
 	}
-	return w.acquireEffect(ctx, canonical, IsWorkspaceMutation(request.Name))
+	return w.acquireEffect(ctx, request.RunID, canonical, IsWorkspaceMutation(request.Name))
 }
 
 func isWorkspaceControlTool(name string) bool {
@@ -46,11 +59,11 @@ func isWorkspaceControlTool(name string) bool {
 		strings.HasPrefix(name, "memory.") || strings.HasPrefix(name, "skill_") || name == "user_question"
 }
 
-func (w *Work) acquireEffect(ctx context.Context, paths []string, write bool) (func(), error) {
+func (w *Work) acquireEffect(ctx context.Context, runID string, paths []string, write bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waiter := &effectWaiter{paths: append([]string(nil), paths...), write: write, ready: make(chan struct{})}
+	waiter := &effectWaiter{runID: runID, paths: append([]string(nil), paths...), write: write, ready: make(chan struct{})}
 	w.effectMu.Lock()
 	if len(w.waitingEffects) == 0 && w.effectAvailableLocked(waiter) {
 		w.grantEffectLocked(waiter)

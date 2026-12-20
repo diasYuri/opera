@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -458,6 +460,37 @@ func TestArchivedParentRejectionWithoutAttemptIsIdempotentThroughTool(t *testing
 	}
 	if len(repeated.RejectedHistory) != 1 || repeated.RejectedHistory[0].ID != "old" || repeated.Nodes[0].ID != "current" {
 		t.Fatalf("idempotent parent rejection returned unexpected plan: %+v", repeated)
+	}
+}
+
+func TestNestedDelegationPlanRejectsEscapingSymlinkScope(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspace, "internal", "limited"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workspace, "internal", "outside"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(workspace, "internal", "outside"), filepath.Join(workspace, "internal", "limited", "escape")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 3, 1)
+	work.Service = &Service{Workspace: workspace}
+	child := Child{ID: "supervisor", ParentID: "root", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, child.ParentID, DelegationPlan{ParentID: child.ParentID, Nodes: []DelegationNode{{ID: "supervisor", Owner: "child", ChildID: child.ID, State: "running", ReadScope: []string{"internal/limited"}, WriteScope: []string{"internal/limited"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, submitErr := work.SubmitDelegationPlan(ctx, child.ID, DelegationPlan{Decision: "delegate", Reason: "delegate within inherited scope", Nodes: []DelegationNode{{ID: "escape", Owner: "child", Objective: "Inspect aliased path", Deliverable: "Findings", ReadScope: []string{"internal/limited/escape"}, WriteScope: []string{"internal/limited/escape"}}}})
+	if submitErr == nil {
+		t.Fatal("nested assignment through an in-workspace symlink outside the inherited scope was admitted")
+	}
+	if _, storedErr := work.GetDelegationPlan(ctx, child.ID); !errors.Is(storedErr, sql.ErrNoRows) {
+		t.Fatalf("nested plan error=%v; rejected nested plan left a stored plan: %v", submitErr, storedErr)
 	}
 }
 
