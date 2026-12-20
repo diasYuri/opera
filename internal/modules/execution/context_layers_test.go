@@ -983,6 +983,39 @@ func TestDeriveTaskStateLegacyUpgradeMatchesExactSummaryWithTrailingMarkerInReas
 	}
 }
 
+func TestDeriveTaskStateLegacyUpgradeMatchesUpdatedSupersededBy(t *testing.T) {
+	firstPlan := &DelegationPlan{
+		Decision: "delegate",
+		RejectedHistory: []DelegationNode{
+			{
+				ID: "node-00", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected",
+				Attempt: 1, Rejected: "needs evidence", SupersededBy: "draft",
+			},
+		},
+	}
+	for i := 1; i <= 10; i++ {
+		id := fmt.Sprintf("node-%02d", i)
+		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, DelegationNode{
+			ID: id, TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason " + id,
+		})
+	}
+	legacy := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	legacy.ObservedRejectedHistory = nil
+	updatedNodes := append([]DelegationNode{}, firstPlan.RejectedHistory...)
+	updatedNodes[0].SupersededBy = "notes"
+	updatedNodes = append(updatedNodes, DelegationNode{
+		ID: "node-11", TaskID: "task-repair", Objective: "Repair", Owner: "child", State: "rejected", Attempt: 1, Rejected: "reason node-11",
+	})
+	secondPlan := &DelegationPlan{Decision: "delegate", RejectedHistory: updatedNodes}
+	got := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, legacy, 3)
+	if len(got.History) != 10 {
+		t.Fatalf("expected capped history of 10, got %+v", got.History)
+	}
+	if got.History[0].NodeID != "node-02" || got.History[9].NodeID != "node-11" {
+		t.Fatalf("updating SupersededBy replayed evicted node-00: %+v", got.History)
+	}
+}
+
 func TestDeriveTaskStatePreservesUncertainOutcomeAndIgnoresTransportRetries(t *testing.T) {
 	// Case A: Child in_doubt outcome is preserved explicitly in FailureOrUncertainty.
 	plan := &DelegationPlan{

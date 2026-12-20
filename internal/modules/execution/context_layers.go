@@ -249,7 +249,7 @@ func deriveFromWorkAndSupervision(
 		reason string
 	}
 	rejectedAttemptRecords := make(map[rejectedEntryKey]rejectedAttemptRecord)
-	legacyEntrySummaries := make(map[rejectedEntryKey]string)
+	legacyEntrySummaries := make(map[rejectedEntryKey]legacyEntrySummary)
 	var rejectedSummaryIdentities []rejectedSummaryIdentity
 	appendRejectedSummary := func(text string, id rejectedSummaryIdentity) {
 		before := len(state.RejectedAttempts)
@@ -268,16 +268,23 @@ func deriveFromWorkAndSupervision(
 		identity := makeRejectedEntryKey(rejected.ID, int(rejected.Attempt), rejectedObj, rejectedReason)
 		reason := strings.TrimSpace(contextdata.RedactText(rejected.Rejected))
 		summary := formatRejectedAttempt(rejected)
+		baseNode := rejected
+		baseNode.SupersededBy = ""
+		meta := legacyEntrySummary{
+			full:          summary,
+			base:          formatRejectedAttempt(baseNode),
+			hasSuperseded: rejected.SupersededBy != "",
+		}
 		if record, ok := rejectedAttemptRecords[identity]; ok {
 			if record.reason == "" && reason != "" {
 				state.RejectedAttempts[record.index] = summary
 				record.reason = reason
 				rejectedAttemptRecords[identity] = record
-				legacyEntrySummaries[identity] = summary
+				legacyEntrySummaries[identity] = meta
 			}
 		} else {
 			rejectedAttemptRecords[identity] = rejectedAttemptRecord{index: len(state.RejectedAttempts), reason: reason}
-			legacyEntrySummaries[identity] = summary
+			legacyEntrySummaries[identity] = meta
 			state.RejectedAttempts = append(state.RejectedAttempts, summary)
 			rejectedSummaryIdentities = append(rejectedSummaryIdentities, rejectedSummaryIdentity{
 				key:         identity,
@@ -872,22 +879,57 @@ func (r observedRejectedRecord) valid() bool {
 	return r.nodeID != "" || normalizeGoalText(r.objective) != "" || strings.TrimSpace(r.reason) != ""
 }
 
-func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map[rejectedEntryKey]string) map[rejectedEntryKey]struct{} {
-	counts := make(map[string]int, len(entrySummaries))
-	bySummary := make(map[string]rejectedEntryKey, len(entrySummaries))
-	for key, summary := range entrySummaries {
-		counts[summary]++
-		bySummary[summary] = key
+type legacyEntrySummary struct {
+	full          string
+	base          string
+	hasSuperseded bool
+}
+
+func matchesSupersededSummaryBase(summary, base string) bool {
+	prefix := base + " [archived; superseded by "
+	if !strings.HasPrefix(summary, prefix) || !strings.HasSuffix(summary, "]") {
+		return false
+	}
+	inner := summary[len(prefix) : len(summary)-1]
+	return inner != "" && !strings.ContainsRune(inner, ']')
+}
+
+func resolveUniqueLegacyObservedKeys(priorSummaries []string, entrySummaries map[rejectedEntryKey]legacyEntrySummary) map[rejectedEntryKey]struct{} {
+	fullCounts := make(map[string]int, len(entrySummaries))
+	byFull := make(map[string]rejectedEntryKey, len(entrySummaries))
+	for key, meta := range entrySummaries {
+		fullCounts[meta.full]++
+		byFull[meta.full] = key
 	}
 	var resolved map[rejectedEntryKey]struct{}
-	for _, summary := range priorSummaries {
-		if counts[summary] != 1 {
-			continue
-		}
+	mark := func(key rejectedEntryKey) {
 		if resolved == nil {
 			resolved = make(map[rejectedEntryKey]struct{})
 		}
-		resolved[bySummary[summary]] = struct{}{}
+		resolved[key] = struct{}{}
+	}
+	for _, summary := range priorSummaries {
+		if fullCounts[summary] == 1 {
+			mark(byFull[summary])
+			continue
+		}
+		if fullCounts[summary] > 1 {
+			continue
+		}
+		matchCount := 0
+		var matchKey rejectedEntryKey
+		for key, meta := range entrySummaries {
+			if !meta.hasSuperseded {
+				continue
+			}
+			if matchesSupersededSummaryBase(summary, meta.base) {
+				matchCount++
+				matchKey = key
+			}
+		}
+		if matchCount == 1 {
+			mark(matchKey)
+		}
 	}
 	return resolved
 }
