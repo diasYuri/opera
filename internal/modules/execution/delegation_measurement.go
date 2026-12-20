@@ -18,9 +18,11 @@ type DelegationMeasurementInterval struct {
 }
 
 type DelegationMeasurementScenario struct {
-	Elapsed     time.Duration                   `json:"elapsed"`
-	Wait        time.Duration                   `json:"wait"`
-	Assignments []DelegationMeasurementInterval `json:"assignments"`
+	Elapsed      time.Duration                   `json:"elapsed"`
+	Wait         time.Duration                   `json:"wait"`
+	InputTokens  int64                           `json:"input_tokens,omitempty"`
+	OutputTokens int64                           `json:"output_tokens,omitempty"`
+	Assignments  []DelegationMeasurementInterval `json:"assignments"`
 }
 
 type DelegationScenarioMetrics struct {
@@ -71,8 +73,8 @@ func CompareDelegationMeasurements(local, delegated DelegationMeasurementScenari
 }
 
 func measureDelegationScenario(scenario DelegationMeasurementScenario) (DelegationScenarioMetrics, error) {
-	if scenario.Elapsed < 0 || scenario.Wait < 0 {
-		return DelegationScenarioMetrics{}, errors.New("delegation measurement durations cannot be negative")
+	if scenario.Elapsed < 0 || scenario.Wait < 0 || scenario.InputTokens < 0 || scenario.OutputTokens < 0 {
+		return DelegationScenarioMetrics{}, errors.New("delegation measurement durations and token totals cannot be negative")
 	}
 	metrics := DelegationScenarioMetrics{Elapsed: scenario.Elapsed, Wait: scenario.Wait}
 	assignments := make(map[string]bool)
@@ -113,6 +115,11 @@ func measureDelegationScenario(scenario DelegationMeasurementScenario) (Delegati
 		}
 	}
 	metrics.TotalTokens = metrics.InputTokens + metrics.OutputTokens
+	if scenario.InputTokens > 0 || scenario.OutputTokens > 0 {
+		metrics.InputTokens = scenario.InputTokens
+		metrics.OutputTokens = scenario.OutputTokens
+		metrics.TotalTokens = metrics.InputTokens + metrics.OutputTokens
+	}
 	metrics.Assignments = len(assignments)
 	for _, didAccept := range accepted {
 		if didAccept {

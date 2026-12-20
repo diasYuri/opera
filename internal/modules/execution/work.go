@@ -48,6 +48,7 @@ type Work struct {
 
 	MaxConcurrent, MaxDepth int
 	mu                      sync.Mutex
+	eventMu                 sync.Mutex
 	taskMu                  sync.Mutex
 	effectMu                sync.Mutex
 	activeEffects           []*effectWaiter
@@ -454,6 +455,27 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 	}
 }
 
+func (w *Work) waitChildWithEvents(ctx context.Context, parent, childID string) error {
+	child, err := w.child(ctx, childID)
+	if err != nil {
+		return err
+	}
+	if child.ParentID != parent {
+		return errors.New("child does not belong to parent")
+	}
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", childID, "wait_started", "child_wait", child.attempt, 0, 0)
+	err = w.Wait(ctx, childID)
+	code := "pending"
+	if current, currentErr := w.child(ctx, childID); currentErr == nil {
+		code = safeChildWaitCode(current.Status)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		code = "wait_canceled"
+	}
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", childID, "wait_resolved", code, child.attempt, 0, 0)
+	return err
+}
+
 func settledChildError(child Child) error {
 	if child.Outcome.ExitCode == 4 || child.Outcome.State == "in_doubt" {
 		return agent.ErrOperationInDoubt
@@ -480,7 +502,7 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		return childSupervisionError("list children while waiting", err)
 	}
 	for _, child := range children {
-		waitErr := w.Wait(ctx, child.ID)
+		waitErr := w.waitChildWithEvents(ctx, parent, child.ID)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -534,7 +556,7 @@ func scheduledDelegationRecoveryError(err error) error {
 }
 
 func (w *Work) Recover(ctx context.Context, parent string) error {
-	_ = w.recordDelegationLifecycleEvent(ctx, parent, "", parent, "recovery_started", "resume_requested", 0, 0, 0)
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", parent, "recovery_started", "resume_requested", 0, 0, 0)
 	err := w.recoverDelegationTree(ctx, parent)
 	code := "recovered"
 	if err != nil {
@@ -545,7 +567,7 @@ func (w *Work) Recover(ctx context.Context, parent string) error {
 			code = "uncertain_effect"
 		}
 	}
-	_ = w.recordDelegationLifecycleEvent(ctx, parent, "", parent, "recovery_resolved", code, 0, 0, 0)
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", parent, "recovery_resolved", code, 0, 0, 0)
 	return err
 }
 

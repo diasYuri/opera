@@ -10,6 +10,8 @@ import (
 	"github.com/diasYuri/opera/internal/modules/records"
 )
 
+const delegationPlanCASRetries = 64
+
 var ErrDelegationPlanConflict = errors.New("delegation plan changed concurrently")
 
 var errDelegationPersistence = errors.New("delegation persistence failure")
@@ -187,7 +189,7 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 	if !ok {
 		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
 	}
-	for range 8 {
+	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, proposed.ParentID)
 		version := uint64(0)
 		var current DelegationPlan
@@ -211,12 +213,14 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 			}
 		}
 		proposed.Revision = current.Revision + 1
-		appendDelegationPlanDelta(current, &proposed)
+		events := appendDelegationPlanDelta(current, &proposed)
+		proposed.LifecycleEvents = nil
 		if err := store.CAS(ctx, delegationPlanKind, proposed.ParentID, version, proposed); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
+		persistPlanDelegationEventsBestEffort(ctx, w, current, proposed, events)
 		return proposed, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict
@@ -228,7 +232,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 		old[node.ID] = node
 	}
 	proposed.RejectedHistory = append([]DelegationNode(nil), current.RejectedHistory...)
-	proposed.LifecycleEvents = append([]DelegationLifecycleEvent(nil), current.LifecycleEvents...)
+	proposed.LifecycleEvents = append(json.RawMessage(nil), current.LifecycleEvents...)
 	replacements := make(map[string][]int)
 	newNodes := make(map[string]bool, len(proposed.Nodes))
 	for i := range proposed.Nodes {
@@ -344,7 +348,7 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 	if !ok {
 		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
 	}
-	for range 8 {
+	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 		if err != nil {
 			return DelegationPlan{}, delegationPersistenceError("load delegation plan for update", err)
@@ -353,19 +357,18 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 		if err := json.Unmarshal(doc.Data, &plan); err != nil {
 			return DelegationPlan{}, delegationPersistenceError("decode delegation plan for update", err)
 		}
-		if len(plan.LifecycleEvents) == 0 && plan.Revision > 0 {
-			plan.LifecycleEvents = deriveDelegationLifecycleEvents(plan)
-		}
 		before := cloneDelegationPlanForEvents(plan)
 		if err := update(&plan); err != nil {
 			return DelegationPlan{}, err
 		}
-		appendDelegationPlanDelta(before, &plan)
+		events := appendDelegationPlanDelta(before, &plan)
+		plan.LifecycleEvents = nil
 		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, delegationPersistenceError("save delegation plan", err)
 		}
+		persistPlanDelegationEventsBestEffort(ctx, w, before, plan, events)
 		return plan, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict

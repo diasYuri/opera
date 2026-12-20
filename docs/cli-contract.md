@@ -149,7 +149,11 @@ Event cursors are sequences; operation/decision cursors are offsets.
 evidence availability and the next action without child prompts, private messages
 or process ownership data.
 `sessions delegation-events <run-id>` returns the sanitized local delegation
-lifecycle trail and does not start providers or child runs.
+lifecycle trail and does not start providers or child runs. It accepts
+`--event-type`, `--operation-id`, `--after` and `--limit` to filter the event
+type, correlate a plan/node/run identity, page after a durable event sequence
+and bound the result to 1–1000 events. `--tool` is rejected because delegation
+lifecycle events do not identify a tool call.
 
 `--response-format text|json_object` or `--response-schema <path>` controls generated
 model content. JSONL still transports event envelopes independently. Invalid schema,

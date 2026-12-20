@@ -30,7 +30,7 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		return DelegationPlan{}, errors.New("delegation retries require a versioned record store")
 	}
 	var result DelegationPlan
-	for range 8 {
+	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 		if err != nil {
 			return DelegationPlan{}, err
@@ -38,9 +38,6 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		var plan DelegationPlan
 		if err := json.Unmarshal(doc.Data, &plan); err != nil {
 			return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
-		}
-		if len(plan.LifecycleEvents) == 0 && plan.Revision > 0 {
-			plan.LifecycleEvents = deriveDelegationLifecycleEvents(plan)
 		}
 		before := cloneDelegationPlanForEvents(plan)
 		if plan.ParentID != parent {
@@ -122,12 +119,14 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		plan.Nodes[index].Rejected = ""
 		plan.Nodes[index].CorrectionContext = correction
 		plan.Revision++
-		appendDelegationPlanDelta(before, &plan)
+		events := appendDelegationPlanDelta(before, &plan)
+		plan.LifecycleEvents = nil
 		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
+		persistPlanDelegationEventsBestEffort(ctx, w, before, plan, events)
 		result = plan
 		break
 	}

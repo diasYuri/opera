@@ -108,7 +108,12 @@ projection. The trail records plan decisions, admission, delivery, review,
 waits, blocks, retries, transfers, close, recovery and no-progress observations;
 it excludes objectives, prompts, child messages, review text, credentials and
 process ownership data. Older plans derive events from their persisted attempts
-and decisions.
+and decisions. Events live in a bounded per-parent record separate from the
+mutable plan, so concurrent appenders do not rewrite or contend with the plan.
+Malformed rows are skipped with a structural diagnostic that contains no raw
+field values. Inspection and export use existing SQLite files read-only and do
+not backfill a missing session index. Delegation event inspection accepts
+`--event-type`, `--operation-id`, `--after` and `--limit`; `--tool` is rejected.
 
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`

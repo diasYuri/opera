@@ -110,6 +110,23 @@ func TestDefaultCompositionContracts(t *testing.T) {
 	}
 }
 
+func TestInspectionCompositionDoesNotCreateSQLiteDatabase(t *testing.T) {
+	cfg := compositionConfig(t)
+	path := filepath.Join(cfg.Paths.Data, "opera.db")
+	runtime, err := Open(t.Context(), cfg, Options{Profile: ProfileInspection, Offline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := runtime.Close(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("inspection composition created SQLite database: %v", err)
+	}
+}
+
 func TestOptionalCompiledComponentIsExplicitAndDiagnosticDoesNotActivateIt(t *testing.T) {
 	cfg := compositionConfig(t)
 	const id ComponentID = "fixture-observation"

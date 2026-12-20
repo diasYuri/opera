@@ -944,7 +944,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	if len(waiting) > 0 {
 		w.yield(runID)
 		for _, childID := range waiting {
-			waitErr := w.Wait(ctx, childID)
+			waitErr := w.waitChildWithEvents(ctx, runID, childID)
 			if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
 				return agent.CompletionAllow, childSupervisionError("wait for delegated child before completion", waitErr)
 			}

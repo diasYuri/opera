@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -36,15 +37,15 @@ func (mode delegationAccess) planned() bool {
 // is persisted separately from child run records so acceptance remains an
 // explicit scheduling decision owned by the parent.
 type DelegationPlan struct {
-	Workspace       string                     `json:"workspace"`
-	RootID          string                     `json:"root_id"`
-	ParentID        string                     `json:"parent_id"`
-	Revision        uint64                     `json:"revision"`
-	Decision        string                     `json:"decision"`
-	Reason          string                     `json:"reason,omitempty"`
-	Nodes           []DelegationNode           `json:"nodes,omitempty"`
-	RejectedHistory []DelegationNode           `json:"rejected_history,omitempty"`
-	LifecycleEvents []DelegationLifecycleEvent `json:"lifecycle_events,omitempty"`
+	Workspace       string           `json:"workspace"`
+	RootID          string           `json:"root_id"`
+	ParentID        string           `json:"parent_id"`
+	Revision        uint64           `json:"revision"`
+	Decision        string           `json:"decision"`
+	Reason          string           `json:"reason,omitempty"`
+	Nodes           []DelegationNode `json:"nodes,omitempty"`
+	RejectedHistory []DelegationNode `json:"rejected_history,omitempty"`
+	LifecycleEvents json.RawMessage  `json:"lifecycle_events,omitempty"`
 }
 
 type DelegationNode struct {

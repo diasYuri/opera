@@ -1,11 +1,27 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"runtime"
 	"time"
+
+	"github.com/diasYuri/opera/internal/modules/records"
 )
+
+const (
+	delegationEventTrailKind  = "delegation_lifecycle_events"
+	delegationEventRetention  = 512
+	delegationEventCASRetries = 4096
+)
+
+type delegationEventTrail struct {
+	NextSequence uint64            `json:"next_sequence"`
+	Events       []json.RawMessage `json:"events,omitempty"`
+}
 
 type DelegationLifecycleEvent struct {
 	Sequence          uint64     `json:"sequence"`
@@ -30,15 +46,23 @@ func (w *Work) DelegationEvents(ctx context.Context, parent string) ([]Delegatio
 	if err != nil {
 		return nil, err
 	}
-	events := append([]DelegationLifecycleEvent(nil), plan.LifecycleEvents...)
-	if len(events) == 0 {
+	events, malformed := decodeLegacyDelegationEvents(plan)
+	trail, trailErr := w.readDelegationEventTrail(ctx, parent)
+	if trailErr != nil {
+		return nil, trailErr
+	}
+	if len(trail.Events) > 0 {
+		trailEvents, trailMalformed := decodeDelegationEventRows(trail.Events)
+		events = trailEvents
+		malformed = append(malformed, trailMalformed...)
+	} else if len(events) == 0 {
 		events = deriveDelegationLifecycleEvents(plan)
 	}
 	if diagnostic, diagnosticErr := w.delegationNoProgress(ctx, parent); diagnosticErr != nil {
 		return nil, diagnosticErr
 	} else if diagnostic != nil && !hasNoProgressEvent(events, diagnostic) {
 		events = append(events, DelegationLifecycleEvent{
-			Sequence:     uint64(len(events) + 1),
+			Sequence:     0,
 			PlanID:       plan.ParentID,
 			PlanRevision: plan.Revision,
 			RunID:        plan.ParentID,
@@ -48,7 +72,57 @@ func (w *Work) DelegationEvents(ctx context.Context, parent string) ([]Delegatio
 			Threshold:    diagnostic.Threshold,
 		})
 	}
+	events = append(events, malformed...)
 	return sanitizeDelegationLifecycleEvents(plan, events), nil
+}
+
+func decodeLegacyDelegationEvents(plan DelegationPlan) ([]DelegationLifecycleEvent, []DelegationLifecycleEvent) {
+	if len(plan.LifecycleEvents) == 0 {
+		return nil, nil
+	}
+	var rows []json.RawMessage
+	if err := json.Unmarshal(plan.LifecycleEvents, &rows); err != nil {
+		return nil, []DelegationLifecycleEvent{malformedDelegationEvent(plan)}
+	}
+	events, malformed := decodeDelegationEventRows(rows)
+	for i := range events {
+		events[i].Sequence = uint64(i + 1)
+	}
+	return events, malformed
+}
+
+func decodeDelegationEventRows(rows []json.RawMessage) ([]DelegationLifecycleEvent, []DelegationLifecycleEvent) {
+	events := make([]DelegationLifecycleEvent, 0, len(rows))
+	malformed := make([]DelegationLifecycleEvent, 0)
+	for _, row := range rows {
+		var event DelegationLifecycleEvent
+		trimmed := bytes.TrimSpace(row)
+		if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(row, &event) != nil || event.Type == "" || event.Code == "" {
+			malformed = append(malformed, DelegationLifecycleEvent{Type: "event_malformed", Code: "malformed_row"})
+			continue
+		}
+		events = append(events, event)
+	}
+	return events, malformed
+}
+
+func malformedDelegationEvent(plan DelegationPlan) DelegationLifecycleEvent {
+	return DelegationLifecycleEvent{PlanID: plan.ParentID, PlanRevision: plan.Revision, RunID: plan.ParentID, Type: "event_malformed", Code: "malformed_row"}
+}
+
+func (w *Work) readDelegationEventTrail(ctx context.Context, parent string) (delegationEventTrail, error) {
+	doc, err := w.Store.Get(ctx, delegationEventTrailKind, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return delegationEventTrail{}, nil
+	}
+	if err != nil {
+		return delegationEventTrail{}, delegationPersistenceError("read delegation event trail", err)
+	}
+	var trail delegationEventTrail
+	if err := json.Unmarshal(doc.Data, &trail); err != nil {
+		return delegationEventTrail{}, nil
+	}
+	return trail, nil
 }
 
 func sanitizeDelegationLifecycleEvents(plan DelegationPlan, events []DelegationLifecycleEvent) []DelegationLifecycleEvent {
@@ -82,7 +156,9 @@ func sanitizeDelegationLifecycleEvents(plan DelegationPlan, events []DelegationL
 		if !valid {
 			continue
 		}
-		event.Sequence = uint64(len(safe) + 1)
+		if event.Type == "event_malformed" {
+			event = malformedDelegationEvent(plan)
+		}
 		event.PlanID = plan.ParentID
 		if event.PlanRevision == 0 || event.PlanRevision > plan.Revision {
 			event.PlanRevision = plan.Revision
@@ -134,7 +210,10 @@ func safeDelegationEventCode(eventType, code string) (string, bool) {
 			return code, true
 		}
 	case "assignment_resolved":
-		return "canceled", code == "canceled"
+		switch code {
+		case "canceled", "dependency_revised", "dependency_unblocked", "dependency_closed":
+			return code, true
+		}
 	case "assignment_retried":
 		if code == "retry_scheduled" || code == "attempt_advanced" {
 			return code, true
@@ -162,16 +241,21 @@ func safeDelegationEventCode(eventType, code string) (string, bool) {
 	case "no_progress":
 		safe := safeNoProgressKind(code)
 		return safe, safe == code
+	case "event_malformed":
+		return "malformed_row", code == "malformed_row"
 	}
 	return "", false
 }
 
-func appendDelegationPlanDelta(before DelegationPlan, after *DelegationPlan) {
+func appendDelegationPlanDelta(before DelegationPlan, after *DelegationPlan) []DelegationLifecycleEvent {
 	if len(after.LifecycleEvents) == 0 && len(before.LifecycleEvents) > 0 {
-		after.LifecycleEvents = append([]DelegationLifecycleEvent(nil), before.LifecycleEvents...)
+		after.LifecycleEvents = append(json.RawMessage(nil), before.LifecycleEvents...)
 	} else if len(after.LifecycleEvents) == 0 && before.Revision > 0 {
-		after.LifecycleEvents = deriveDelegationLifecycleEvents(before)
+		after.LifecycleEvents, _ = json.Marshal(deriveDelegationLifecycleEvents(before))
 	}
+	var existing []json.RawMessage
+	_ = json.Unmarshal(after.LifecycleEvents, &existing)
+	firstNew := len(existing)
 	if before.Revision == 0 && after.Revision > 0 {
 		appendDelegationLifecycleEvent(after, "plan_decided", "decision_"+safePlanDecision(after.Decision), "", "", 0, "", 0)
 	} else if after.Revision != before.Revision {
@@ -207,10 +291,43 @@ func appendDelegationPlanDelta(before DelegationPlan, after *DelegationPlan) {
 			appendDelegationStateEvent(after, node)
 		}
 	}
+	afterNodes := make(map[string]bool, len(after.Nodes))
+	for _, node := range after.Nodes {
+		afterNodes[node.ID] = true
+		prior, existed := priorNodes[node.ID]
+		wasBlocked := existed && delegationNodeDependencyBlocked(prior, before.Nodes)
+		isBlocked := delegationNodeDependencyBlocked(node, after.Nodes)
+		if !wasBlocked && isBlocked && node.State != "blocked_dependency" {
+			appendDelegationLifecycleEvent(after, "assignment_blocked", "dependency_abandoned", node.ID, "", delegationAttempt(node.Attempt), node.ChildID, 0)
+		}
+		if wasBlocked && !isBlocked {
+			code := "dependency_unblocked"
+			if node.State == "abandoned" {
+				code = "dependency_closed"
+			}
+			appendDelegationLifecycleEvent(after, "assignment_resolved", code, node.ID, "", delegationAttempt(node.Attempt), node.ChildID, 0)
+		}
+	}
+	for _, prior := range before.Nodes {
+		if !afterNodes[prior.ID] && delegationNodeDependencyBlocked(prior, before.Nodes) {
+			appendDelegationLifecycleEvent(after, "assignment_resolved", "dependency_revised", prior.ID, "", delegationAttempt(prior.Attempt), prior.ChildID, 0)
+		}
+	}
 	for i := len(before.RejectedHistory); i < len(after.RejectedHistory); i++ {
 		node := after.RejectedHistory[i]
 		appendDelegationLifecycleEvent(after, "assignment_replanned", "superseded", node.ID, node.SupersededBy, delegationAttempt(node.Attempt), node.ChildID, after.Revision)
 	}
+	var rows []json.RawMessage
+	_ = json.Unmarshal(after.LifecycleEvents, &rows)
+	if firstNew > len(rows) {
+		firstNew = len(rows)
+	}
+	events, _ := decodeDelegationEventRows(rows[firstNew:])
+	return events
+}
+
+func delegationNodeDependencyBlocked(node DelegationNode, nodes []DelegationNode) bool {
+	return (node.State == "blocked_dependency" || node.State == "pending") && hasAbandonedDependency(node, nodes)
 }
 
 func cloneDelegationPlanForEvents(plan DelegationPlan) DelegationPlan {
@@ -220,7 +337,7 @@ func cloneDelegationPlanForEvents(plan DelegationPlan) DelegationPlan {
 		copyPlan.Nodes[i].History = append([]DelegationAttempt(nil), plan.Nodes[i].History...)
 	}
 	copyPlan.RejectedHistory = append([]DelegationNode(nil), plan.RejectedHistory...)
-	copyPlan.LifecycleEvents = append([]DelegationLifecycleEvent(nil), plan.LifecycleEvents...)
+	copyPlan.LifecycleEvents = append(json.RawMessage(nil), plan.LifecycleEvents...)
 	return copyPlan
 }
 
@@ -271,8 +388,10 @@ func appendDelegationLifecycleEvent(plan *DelegationPlan, eventType, code, nodeI
 		revision = plan.Revision
 	}
 	now := time.Now().UTC()
-	plan.LifecycleEvents = append(plan.LifecycleEvents, DelegationLifecycleEvent{
-		Sequence:          uint64(len(plan.LifecycleEvents) + 1),
+	var rows []json.RawMessage
+	_ = json.Unmarshal(plan.LifecycleEvents, &rows)
+	event := DelegationLifecycleEvent{
+		Sequence:          uint64(len(rows) + 1),
 		PlanID:            plan.ParentID,
 		PlanRevision:      revision,
 		NodeID:            nodeID,
@@ -282,7 +401,13 @@ func appendDelegationLifecycleEvent(plan *DelegationPlan, eventType, code, nodeI
 		Type:              eventType,
 		Code:              code,
 		At:                &now,
-	})
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	rows = append(rows, raw)
+	plan.LifecycleEvents, _ = json.Marshal(rows)
 }
 
 func deriveDelegationLifecycleEvents(plan DelegationPlan) []DelegationLifecycleEvent {
@@ -297,10 +422,20 @@ func deriveDelegationLifecycleEvents(plan DelegationPlan) []DelegationLifecycleE
 	for _, node := range plan.Nodes {
 		appendDerivedNodeEvents(&derived, node)
 	}
-	for i := range derived.LifecycleEvents {
-		derived.LifecycleEvents[i].At = nil
+	events := decodedLifecycleEvents(derived.LifecycleEvents)
+	for i := range events {
+		events[i].At = nil
 	}
-	return derived.LifecycleEvents
+	return events
+}
+
+func decodedLifecycleEvents(raw json.RawMessage) []DelegationLifecycleEvent {
+	var rows []json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil
+	}
+	events, _ := decodeDelegationEventRows(rows)
+	return events
 }
 
 func appendDerivedNodeEvents(plan *DelegationPlan, node DelegationNode) {
@@ -388,46 +523,198 @@ func (w *Work) recordDelegationLifecycleEvent(ctx context.Context, parent, nodeI
 	if parent == "" {
 		return nil
 	}
-	_, err := w.updateDelegationPlan(ctx, parent, func(plan *DelegationPlan) error {
-		revision := plan.Revision
-		if nodeID == "" && runID != "" {
-			for _, node := range plan.Nodes {
-				if node.ChildID == runID {
-					nodeID = node.ID
-					attempt = delegationAttempt(node.Attempt)
-					break
-				}
-				for _, prior := range node.History {
-					if prior.ChildID == runID {
-						nodeID = node.ID
-						attempt = delegationAttempt(prior.Attempt)
-						break
-					}
-				}
-				if nodeID != "" {
-					break
-				}
-			}
-		}
-		if nodeID != "" && attempt == 0 {
-			for _, node := range plan.Nodes {
-				if node.ID == nodeID {
-					attempt = delegationAttempt(node.Attempt)
-					if runID == "" {
-						runID = node.ChildID
-					}
-					break
-				}
-			}
-		}
-		appendDelegationLifecycleEvent(plan, eventType, code, nodeID, "", attempt, runID, revision)
-		last := &plan.LifecycleEvents[len(plan.LifecycleEvents)-1]
-		last.Count = count
-		last.Threshold = threshold
-		return nil
-	})
+	plan, err := w.GetDelegationPlan(ctx, parent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if nodeID == "" && runID != "" {
+		if node, logicalAttempt, found := findDelegationRunIdentity(plan, runID); found {
+			nodeID, attempt = node, logicalAttempt
+		}
+	}
+	if nodeID != "" && attempt == 0 {
+		if logicalAttempt, relatedRun := findDelegationNodeAttempt(plan, nodeID, runID); logicalAttempt > 0 {
+			attempt = logicalAttempt
+			if runID == "" {
+				runID = relatedRun
+			}
+		}
+	}
+	now := time.Now().UTC()
+	event := DelegationLifecycleEvent{
+		PlanID: parent, PlanRevision: plan.Revision, NodeID: nodeID, Attempt: attempt,
+		RunID: runID, Type: eventType, Code: code, Count: count, Threshold: threshold, At: &now,
+	}
+	if err := w.ensureDelegationEventTrail(ctx, plan); err != nil {
+		return err
+	}
+	safe := sanitizeDelegationLifecycleEvents(plan, []DelegationLifecycleEvent{event})
+	if len(safe) == 0 {
+		return nil
+	}
+	return w.appendDelegationLifecycleEvents(ctx, parent, safe)
+}
+
+func findDelegationRunIdentity(plan DelegationPlan, runID string) (string, uint64, bool) {
+	for _, node := range append(append([]DelegationNode(nil), plan.Nodes...), plan.RejectedHistory...) {
+		if node.ChildID == runID {
+			return node.ID, delegationAttempt(node.Attempt), true
+		}
+		for _, attempt := range node.History {
+			if attempt.ChildID == runID {
+				return node.ID, delegationAttempt(attempt.Attempt), true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func findDelegationNodeAttempt(plan DelegationPlan, nodeID, runID string) (uint64, string) {
+	for _, node := range append(append([]DelegationNode(nil), plan.Nodes...), plan.RejectedHistory...) {
+		if node.ID != nodeID {
+			continue
+		}
+		if runID != "" {
+			if node.ChildID == runID {
+				return delegationAttempt(node.Attempt), node.ChildID
+			}
+			for _, attempt := range node.History {
+				if attempt.ChildID == runID {
+					return delegationAttempt(attempt.Attempt), attempt.ChildID
+				}
+			}
+		}
+		return delegationAttempt(node.Attempt), node.ChildID
+	}
+	return 0, ""
+}
+
+func (w *Work) appendDelegationLifecycleEvent(ctx context.Context, event DelegationLifecycleEvent) error {
+	return w.appendDelegationLifecycleEvents(ctx, event.PlanID, []DelegationLifecycleEvent{event})
+}
+
+func (w *Work) appendDelegationLifecycleEvents(ctx context.Context, parent string, events []DelegationLifecycleEvent) error {
+	store, ok := w.Store.(versionedRecords)
+	if !ok {
+		return errors.New("delegation events require a versioned record store")
+	}
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
+	for range delegationEventCASRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		doc, err := w.Store.Get(ctx, delegationEventTrailKind, parent)
+		version := uint64(0)
+		trail := delegationEventTrail{}
+		if err == nil {
+			version = doc.Version
+			if json.Unmarshal(doc.Data, &trail) != nil {
+				trail = delegationEventTrail{}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return delegationPersistenceError("load delegation event trail", err)
+		}
+		rows := make([]json.RawMessage, 0, len(trail.Events)+len(events))
+		rows = append(rows, trail.Events...)
+		for _, event := range events {
+			trail.NextSequence++
+			event.Sequence = trail.NextSequence
+			event.PlanID = parent
+			encoded, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, encoded)
+		}
+		if len(rows) > delegationEventRetention {
+			rows = append([]json.RawMessage(nil), rows[len(rows)-delegationEventRetention:]...)
+		}
+		trail.Events = rows
+		if err := store.CAS(ctx, delegationEventTrailKind, parent, version, trail); errors.Is(err, records.ErrConflict) {
+			runtime.Gosched()
+			continue
+		} else if err != nil {
+			return delegationPersistenceError("append delegation event", err)
+		}
+		return nil
+	}
+	return ErrDelegationPlanConflict
+}
+
+func (w *Work) ensureDelegationEventTrail(ctx context.Context, plan DelegationPlan) error {
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
+	for range delegationEventCASRetries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		doc, err := w.Store.Get(ctx, delegationEventTrailKind, plan.ParentID)
+		if err == nil {
+			var trail delegationEventTrail
+			if json.Unmarshal(doc.Data, &trail) != nil || len(trail.Events) > 0 {
+				return nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return delegationPersistenceError("load delegation event trail", err)
+		}
+		legacy, malformed := decodeLegacyDelegationEvents(plan)
+		if len(plan.LifecycleEvents) == 0 {
+			legacy = deriveDelegationLifecycleEvents(plan)
+		}
+		legacy = append(legacy, malformed...)
+		legacy = sanitizeDelegationLifecycleEvents(plan, legacy)
+		if len(legacy) == 0 {
+			return nil
+		}
+		store, ok := w.Store.(versionedRecords)
+		if !ok {
+			return errors.New("delegation events require a versioned record store")
+		}
+		version := uint64(0)
+		if err == nil {
+			version = doc.Version
+		}
+		trail := delegationEventTrail{}
+		rows := make([]json.RawMessage, 0, len(legacy))
+		for _, event := range legacy {
+			trail.NextSequence++
+			event.Sequence = trail.NextSequence
+			event.PlanID = plan.ParentID
+			raw, marshalErr := json.Marshal(event)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			rows = append(rows, raw)
+		}
+		if len(rows) > delegationEventRetention {
+			rows = append([]json.RawMessage(nil), rows[len(rows)-delegationEventRetention:]...)
+		}
+		trail.Events = rows
+		if err := store.CAS(ctx, delegationEventTrailKind, plan.ParentID, version, trail); errors.Is(err, records.ErrConflict) {
+			runtime.Gosched()
+			continue
+		} else if err != nil {
+			return delegationPersistenceError("initialize delegation event trail", err)
+		}
+		return nil
+	}
+	return ErrDelegationPlanConflict
+}
+
+func (w *Work) recordDelegationLifecycleBestEffort(ctx context.Context, parent, nodeID, runID, eventType, code string, attempt uint64, count, threshold int) {
+	_ = w.recordDelegationLifecycleEvent(ctx, parent, nodeID, runID, eventType, code, attempt, count, threshold)
+}
+
+func persistPlanDelegationEventsBestEffort(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) {
+	if err := work.ensureDelegationEventTrail(ctx, before); err != nil {
+		return
+	}
+	safe := sanitizeDelegationLifecycleEvents(after, events)
+	if len(safe) > 0 {
+		_ = work.appendDelegationLifecycleEvents(ctx, after.ParentID, safe)
+	}
 }
