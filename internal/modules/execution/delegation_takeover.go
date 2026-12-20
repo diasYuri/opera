@@ -51,8 +51,12 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 		if plan.Revision != revision {
 			return DelegationPlan{}, fmt.Errorf("delegation plan revision %d is stale; inspect current revision %d", revision, plan.Revision)
 		}
-		if node.Attempt != attempt {
-			return DelegationPlan{}, fmt.Errorf("takeover refers to attempt %d; current attempt is %d", attempt, node.Attempt)
+		currentAttempt, err := w.currentDelegationAttempt(ctx, parent, node)
+		if err != nil {
+			return DelegationPlan{}, err
+		}
+		if currentAttempt != attempt {
+			return DelegationPlan{}, fmt.Errorf("takeover refers to attempt %d; current attempt is %d", attempt, currentAttempt)
 		}
 		if node.Owner != "child" || node.State != "blocked" && node.State != "rejected" {
 			return DelegationPlan{}, errors.New("only a blocked or rejected child assignment can be taken over")
@@ -61,7 +65,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 			return DelegationPlan{}, err
 		}
 		plan.Nodes[index].History = append(plan.Nodes[index].History, DelegationAttempt{
-			Attempt:           node.Attempt,
+			Attempt:           currentAttempt,
 			Owner:             node.Owner,
 			State:             node.State,
 			DeliveryState:     node.DeliveryState,
@@ -73,7 +77,7 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 		})
 		plan.Nodes[index].Owner = "parent"
 		plan.Nodes[index].State = "running"
-		plan.Nodes[index].Attempt++
+		plan.Nodes[index].Attempt = currentAttempt + 1
 		if plan.Nodes[index].Attempt == 0 {
 			plan.Nodes[index].Attempt = 1
 		}

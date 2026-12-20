@@ -286,6 +286,27 @@ func committedDelegationState(state string) bool {
 	}
 }
 
+func (w *Work) currentDelegationAttempt(ctx context.Context, parent string, node DelegationNode) (uint64, error) {
+	attempt := node.Attempt
+	if node.Owner != "child" || node.ChildID == "" {
+		return attempt, nil
+	}
+	child, err := w.child(ctx, node.ChildID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return attempt, nil
+		}
+		return 0, fmt.Errorf("load delegation child attempt: %w", err)
+	}
+	if child.ID != node.ChildID || child.ParentID != parent {
+		return 0, ErrDelegationPlanConflict
+	}
+	if child.attempt > attempt {
+		attempt = child.attempt
+	}
+	return attempt, nil
+}
+
 func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.State, right.State = "", ""
 	left.DeliveryState, right.DeliveryState = "", ""

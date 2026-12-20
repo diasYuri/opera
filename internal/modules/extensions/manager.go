@@ -30,6 +30,7 @@ type Manager struct {
 	safePoint         func(context.Context, string, func() error) error
 	PreDelegationView func(context.Context, string, string) bool
 	PreTakeoverView   func(context.Context, string, string) bool
+	PreRetryView      func(context.Context, string, string) bool
 	LegacyContextView func(context.Context, string, string) bool
 	IsChildRun        func(context.Context, string) bool
 	Host              *extensionhost.Host
@@ -591,11 +592,13 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	generation := m.toolGenerationLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
 	preTakeover := m.preTakeoverLocked(descriptors)
+	preRetry := m.preRetryLocked(descriptors)
 	preDelegation := m.preDelegationLocked(descriptors)
 	legacy := m.legacyToolGenerationLocked(descriptors)
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
 	preTakeoverView := m.PreTakeoverView
+	preRetryView := m.PreRetryView
 	preDelegationView := m.PreDelegationView
 	m.mu.Unlock()
 
@@ -604,6 +607,8 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 			generation = preContextRead
 		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {
 			generation = preTakeover
+		} else if preRetry != "" && preRetryView != nil && preRetryView(ctx, identity.RunID, preRetry) {
+			generation = preRetry
 		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
 			generation = preDelegation
 		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {

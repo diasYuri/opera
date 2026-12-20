@@ -60,7 +60,10 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		if plan.Revision != revision {
 			return DelegationPlan{}, fmt.Errorf("delegation plan revision %d is stale; inspect current revision %d", revision, plan.Revision)
 		}
-		currentAttempt := node.Attempt
+		currentAttempt, err := w.currentDelegationAttempt(ctx, parent, node)
+		if err != nil {
+			return DelegationPlan{}, err
+		}
 		if currentAttempt == 0 {
 			currentAttempt = 1
 		}
