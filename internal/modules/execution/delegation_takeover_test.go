@@ -141,20 +141,17 @@ func TestTakeoverReplayChecksRevisionAndSurvivesParentAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	accepted.Revision = 6
-	if err := store.Put(ctx, delegationPlanKind, "root", accepted); err != nil {
-		t.Fatal(err)
-	}
 	for _, test := range []struct {
 		revision uint64
 		state    string
 	}{
 		{revision: 4, state: "accepted"},
 		{revision: 3},
+		{revision: 5},
 		{revision: 999},
 	} {
 		t.Run(fmt.Sprintf("revision_%d", test.revision), func(t *testing.T) {
-			assertTakeoverReplay(t, work, store, test.revision, test.state, 6)
+			assertTakeoverReplay(t, work, store, test.revision, test.state, accepted.Revision)
 		})
 	}
 }
@@ -195,10 +192,6 @@ func TestLegacyTakeoverReplayWithoutRecordedRevisionSurvivesAcceptance(t *testin
 	if err != nil || accepted.Nodes[0].State != "accepted" {
 		t.Fatalf("legacy takeover parent acceptance = %+v err=%v", accepted, err)
 	}
-	accepted.Revision = 6
-	if err := store.Put(ctx, delegationPlanKind, "root", accepted); err != nil {
-		t.Fatal(err)
-	}
 	for _, test := range []struct {
 		revision uint64
 		state    string
@@ -209,7 +202,25 @@ func TestLegacyTakeoverReplayWithoutRecordedRevisionSurvivesAcceptance(t *testin
 		{revision: 5},
 		{revision: 999},
 	} {
-		t.Run(fmt.Sprintf("accepted/revision_%d", test.revision), func(t *testing.T) {
+		t.Run(fmt.Sprintf("accepted_revision_5/revision_%d", test.revision), func(t *testing.T) {
+			assertTakeoverReplay(t, work, store, test.revision, test.state, accepted.Revision)
+		})
+	}
+	accepted.Revision = 6
+	if err := store.Put(ctx, delegationPlanKind, "root", accepted); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		revision uint64
+		state    string
+	}{
+		{revision: 4, state: "accepted"},
+		{revision: 5, state: "accepted"},
+		{revision: 3},
+		{revision: 2},
+		{revision: 999},
+	} {
+		t.Run(fmt.Sprintf("accepted_revision_6/revision_%d", test.revision), func(t *testing.T) {
 			assertTakeoverReplay(t, work, store, test.revision, test.state, 6)
 		})
 	}

@@ -112,7 +112,7 @@ func repeatedDelegationTakeover(node DelegationNode, planRevision, revision, att
 	case "running":
 		return revisionDistance == 1
 	case "accepted":
-		return revisionDistance == 2 || revisionDistance == 3
+		return revisionDistance == 1 || revisionDistance == 2
 	default:
 		return false
 	}
