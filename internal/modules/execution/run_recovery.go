@@ -25,6 +25,10 @@ func (s *Service) preTakeover(generation string) bool {
 	return generation != "" && s.PreTakeoverGenerationSource != nil && generation == s.PreTakeoverGenerationSource()
 }
 
+func (s *Service) preRetry(generation string) bool {
+	return generation != "" && s.PreRetryGenerationSource != nil && generation == s.PreRetryGenerationSource()
+}
+
 func (s *Service) withoutContext(generation string) bool {
 	return generation != "" && s.WithoutContextGenerationSource != nil && generation == s.WithoutContextGenerationSource()
 }
@@ -38,6 +42,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
+			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {

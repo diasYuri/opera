@@ -55,6 +55,40 @@ func TestSubagentCorrectionRetryStartsFreshRunAndWaitsForAcceptance(t *testing.T
 	}
 }
 
+func TestSubagentCorrectionRetryCanBeTakenOverAfterSecondRejection(t *testing.T) {
+	cfg := configuration(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	script := &correctionRetryScript{runs: map[string][]string{}, takeOverSecond: true}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return correctionRetryProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	script.work = runtime.Service.Work
+
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Fix the parser and verify the result."}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("correction retry takeover run = %+v, %v; tool errors: %s", result, err, runToolErrors(ctx, runtime, result.ID))
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair, found := findDelegationNode(plan, "repair")
+	if !found || repair.Owner != "parent" || repair.State != "accepted" || repair.Attempt != 3 || len(repair.History) != 2 {
+		t.Fatalf("takeover of corrected attempt was not accepted as the current attempt: %+v", repair)
+	}
+	if repair.History[0].Attempt != 1 || repair.History[0].State != "rejected" || repair.History[1].Attempt != 2 || repair.History[1].State != "rejected" {
+		t.Fatalf("rejected attempts were not preserved through takeover: %+v", repair.History)
+	}
+	if len(script.runs["repair"]) != 2 || script.runs["repair"][0] == script.runs["repair"][1] || !script.takeoverPreferred {
+		t.Fatalf("second rejection did not prefer takeover for the distinct retry run: runs=%v preferred=%v", script.runs["repair"], script.takeoverPreferred)
+	}
+}
+
 type correctionRetryScript struct {
 	mu                            sync.Mutex
 	rootID                        string
@@ -64,6 +98,9 @@ type correctionRetryScript struct {
 	verifyStartedBeforeAcceptance bool
 	correctionReceived            bool
 	staleReviewFenced             bool
+	takeOverSecond                bool
+	takeoverPreferred             bool
+	work                          *execmod.Work
 }
 
 type correctionRetryProvider struct {
@@ -100,7 +137,11 @@ func (p correctionRetryProvider) Stream(ctx context.Context, request providers.S
 	p.script.mu.Unlock()
 	switch turn {
 	case 0:
-		return fakeEvents(ctx, request, toolCall("retry-plan", "subagent_plan", `{"decision":"delegate","reason":"repair first and verify only accepted work","nodes":[{"id":"repair","objective":"Repair parser handling","deliverable":"A verified parser fix","owner":"child","read_scope":["internal/parser"],"write_scope":["internal/parser"]},{"id":"verify","objective":"Verify the parser repair","deliverable":"Evidence for the parser fix","owner":"child","depends_on":["repair"],"read_scope":["internal/parser"]}]}`))
+		plan := `{"decision":"delegate","reason":"repair first and verify only accepted work","nodes":[{"id":"repair","objective":"Repair parser handling","deliverable":"A verified parser fix","owner":"child","read_scope":["internal/parser"],"write_scope":["internal/parser"]},{"id":"verify","objective":"Verify the parser repair","deliverable":"Evidence for the parser fix","owner":"child","depends_on":["repair"],"read_scope":["internal/parser"]}]}`
+		if p.script.takeOverSecond {
+			plan = `{"decision":"delegate","reason":"repair and supervise the correction","nodes":[{"id":"repair","objective":"Repair parser handling","deliverable":"A verified parser fix","owner":"child","read_scope":["internal/parser"],"write_scope":["internal/parser"]}]}`
+		}
+		return fakeEvents(ctx, request, toolCall("retry-plan", "subagent_plan", plan))
 	case 1:
 		plan, err := correctionRetryPlan(request, "subagent_plan")
 		if err != nil {
@@ -133,17 +174,43 @@ func (p correctionRetryProvider) Stream(ctx context.Context, request providers.S
 		}
 		return fakeEvents(ctx, request, toolCall("retry-wait-second", "subagent_wait", mustJSON(map[string]string{"id": correctionRetryChildID(plan, "repair")})))
 	case 6:
+		if p.script.takeOverSecond {
+			return fakeEvents(ctx, request, toolCall("retry-reject-second", "subagent_review", `{"node_id":"repair","attempt":2,"decision":"reject","evidence":"The correction still misses escaped delimiter coverage."}`))
+		}
 		p.script.mu.Lock()
 		p.script.acceptIssued = true
 		p.script.mu.Unlock()
 		return fakeEvents(ctx, request, toolCall("retry-accept", "subagent_review", `{"node_id":"repair","attempt":2,"decision":"accept","evidence":"The regression check now covers escaped delimiters."}`))
 	case 7:
+		if p.script.takeOverSecond {
+			plan, err := correctionRetryPlan(request, "subagent_review")
+			if err != nil {
+				return nil, err
+			}
+			view, err := p.script.work.Supervision(ctx, request.Options.RunID)
+			if err != nil {
+				return nil, err
+			}
+			for _, assignment := range view.Assignments {
+				if !assignment.Archived && assignment.NodeID == "repair" && assignment.Attempt == 2 {
+					p.script.mu.Lock()
+					p.script.takeoverPreferred = assignment.NextAction == "takeover_preferred_or_change_retry_strategy"
+					p.script.mu.Unlock()
+				}
+			}
+			return fakeEvents(ctx, request, toolCall("retry-takeover-second", "subagent_takeover", mustJSON(map[string]any{
+				"node_id": "repair", "revision": plan.Revision, "attempt": 2,
+			})))
+		}
 		plan, err := correctionRetryPlan(request, "subagent_review")
 		if err != nil {
 			return nil, err
 		}
 		return fakeEvents(ctx, request, toolCall("retry-wait-dependent", "subagent_wait", mustJSON(map[string]string{"id": correctionRetryChildID(plan, "verify")})))
 	case 8:
+		if p.script.takeOverSecond {
+			return fakeEvents(ctx, request, toolCall("retry-accept-takeover", "subagent_review", `{"node_id":"repair","attempt":3,"decision":"accept","evidence":"The parent completed and verified the repaired parser."}`))
+		}
 		return fakeEvents(ctx, request, toolCall("retry-accept-dependent", "subagent_review", `{"node_id":"verify","attempt":1,"decision":"accept","evidence":"The accepted parser fix was verified."}`))
 	default:
 		return fakeEvents(ctx, request, ai.TextDelta{Text: "The corrected parser fix is accepted and verified."})

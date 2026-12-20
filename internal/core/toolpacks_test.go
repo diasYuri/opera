@@ -414,6 +414,71 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	}
 }
 
+func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"retry-generation.txt","content":"legacy ok"}`))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preRetryWorkPack("legacy-work-no-retry")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_takeover"); !ok {
+		t.Fatal("pre-retry composition omitted subagent_takeover")
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-retry composition registered subagent_retry")
+	}
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumed, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ResumeID: first.ID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return fixtureModelProvider{resumeProvider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := resumed.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	result, err := resumed.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("pre-retry pending approval resume result=%+v err=%v", result, err)
+	}
+	requests := resumeProvider.Requests()
+	if len(requests) == 0 {
+		t.Fatal("resumed provider received no request")
+	}
+	hasTakeover, hasRetry := false, false
+	for _, tool := range requests[0].Context.Tools {
+		switch tool.Name {
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_retry":
+			hasRetry = true
+		}
+	}
+	if !hasTakeover || hasRetry {
+		t.Fatalf("resumed pre-retry checkpoint tools takeover=%v retry=%v", hasTakeover, hasRetry)
+	}
+}
+
 func preTakeoverWorkPack(id string) ToolPack {
 	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
 		legacy := tools.NewRegistry()
@@ -423,6 +488,29 @@ func preTakeoverWorkPack(id string) ToolPack {
 		}
 		for _, descriptor := range legacy.List() {
 			if descriptor.Name == "subagent_takeover" || descriptor.Name == "subagent_retry" {
+				continue
+			}
+			_, handler, ok := legacy.Get(descriptor.Name)
+			if !ok {
+				return errors.New("legacy work handler disappeared during composition")
+			}
+			if err := registry.Add(descriptor, handler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+}
+
+func preRetryWorkPack(id string) ToolPack {
+	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
+		legacy := tools.NewRegistry()
+		defer func() { _ = legacy.Close(ctx) }()
+		if err := pack.Work.Register(legacy); err != nil {
+			return err
+		}
+		for _, descriptor := range legacy.List() {
+			if descriptor.Name == "subagent_retry" {
 				continue
 			}
 			_, handler, ok := legacy.Get(descriptor.Name)

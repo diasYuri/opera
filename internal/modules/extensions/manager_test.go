@@ -90,8 +90,12 @@ func TestHistoricalToolGenerationsMatchCompositionsWithoutTakeover(t *testing.T)
 	}
 
 	current, _ := makeManager()
+	preRetry, _ := makeManager("subagent_retry")
 	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry")
 	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", execution.SessionContextReadToolName)
+	if got := current.PreRetryGeneration(); got != preRetry.ToolGeneration() {
+		t.Fatalf("pre-retry generation = %q, genuine pre-retry composition = %q", got, preRetry.ToolGeneration())
+	}
 	if got := current.PreTakeoverGeneration(); got != preTakeover.ToolGeneration() {
 		t.Fatalf("pre-takeover generation = %q, genuine pre-takeover composition = %q", got, preTakeover.ToolGeneration())
 	}

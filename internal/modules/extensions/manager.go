@@ -307,6 +307,22 @@ func (m *Manager) PreTakeoverGeneration() string {
 	return m.preTakeoverLocked(m.Registry.List())
 }
 
+func (m *Manager) PreRetryGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preRetryLocked(m.Registry.List())
+}
+
+func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
+	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return tool.Name == "subagent_retry"
+	})
+	if len(previous) == len(descriptors) {
+		return ""
+	}
+	return m.toolGenerationLocked(previous)
+}
+
 func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	if m.PreTakeoverView == nil {
 		return ""

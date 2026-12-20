@@ -55,6 +55,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.WithoutContextGenerationSource = extensions.WithoutContextGeneration
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
 		service.PreTakeoverGenerationSource = extensions.PreTakeoverGeneration
+		service.PreRetryGenerationSource = extensions.PreRetryGeneration
 		service.PreContextReadGenerationSource = extensions.PreContextReadGeneration
 		if !opts.Management {
 			service.ModelInfo = opts.ProviderCatalog.KnownModel(cfg.String("provider"), cfg.String("model"))

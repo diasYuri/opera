@@ -133,7 +133,7 @@ func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node De
 		}
 		return fmt.Errorf("load assignment child before takeover: %w", err)
 	}
-	if child.ParentID != parent || child.attempt != node.Attempt {
+	if child.ID != node.ChildID || child.ParentID != parent {
 		return ErrDelegationPlanConflict
 	}
 	if node.State == "rejected" && child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
