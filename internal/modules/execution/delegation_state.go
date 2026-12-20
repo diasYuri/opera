@@ -228,6 +228,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.State = prior.State
 			node.ChildID = prior.ChildID
 			node.Attempt = prior.Attempt
+			node.History = append([]DelegationAttempt(nil), prior.History...)
 			node.Evidence = prior.Evidence
 			node.Rejected = prior.Rejected
 		}
@@ -279,6 +280,7 @@ func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.Attempt, right.Attempt = 0, 0
 	left.Evidence, right.Evidence = "", ""
 	left.Rejected, right.Rejected = "", ""
+	left.History, right.History = nil, nil
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)
 	return string(a) == string(b)

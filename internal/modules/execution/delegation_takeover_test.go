@@ -1,0 +1,194 @@
+package execution
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/diasYuri/y/pkg/agent"
+)
+
+func TestTakeoverPreservesAssignmentIdentityAndFencesPriorAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir(), Store: &supervisorExecutionStore{}}
+	plan := DelegationPlan{
+		ParentID: "root",
+		Revision: 4,
+		Decision: "delegate",
+		Nodes: []DelegationNode{
+			{ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair", Owner: "child", State: "blocked", ChildID: "child-repair", Attempt: 1, Rejected: "child stopped before verification"},
+			{ID: "verify", TaskID: "task-verify", Objective: "Verify the repair", Deliverable: "A verified result", Owner: "child", State: "pending", DependsOn: []string{"repair"}},
+		},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	child := Child{ID: "child-repair", ParentID: "root", Status: ChildFailed, attempt: 1, Outcome: Result{ID: "child-repair", State: "failed", ExitCode: 1}}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+
+	taken, err := work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, ok := delegationNodeByID(taken, "repair")
+	if !ok || current.ID != "repair" || current.Owner != "parent" || current.State != "running" || current.Attempt != 2 || current.ChildID != "" {
+		t.Fatalf("takeover did not preserve identity and fence the child run: %+v", current)
+	}
+	if len(current.History) != 1 || current.History[0].ChildID != child.ID || current.History[0].Attempt != 1 || current.History[0].State != "blocked" {
+		t.Fatalf("prior execution was not archived: %+v", current.History)
+	}
+	dependent, _ := delegationNodeByID(taken, "verify")
+	if dependent.State != "pending" || dependent.ChildID != "" {
+		t.Fatalf("takeover released dependent work without acceptance: %+v", dependent)
+	}
+
+	repeated, err := work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+	if err != nil || repeated.Revision != taken.Revision || len(repeated.Nodes[0].History) != 1 {
+		t.Fatalf("identical takeover was not idempotent: plan=%+v err=%v", repeated, err)
+	}
+
+	child.Status = ChildCompleted
+	child.Outcome = Result{ID: child.ID, State: "completed", ExitCode: 0, Text: "late result"}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := work.refreshDelegationChildren(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, _ = delegationNodeByID(refreshed, "repair")
+	if current.Owner != "parent" || current.Attempt != 2 || current.State != "running" || len(current.History) != 1 {
+		t.Fatalf("late prior completion changed the takeover: %+v", current)
+	}
+	if current.History[0].ChildID != child.ID || current.History[0].State != "blocked" {
+		t.Fatalf("late completion rewrote archived history: %+v", current.History[0])
+	}
+}
+
+func TestTakeoverRejectsForeignAndStaleReferences(t *testing.T) {
+	ctx := context.Background()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	if _, err := work.TakeoverDelegationNode(ctx, "foreign-parent", "repair", 4, 1); err == nil {
+		t.Fatal("foreign parent took over an assignment")
+	}
+	for _, test := range []struct {
+		name     string
+		revision uint64
+		attempt  uint64
+	}{
+		{name: "stale plan revision", revision: 3, attempt: 1},
+		{name: "stale attempt", revision: 4, attempt: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := work.TakeoverDelegationNode(ctx, "root", "repair", test.revision, test.attempt); err == nil {
+				t.Fatal("stale takeover reference was accepted")
+			}
+			current, err := work.GetDelegationPlan(ctx, "root")
+			if err != nil || current.Revision != 4 || current.Nodes[0].Owner != "child" {
+				t.Fatalf("stale takeover changed the plan: %+v err=%v", current, err)
+			}
+		})
+	}
+	doc, err := store.Get(ctx, delegationPlanKind, "root")
+	if err != nil || doc.Version == 0 {
+		t.Fatalf("plan record disappeared: %+v err=%v", doc, err)
+	}
+}
+
+func TestConcurrentTakeoverIsSingleAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	work, _, _ := takeoverFixture(t, "rejected", "completed", nil)
+	const callers = 16
+	results := make(chan DelegationPlan, callers)
+	errorsFound := make(chan error, callers)
+	var wait sync.WaitGroup
+	for range callers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			plan, err := work.TakeoverDelegationNode(ctx, "root", "repair", 4, 1)
+			if err != nil {
+				errorsFound <- err
+				return
+			}
+			results <- plan
+		}()
+	}
+	wait.Wait()
+	close(results)
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Errorf("concurrent takeover failed: %v", err)
+	}
+	var revision uint64
+	count := 0
+	for plan := range results {
+		count++
+		if revision == 0 {
+			revision = plan.Revision
+		}
+		if plan.Revision != revision || len(plan.Nodes[0].History) != 1 || plan.Nodes[0].Attempt != 2 {
+			t.Errorf("concurrent result differs from the single takeover: %+v", plan)
+		}
+	}
+	if count != callers || revision != 5 {
+		t.Fatalf("successful idempotent takeovers=%d revision=%d, want %d at revision 5", count, revision, callers)
+	}
+}
+
+func TestTakeoverBlocksPendingAndUncertainEffects(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		state      string
+		operations []agent.OperationRecord
+	}{
+		{name: "pending operation", state: "failed", operations: []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}}},
+		{name: "in doubt child", state: "in_doubt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			work, _, _ := takeoverFixture(t, "blocked", test.state, test.operations)
+			if _, err := work.TakeoverDelegationNode(context.Background(), "root", "repair", 4, 1); !errors.Is(err, agent.ErrOperationInDoubt) {
+				t.Fatalf("uncertain child effect takeover error = %v", err)
+			}
+			plan, err := work.GetDelegationPlan(context.Background(), "root")
+			if err != nil || plan.Revision != 4 || plan.Nodes[0].Owner != "child" {
+				t.Fatalf("blocked effect changed assignment: %+v err=%v", plan, err)
+			}
+		})
+	}
+}
+
+func takeoverFixture(t *testing.T, state, outcomeState string, operations []agent.OperationRecord) (*Work, *delegationMemoryRecords, DelegationPlan) {
+	t.Helper()
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	serviceStore := &supervisorExecutionStore{operations: operations}
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: t.TempDir(), Store: serviceStore}
+	exitCode := 1
+	status := ChildFailed
+	if state == "rejected" {
+		status = ChildCompleted
+		exitCode = 0
+	}
+	if outcomeState == "in_doubt" {
+		status = ChildFailed
+		exitCode = 4
+	}
+	plan := DelegationPlan{ParentID: "root", Revision: 4, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair", Owner: "child", State: state, ChildID: "child-repair", Attempt: 1, Rejected: "child stopped before verification"},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	child := Child{ID: "child-repair", ParentID: "root", Status: status, attempt: 1, Outcome: Result{ID: "child-repair", State: outcomeState, ExitCode: exitCode}}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	return work, store, plan
+}

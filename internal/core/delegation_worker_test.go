@@ -1813,6 +1813,177 @@ func TestRejectedReviewReplansWorktree(t *testing.T) {
 	}
 }
 
+type takeoverScriptProvider struct {
+	*providertest.FakeProvider
+	mu                          sync.Mutex
+	root                        string
+	rootTurn                    int
+	childCalls                  int
+	sawBlockedAttempt           bool
+	sawParentTakeover           bool
+	sawParentRead               bool
+	sawExplicitParentAcceptance bool
+	sawDependentRun             bool
+	sawDependentAcceptance      bool
+	dependentRunID              string
+}
+
+func (p *takeoverScriptProvider) ID() string { return "openai" }
+
+func (p *takeoverScriptProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
+	p.mu.Lock()
+	if p.root == "" {
+		p.root = request.Options.RunID
+	}
+	if request.Options.RunID != p.root {
+		p.childCalls++
+		childCall := p.childCalls
+		if childCall == 2 {
+			p.sawDependentRun = true
+			p.dependentRunID = request.Options.RunID
+		}
+		p.mu.Unlock()
+		if childCall == 1 {
+			return nil, errors.New("scripted child provider failure")
+		}
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Dependent verification completed."})
+	}
+	turn := p.rootTurn
+	p.rootTurn++
+	p.mu.Unlock()
+
+	switch turn {
+	case 0:
+		return fakeEvents(ctx, request, toolCall("plan", "subagent_plan", `{"decision":"delegate","reason":"repair then verify","nodes":[{"id":"repair","objective":"Repair the finding locally","deliverable":"A verified repair","owner":"child","read_scope":["docs"]},{"id":"verify","objective":"Verify the parent repair","deliverable":"A verified result","owner":"child","depends_on":["repair"],"read_scope":["docs"]}]}`))
+	case 1:
+		return fakeEvents(ctx, request, toolCall("wait-initial", "subagent_wait", `{}`))
+	case 2:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Inspect the blocked child and continue the assignment."})
+	case 3:
+		return fakeEvents(ctx, request, toolCall("list-blocked-child", "subagent_list", `{}`))
+	case 4:
+		item, ok := takeoverChildResult(request, "repair")
+		if !ok || item.Owner != "child" || item.DeliveryState != "blocked" || item.Attempt != 1 || item.Revision == 0 {
+			return nil, fmt.Errorf("subagent_list omitted the blocked assignment, attempt, or plan revision: %+v", item)
+		}
+		p.mu.Lock()
+		p.sawBlockedAttempt = true
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("takeover-repair", "subagent_takeover", mustJSON(map[string]any{
+			"node_id": "repair", "revision": item.Revision, "attempt": item.Attempt,
+		})))
+	case 5:
+		return fakeEvents(ctx, request, toolCall("read-parent-fixture", "read_file", `{"path":"takeover-fixture.txt"}`))
+	case 6:
+		if !toolResultContains(request, "read_file", "parent takeover evidence") || !toolResultContains(request, "subagent_takeover", `"owner":"parent"`) || !toolResultContains(request, "subagent_takeover", `"state":"pending"`) {
+			return nil, errors.New("parent did not inspect evidence or takeover did not keep the dependency pending")
+		}
+		p.mu.Lock()
+		p.sawParentTakeover = true
+		p.sawParentRead = true
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("accept-parent-attempt", "subagent_review", `{"node_id":"repair","attempt":2,"decision":"accept","evidence":"The parent inspected takeover-fixture.txt and verified the repair."}`))
+	case 7:
+		return fakeEvents(ctx, request, toolCall("list-dependent", "subagent_list", `{}`))
+	case 8:
+		item, ok := takeoverChildResult(request, "verify")
+		if !ok || item.Owner != "child" || item.Revision == 0 {
+			return nil, fmt.Errorf("dependent child was not admitted after explicit acceptance: %+v", item)
+		}
+		p.mu.Lock()
+		p.sawExplicitParentAcceptance = toolResultContains(request, "subagent_review", `"state":"accepted"`)
+		p.dependentRunID = item.ID
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, toolCall("wait-dependent", "subagent_wait", mustJSON(map[string]string{"id": item.ID})))
+	case 9:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The dependent verification has settled."})
+	case 10:
+		return fakeEvents(ctx, request, toolCall("accept-dependent", "subagent_review", `{"node_id":"verify","attempt":1,"decision":"accept","evidence":"The dependent scripted verification completed."}`))
+	case 11:
+		p.mu.Lock()
+		p.sawDependentAcceptance = toolResultContains(request, "subagent_review", `"state":"accepted"`)
+		p.mu.Unlock()
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The parent takeover and explicit dependency acceptance are complete."})
+	case 12:
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "The accepted dependent result was inspected and the task is complete."})
+	default:
+		return nil, fmt.Errorf("unexpected parent provider turn %d: %s", turn, requestText(request))
+	}
+}
+
+type takeoverChildSummary struct {
+	ID            string `json:"id"`
+	Attempt       uint64 `json:"attempt"`
+	NodeID        string `json:"node_id"`
+	Owner         string `json:"assignment_owner"`
+	DeliveryState string `json:"delivery_state"`
+	Revision      uint64 `json:"plan_revision"`
+}
+
+func takeoverChildResult(request providers.StreamRequest, nodeID string) (takeoverChildSummary, bool) {
+	for _, message := range request.Context.Messages {
+		if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
+			continue
+		}
+		for _, block := range message.ToolResult.Content {
+			var children []takeoverChildSummary
+			if json.Unmarshal([]byte(block.Text), &children) != nil {
+				continue
+			}
+			for _, child := range children {
+				if child.NodeID == nodeID {
+					return child, true
+				}
+			}
+		}
+	}
+	return takeoverChildSummary{}, false
+}
+
+func TestParentTakesOverAndAcceptsAssignmentThroughExecute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cfg := configuration(t)
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "takeover-fixture.txt"), []byte("parent takeover evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	provider := &takeoverScriptProvider{FakeProvider: providertest.NewFakeProvider()}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "delegate repair then verify"}, nil)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("takeover flow did not complete: result=%+v err=%v", result, err)
+	}
+	provider.mu.Lock()
+	sawBlockedAttempt := provider.sawBlockedAttempt
+	sawParentTakeover := provider.sawParentTakeover
+	sawParentRead := provider.sawParentRead
+	sawExplicitParentAcceptance := provider.sawExplicitParentAcceptance
+	sawDependentRun := provider.sawDependentRun
+	sawDependentAcceptance := provider.sawDependentAcceptance
+	provider.mu.Unlock()
+	if !sawBlockedAttempt || !sawParentTakeover || !sawParentRead || !sawExplicitParentAcceptance || !sawDependentRun || !sawDependentAcceptance {
+		t.Fatalf("scripted service missed takeover or acceptance: blocked=%v takeover=%v read=%v accepted=%v dependent=%v dependentAccepted=%v", sawBlockedAttempt, sawParentTakeover, sawParentRead, sawExplicitParentAcceptance, sawDependentRun, sawDependentAcceptance)
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repair, repairFound := findDelegationNode(plan, "repair")
+	verify, verifyFound := findDelegationNode(plan, "verify")
+	if !repairFound || !verifyFound || repair.Owner != "parent" || repair.State != "accepted" || repair.Attempt != 2 || len(repair.History) != 1 || repair.History[0].ChildID == "" || repair.ChildID != "" {
+		t.Fatalf("parent-owned assignment lost identity or archived attempt: %+v", repair)
+	}
+	if verify.Owner != "child" || verify.State != "accepted" || verify.ChildID == "" {
+		t.Fatalf("dependent assignment was not released and accepted: %+v", verify)
+	}
+}
+
 func TestParentCanReadGitPathsBeyondReplacementAssignment(t *testing.T) {
 	cfg := configuration(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

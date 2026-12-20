@@ -54,6 +54,29 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
+	takeoverSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":0}},"required":["node_id","revision","attempt"],"additionalProperties":false}`)
+	if err := registry.Add(tools.ToolDescriptor{
+		Name: "subagent_takeover", Description: "Atomically take over a blocked or rejected assignment as its parent while preserving the assignment ID and archiving the prior attempt. Supply the current plan revision and attempt from supervision; pending or uncertain effects block takeover.", InputSchema: takeoverSchema,
+	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+		if w.delegationModeForRun(request.RunID) != delegationPlanned {
+			return tools.ToolResponse{}, errors.New("delegation takeover is unavailable for this execution generation")
+		}
+		var input struct {
+			NodeID   string `json:"node_id"`
+			Revision uint64 `json:"revision"`
+			Attempt  uint64 `json:"attempt"`
+		}
+		if err := json.Unmarshal(request.Arguments, &input); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("decode delegation takeover: %w", err)
+		}
+		if input.Revision == 0 {
+			return tools.ToolResponse{}, errors.New("delegation takeover requires the current plan revision")
+		}
+		plan, err := w.TakeoverDelegationNode(ctx, request.RunID, input.NodeID, input.Revision, input.Attempt)
+		return delegationToolResponse(plan, err)
+	})); err != nil {
+		return err
+	}
 	reviewSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"Child attempt being reviewed. Defaults to the first attempt."},"decision":{"type":"string","enum":["accept","reject"]},"evidence":{"type":"string"}},"required":["node_id","decision","evidence"],"additionalProperties":false}`)
 	return registry.Add(tools.ToolDescriptor{
 		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,

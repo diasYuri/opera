@@ -1,7 +1,7 @@
 # ADR 016 — Delegação local e supervisão por padrão
 
 Status: aceita.
-Data: 2026-12-16.
+Data: 2026-12-19.
 
 ## Contexto
 
@@ -25,10 +25,20 @@ prontos e sem conflito de escopo entram na fila. Resultado de filho não libera
 dependentes: o pai inspeciona evidência e aceita ou rejeita cada tentativa com
 `subagent_review`. A omissão de `attempt` equivale à tentativa 1; depois de uma
 retomada ou retry, a revisão precisa informar o número vigente. Uma rejeição não
-autoriza replay de efeitos. O pai revisa o plano com um novo ID por entrega
-rejeitada, preservando a task e os demais nós comprometidos. Pode assumir a
-correção ou delegá-la. O plano arquiva a tentativa e o motivo da rejeição,
-reserva o ID antigo e exclui a entrega rejeitada da síntese final.
+autoriza replay de efeitos. Para continuar uma atribuição bloqueada ou rejeitada
+como pai, `subagent_takeover` valida o dono do plano, a revisão esperada, a
+tentativa vigente e o estado final do filho, e faz uma transição por CAS. A
+identidade lógica e o ID da atribuição permanecem; o número de tentativa avança,
+a referência ao run anterior sai da tentativa vigente e seu ID, proprietário,
+estado e evidência ficam no histórico da atribuição. O run anterior não é
+retomado. A transição é idempotente para a mesma revisão e tentativa e não
+altera dependências. Só o aceite explícito da tentativa do pai libera trabalho
+dependente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloqueiam a
+transferência até reconciliação explícita. Quando o pai precisa alterar escopo
+ou delegar uma nova execução, pode revisar o plano com um novo ID por entrega
+rejeitada, preservando a task e os demais nós comprometidos. Nesse caso, o
+plano arquiva a atribuição anterior em `RejectedHistory`, reserva o ID antigo
+e exclui a entrega rejeitada da síntese final.
 
 Repetir a mesma decisão para a mesma tentativa e evidência retorna o plano atual
 sem gravar uma nova decisão. Uma referência arquivada permanece consultável e,
@@ -76,12 +86,17 @@ posse de processo.
 
 ### Compatibilidade
 
-Execuções novas usam o planejador por padrão. Na retomada, o host compara a
-geração persistida com os descritores atuais e as combinações históricas sem
-o pacote de contexto ou sem as quatro novas ferramentas. O filtro de ferramentas
-e a identidade da runtime view respeitam a geração original. Outros digests
-incompatíveis continuam bloqueando a retomada. Preservar os dados da árvore
-e restaurar uma composição compatível nesse caso.
+Execuções novas usam o planejador por padrão. `subagent_takeover` altera o
+conjunto de descritores e, portanto, a geração de ferramentas das novas
+composições. Checkpoints anteriores conservam a geração fixada: filtros e
+identidade da runtime view não anunciam nem aceitam `subagent_takeover` em
+gerações legadas. Os caminhos existentes de retomada compatível continuam
+válidos, sem reescrever IDs ou dados históricos; outros digests incompatíveis
+continuam bloqueando a retomada. Para usar takeover em uma execução legada,
+retome com a composição original e mantenha o fluxo de supervisão disponível
+naquela geração, ou inicie uma execução compatível com o descritor atual.
+Preservar os dados da árvore e restaurar uma composição compatível quando
+necessário.
 
 Alterar as referências embutidas da skill `opera` mudaria seu digest fixado.
 Conforme ADR 012, checkpoints que dependem do conteúdo anterior podem precisar do
@@ -93,7 +108,10 @@ inalterado o bundle builtin.
 Os relatórios 01–07 registram testes dirigidos offline para preservação do
 registro legado, idempotência/CAS, planos inválidos sem admissão parcial,
 aceitação antes de dependências, scopes, ACL/deduplicação do quadro, locks de
-processo, recuperação de checkpoint/operação incerta e projeções redigidas. Há
+processo, recuperação de checkpoint/operação incerta e projeções redigidas. O
+takeover cobre CAS concorrente, repetição idempotente, tentativa obsoleta,
+conclusão atrasada, bloqueio por efeito pendente/incerto, a ferramenta registrada
+e as projeções de CLI e TUI. Há
 barreiras determinísticas para sobreposição de filhos e teste de recuperação
 após morte de subprocesso. Os resultados detalhados e falhas conhecidas estão em
 [F3 validation](../f3-validation.md).

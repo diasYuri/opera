@@ -14,10 +14,13 @@ import (
 )
 
 type SubagentItem struct {
-	ID      string
-	Name    string
-	Status  string
-	Elapsed *time.Duration
+	ID       string
+	Name     string
+	Owner    string
+	Status   string
+	Attempt  uint64
+	Archived bool
+	Elapsed  *time.Duration
 }
 
 type SubagentSnapshotReader interface {
@@ -66,7 +69,7 @@ func (m model) scheduleSubagentTick() tea.Cmd {
 
 func (m model) hasPendingSubagents() bool {
 	for _, item := range m.subagents {
-		if item.Status == "queued" || item.Status == "running" || item.Status == "interrupted" {
+		if item.Owner != "parent" && !item.Archived && (item.Status == "queued" || item.Status == "running" || item.Status == "interrupted") {
 			return true
 		}
 	}
@@ -187,10 +190,16 @@ func (m model) agentRows(rows int, header bool) string {
 	var open []rowData
 	running, nameWidth, timerWidth := 0, 0, 6
 	for _, item := range m.subagents {
+		if item.Archived {
+			continue
+		}
 		switch item.Status {
 		case "accepted", "rejected", "canceled":
 			continue
 		case "running":
+			if item.Owner == "parent" {
+				break
+			}
 			running++
 		}
 		item.Name = activityPreview(item.Name)
@@ -227,6 +236,13 @@ func (m model) agentRows(rows int, header bool) string {
 		label := activityPreview(item.Status)
 		switch item.Status {
 		case "running":
+			if item.Owner == "parent" {
+				label = "Parent owns assignment"
+				if item.Attempt > 0 {
+					label += fmt.Sprintf(" · attempt %d", item.Attempt)
+				}
+				break
+			}
 			label = "Working"
 			if current := m.run.childActivity[item.ID].text; current != "" {
 				label = current
@@ -238,6 +254,9 @@ func (m model) agentRows(rows int, header bool) string {
 		}
 		if label == "" {
 			label = "unknown"
+		}
+		if item.Owner == "child" && item.Attempt > 0 {
+			label += fmt.Sprintf(" · attempt %d", item.Attempt)
 		}
 		row := "  " + t.text.Bold(true).Render(name) + strings.Repeat(" ", nameWidth-ansi.StringWidth(name))
 		if width >= nameWidth+timerWidth+8+6 {

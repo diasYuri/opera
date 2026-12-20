@@ -28,7 +28,7 @@ func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *te
 		Decision: "delegate", Reason: "private free-form plan rationale",
 		Nodes: []DelegationNode{{
 			ID: "inspect-cli", Objective: "private node objective", Deliverable: "private deliverable",
-			Owner: "private-plan-owner", State: "review", ChildID: child.ID, Attempt: 2,
+			Owner: "child", State: "review", ChildID: child.ID, Attempt: 2,
 			Evidence: "private acceptance evidence", Rejected: "private rejected text",
 		}},
 	}
@@ -47,7 +47,7 @@ func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *te
 	for _, private := range []string{
 		"private-child-name", "private-request-name", "private child prompt", "private result text",
 		"private-process-owner", "private free-form plan rationale", "private node objective",
-		"private deliverable", "private-plan-owner", "private acceptance evidence", "private rejected text",
+		"private deliverable", "private acceptance evidence", "private rejected text",
 	} {
 		if strings.Contains(string(raw), private) {
 			t.Fatalf("supervision projection exposed %q: %s", private, raw)
@@ -60,8 +60,45 @@ func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *te
 		t.Fatalf("assignment count = %d", len(view.Assignments))
 	}
 	assignment := view.Assignments[0]
-	if assignment.State != "review" || assignment.Reason != "awaiting_parent_review" || assignment.Attempt != 2 || !assignment.Evidence.Available || assignment.NextAction != "inspect_evidence_and_review" {
+	if assignment.State != "review" || assignment.AssignmentOwner != "child" || assignment.Reason != "awaiting_parent_review" || assignment.Attempt != 2 || !assignment.Evidence.Available || assignment.NextAction != "inspect_evidence_and_review" {
 		t.Fatalf("unexpected assignment projection: %+v", assignment)
+	}
+}
+
+func TestSupervisionProjectsTakeoverHistoryAndCurrentOwner(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	child := Child{ID: "old-child", ParentID: "root", Status: ChildCompleted, attempt: 1, Outcome: Result{ID: "old-child", State: "completed", Text: "private old result"}}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 5, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "repair", Owner: "parent", State: "running", Attempt: 2, History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: "old-child", Rejected: "verification missing"}}},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 2 {
+		t.Fatalf("takeover projection omitted an archived attempt: %+v", view.Assignments)
+	}
+	archived, current := view.Assignments[0], view.Assignments[1]
+	if archived.NodeID != "repair" || archived.RunID != child.ID || archived.AssignmentOwner != "child" || archived.Attempt != 1 || !archived.Archived || archived.CurrentNodeID != "repair" || archived.CurrentAttempt != 2 {
+		t.Fatalf("archived takeover attempt = %+v", archived)
+	}
+	if current.NodeID != "repair" || current.AssignmentOwner != "parent" || current.Attempt != 2 || current.State != "running" || current.RunID != "" {
+		t.Fatalf("current takeover projection = %+v", current)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "private old result") || strings.Contains(string(raw), "process-owner") {
+		t.Fatalf("takeover projection exposed private execution data: %s", raw)
 	}
 }
 
@@ -70,6 +107,7 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 2, 1)
 	for _, child := range []Child{
+		{ID: "very-old-run", ParentID: "root-run", Status: ChildFailed, Outcome: Result{State: "failed", ExitCode: 1}, attempt: 1},
 		{ID: "rejected-run", ParentID: "root-run", Status: ChildCompleted, Outcome: Result{State: "completed", Text: "rejected private result"}, attempt: 1},
 		{ID: "current-run", ParentID: "root-run", Status: ChildCompleted, Outcome: Result{State: "completed", Text: "current private result"}, attempt: 1},
 	} {
@@ -80,7 +118,7 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 	plan := DelegationPlan{
 		ParentID: "root-run", RootID: "root-run", Workspace: "/workspace", Revision: 2,
 		Decision:        "delegate",
-		RejectedHistory: []DelegationNode{{ID: "old-review", TaskID: "task-1", Owner: "child", State: "rejected", ChildID: "rejected-run", Attempt: 1, Rejected: "missing check", SupersededBy: "retry-review"}},
+		RejectedHistory: []DelegationNode{{ID: "old-review", TaskID: "task-1", Owner: "child", State: "rejected", ChildID: "rejected-run", Attempt: 2, Rejected: "missing check", SupersededBy: "retry-review", History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: "very-old-run"}}}},
 		Nodes:           []DelegationNode{{ID: "retry-review", TaskID: "task-1", Owner: "child", State: "review", ChildID: "current-run", Attempt: 1}},
 	}
 	if err := store.Put(ctx, delegationPlanKind, "root-run", plan); err != nil {
@@ -91,8 +129,8 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Assignments) != 2 {
-		t.Fatalf("assignments = %+v, want archived delivery and current attempt", view.Assignments)
+	if len(view.Assignments) != 3 {
+		t.Fatalf("assignments = %+v, want archived delivery, prior attempt, and current attempt", view.Assignments)
 	}
 	archived := view.Assignments[0]
 	if archived.NodeID != "old-review" || archived.RunID != "rejected-run" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry-review" || archived.CurrentAttempt != 1 {
@@ -101,7 +139,11 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 	if archived.Legacy || archived.NextAction != "inspect_history_and_current_attempt" {
 		t.Fatalf("archived child was projected as a legacy review: %+v", archived)
 	}
-	current := view.Assignments[1]
+	prior := view.Assignments[1]
+	if prior.NodeID != "old-review" || prior.RunID != "very-old-run" || prior.AssignmentOwner != "child" || prior.Attempt != 1 || !prior.Archived || prior.CurrentNodeID != "retry-review" || prior.CurrentOwner != "child" {
+		t.Fatalf("nested archived attempt projection = %+v", prior)
+	}
+	current := view.Assignments[2]
 	if current.NodeID != "retry-review" || current.State != "review" || current.RunState != "completed" || current.DeliveryState != "awaiting_review" || current.Archived {
 		t.Fatalf("current attempt projection = %+v", current)
 	}
@@ -303,7 +345,7 @@ func TestInspectedChildKeepsStateButDropsPromptAndOutcomeText(t *testing.T) {
 	}
 }
 
-func TestSupervisionRetryProjectionDoesNotExposeOwner(t *testing.T) {
+func TestSupervisionRetryProjectionExcludesProcessOwner(t *testing.T) {
 	child := Child{
 		ID: "retry-child", Status: ChildInterrupted, retryAt: time.Now().Add(time.Minute),
 		Outcome: Result{State: "interrupted"}, owner: "private-owner-token", retryCount: 1,
@@ -313,7 +355,7 @@ func TestSupervisionRetryProjectionDoesNotExposeOwner(t *testing.T) {
 		t.Fatalf("retry projection = %+v", assignment)
 	}
 	raw, _ := json.Marshal(assignment)
-	if strings.Contains(string(raw), "private-owner-token") || strings.Contains(string(raw), "retry_count") || strings.Contains(string(raw), "owner") {
+	if strings.Contains(string(raw), "private-owner-token") || strings.Contains(string(raw), "retry_count") || !strings.Contains(string(raw), `"assignment_owner":"child"`) {
 		t.Fatalf("projection exposed ownership data: %s", raw)
 	}
 }

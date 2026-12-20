@@ -860,23 +860,23 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
 	}
 	if len(rejected) > 0 {
-		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons. Submit the complete revised subagent_plan, replacing each rejected node with a fresh ID and the same task_id. Correct the scope or take over with owner parent. Update dependencies and keep other committed nodes unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_takeover with the existing node ID, current attempt, and plan revision to preserve its identity and archive the old attempt, or submit a complete revised subagent_plan with a fresh ID and the same task_id when changing scope or delegating a retry. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require replacement via subagent_plan", strings.Join(rejected, ", "))
+				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require takeover or replacement", strings.Join(rejected, ", "))
 			}
 		}
 	}
 	if len(failed) > 0 {
-		text = fmt.Sprintf("Failed child assignments: %s. First inspect the current attempt for each assignment with subagent_list or subagent_wait, then reject that attempt with subagent_review and a reason, using its current attempt number. Only after the rejection, submit a complete revised subagent_plan that replaces each failed node with a new node ID and preserves the same task_id value. Preserve unchanged committed nodes and dependencies, or take over with owner parent. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		text = fmt.Sprintf("Failed child assignments: %s. inspect the current attempt for each assignment with subagent_list or subagent_wait. Call subagent_takeover with its existing node ID, current plan revision, and attempt to continue as the parent; pending approvals or uncertain effects must be reconciled first. If you reject a completed result, use subagent_review with its current attempt, then take over or submit a complete revised subagent_plan with a new node ID and the same task_id when changing scope or delegating a retry. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
 		if len(rejected) > 0 {
 			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and replanning", strings.Join(failed, ", "))
+				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and takeover or replanning", strings.Join(failed, ", "))
 			}
 		}
 	}

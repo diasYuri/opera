@@ -1,0 +1,137 @@
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/diasYuri/opera/internal/modules/records"
+	"github.com/diasYuri/y/pkg/agent"
+)
+
+func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string, revision, attempt uint64) (DelegationPlan, error) {
+	if w.delegationModeForRun(parent) != delegationPlanned {
+		return DelegationPlan{}, errors.New("delegation takeover is not enabled for this execution")
+	}
+	if parent == "" || nodeID == "" {
+		return DelegationPlan{}, errors.New("delegation takeover requires a parent and assignment ID")
+	}
+	store, ok := w.Store.(versionedRecords)
+	if !ok {
+		return DelegationPlan{}, errors.New("delegation takeover requires a versioned record store")
+	}
+	for range 8 {
+		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
+		if err != nil {
+			return DelegationPlan{}, err
+		}
+		var plan DelegationPlan
+		if err := json.Unmarshal(doc.Data, &plan); err != nil {
+			return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
+		}
+		if plan.ParentID != parent {
+			return DelegationPlan{}, errors.New("delegation plan does not belong to this parent")
+		}
+		index := -1
+		for i := range plan.Nodes {
+			if plan.Nodes[i].ID == nodeID {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return DelegationPlan{}, errors.New("delegation assignment does not belong to this parent")
+		}
+		node := plan.Nodes[index]
+		if repeatedDelegationTakeover(node, attempt) {
+			return plan, nil
+		}
+		if plan.Revision != revision {
+			return DelegationPlan{}, fmt.Errorf("delegation plan revision %d is stale; inspect current revision %d", revision, plan.Revision)
+		}
+		if node.Attempt != attempt {
+			return DelegationPlan{}, fmt.Errorf("takeover refers to attempt %d; current attempt is %d", attempt, node.Attempt)
+		}
+		if node.Owner != "child" || node.State != "blocked" && node.State != "rejected" {
+			return DelegationPlan{}, errors.New("only a blocked or rejected child assignment can be taken over")
+		}
+		if err := w.validateTakeoverChild(ctx, parent, node); err != nil {
+			return DelegationPlan{}, err
+		}
+		plan.Nodes[index].History = append(plan.Nodes[index].History, DelegationAttempt{
+			Attempt:  node.Attempt,
+			Owner:    node.Owner,
+			State:    node.State,
+			ChildID:  node.ChildID,
+			Evidence: node.Evidence,
+			Rejected: node.Rejected,
+		})
+		plan.Nodes[index].Owner = "parent"
+		plan.Nodes[index].State = "running"
+		plan.Nodes[index].Attempt++
+		if plan.Nodes[index].Attempt == 0 {
+			plan.Nodes[index].Attempt = 1
+		}
+		plan.Nodes[index].ChildID = ""
+		plan.Nodes[index].Evidence = ""
+		plan.Nodes[index].Rejected = ""
+		plan.Revision++
+		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
+			continue
+		} else if err != nil {
+			return DelegationPlan{}, err
+		}
+		return plan, nil
+	}
+	return DelegationPlan{}, ErrDelegationPlanConflict
+}
+
+func repeatedDelegationTakeover(node DelegationNode, attempt uint64) bool {
+	if node.Owner != "parent" || node.State != "running" || node.ChildID != "" || len(node.History) == 0 {
+		return false
+	}
+	prior := node.History[len(node.History)-1]
+	nextAttempt := attempt + 1
+	if nextAttempt == 0 {
+		nextAttempt = 1
+	}
+	return node.Attempt == nextAttempt && prior.Owner == "child" && prior.Attempt == attempt && (prior.State == "blocked" || prior.State == "rejected")
+}
+
+func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node DelegationNode) error {
+	if node.ChildID == "" {
+		return nil
+	}
+	child, err := w.child(ctx, node.ChildID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("assignment child run is missing; inspect the durable child record before takeover")
+		}
+		return fmt.Errorf("load assignment child before takeover: %w", err)
+	}
+	if child.ParentID != parent || child.attempt != node.Attempt {
+		return ErrDelegationPlanConflict
+	}
+	if node.State == "rejected" && child.Status != ChildCompleted {
+		return errors.New("rejected assignment child is not completed")
+	}
+	if node.State == "blocked" && child.Status != ChildFailed && child.Status != ChildCanceled {
+		return errors.New("blocked assignment child has not settled")
+	}
+	if child.Outcome.State == "in_doubt" || child.Outcome.ExitCode == 4 {
+		return agent.ErrOperationInDoubt
+	}
+	if w.Service == nil || w.Service.Store == nil {
+		return nil
+	}
+	pending, err := w.pendingChildOperation(ctx, child.ID)
+	if err != nil {
+		return fmt.Errorf("check child effects before takeover: %w", err)
+	}
+	if pending {
+		return agent.ErrOperationInDoubt
+	}
+	return nil
+}
