@@ -119,6 +119,46 @@ func TestLegacyDelegationFixtureResumesOfflineWithDefaultTools(t *testing.T) {
 	}
 }
 
+func TestLegacyParentCanCompleteWhenChildFailed(t *testing.T) {
+	// This checkpoint predates the delegation-plan completion gate. A settled
+	// failed child remains a legacy supervision result and must not block resume.
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
+	cfg := configuration(t)
+	runtime := seedLegacyDelegationFixture(t, cfg)
+	children, err := runtime.Service.Work.Children(context.Background(), legacyDelegationRunID)
+	if err != nil || len(children) != 1 {
+		closeRuntime(t, runtime)
+		t.Fatalf("legacy child fixture = %#v, %v", children, err)
+	}
+	child := children[0]
+	child.Status = execmod.ChildFailed
+	child.Error = "legacy child provider failure"
+	child.Outcome.State = "failed"
+	child.Outcome.ExitCode = 1
+	if err := runtime.Service.Records.Put(context.Background(), "children", child.ID, child); err != nil {
+		closeRuntime(t, runtime)
+		t.Fatal(err)
+	}
+	closeRuntime(t, runtime)
+
+	provider := namedProvider{agenttest.NewScriptProvider(t,
+		agenttest.TextTurn("resumed after inspecting the failed legacy child"),
+		agenttest.TextTurn("resumed after inspecting the failed legacy child"),
+	)}
+	runtime, err = core.Open(context.Background(), cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	result, err := runtime.Service.Execute(context.Background(), execmod.Request{ID: legacyDelegationRunID}, nil)
+	if err != nil || result.ExitCode != 0 || result.Text != "resumed after inspecting the failed legacy child" {
+		t.Fatalf("legacy resume with failed child = %#v, %v", result, err)
+	}
+}
+
 func seedLegacyDelegationFixture(t *testing.T, cfg config.Resolved) *core.Runtime {
 	t.Helper()
 	path := filepath.Join("testdata", "legacy_delegation", "aggregate.json")

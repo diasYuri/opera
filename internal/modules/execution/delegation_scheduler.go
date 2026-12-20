@@ -212,8 +212,8 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 			next = "blocked_approval"
 			node.Rejected = "child requires approval"
 		case ChildFailed, ChildCanceled:
-			if child.Outcome.ExitCode == 4 {
-				return DelegationPlan{}, agent.ErrOperationInDoubt
+			if err := settledChildError(child); err != nil {
+				return DelegationPlan{}, err
 			}
 			next = "blocked"
 			node.Rejected = "child did not complete successfully"
@@ -373,19 +373,19 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err := w.SubmitDelegationPlan(ctx, runID, DelegationPlan{Decision: "local", Reason: "completed locally without delegation"})
 		if err != nil {
-			return agent.CompletionAllow, err
+			return agent.CompletionAllow, childSupervisionError("record local delegation decision", err)
 		}
 		return agent.CompletionAllow, nil
 	}
 	if err != nil {
-		return agent.CompletionAllow, err
+		return agent.CompletionAllow, childSupervisionError("load delegation plan before completion", err)
 	}
 	if plan.Decision == "local" {
 		return agent.CompletionAllow, nil
 	}
 	plan, err = w.ScheduleDelegationPlan(ctx, runID)
 	if err != nil {
-		return agent.CompletionAllow, err
+		return agent.CompletionAllow, childSupervisionError("schedule delegation plan before completion", err)
 	}
 	var waiting []string
 	for _, node := range plan.Nodes {
@@ -398,18 +398,18 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		for _, childID := range waiting {
 			waitErr := w.Wait(ctx, childID)
 			if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-				return agent.CompletionAllow, waitErr
+				return agent.CompletionAllow, childSupervisionError("wait for delegated child before completion", waitErr)
 			}
 			if ctx.Err() != nil {
 				return agent.CompletionAllow, ctx.Err()
 			}
 		}
 		if err := w.acquire(ctx, runID); err != nil {
-			return agent.CompletionAllow, err
+			return agent.CompletionAllow, childSupervisionError("reacquire parent slot after child wait", err)
 		}
 		plan, err = w.refreshDelegationChildren(ctx, runID)
 		if err != nil {
-			return agent.CompletionAllow, err
+			return agent.CompletionAllow, childSupervisionError("refresh delegation results before completion", err)
 		}
 	}
 	var needsReview, pending bool
@@ -435,7 +435,10 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		case "blocked":
 			child, childErr := w.child(ctx, node.ChildID)
 			if childErr != nil {
-				return agent.CompletionAllow, fmt.Errorf("inspect blocked delegation child %q: %w", node.ID, childErr)
+				return agent.CompletionAllow, childSupervisionError(fmt.Sprintf("inspect blocked delegation child %q", node.ID), childErr)
+			}
+			if err := settledChildError(child); err != nil {
+				return agent.CompletionAllow, err
 			}
 			if child.Status != ChildFailed || child.ExplicitCancel {
 				return agent.CompletionAllow, fmt.Errorf("delegation assignment %q is %s; inspect its evidence before replanning", node.ID, node.State)
@@ -473,7 +476,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	if len(failed) > 0 {
-		text = fmt.Sprintf("Failed child assignments: %s. Inspect the terminal results with subagent_list or subagent_wait. Submit a complete revised subagent_plan with fresh node IDs, or take over with owner parent. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		text = fmt.Sprintf("Failed child assignments: %s. First inspect the current attempt for each assignment with subagent_list or subagent_wait, then reject that attempt with subagent_review and a reason, using its current attempt number. Only after the rejection, submit a complete revised subagent_plan that replaces each failed node with a new node ID and preserves the same task_id value. Preserve unchanged committed nodes and dependencies, or take over with owner parent. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
 		if len(rejected) > 0 {
 			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}

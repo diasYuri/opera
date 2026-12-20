@@ -249,3 +249,25 @@ func TestPlannedCompletionSurfacesPendingApprovalAndUncertainEffect(t *testing.T
 		})
 	}
 }
+
+func TestDelegationRefreshDoesNotReplanChildInfrastructureFailure(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 1, 1)
+	child := queuedChild("child-infrastructure-failure")
+	child.Status = ChildFailed
+	child.Error = "persist final execution boundary: disk unavailable"
+	child.Outcome = Result{ID: child.ID, State: childInfrastructureErrorState, ExitCode: 1}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: child.ParentID, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "assignment", Owner: "child", ChildID: child.ID, State: "running"},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, child.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.refreshDelegationChildren(ctx, child.ParentID); !errors.Is(err, ErrExecutionInfrastructure) {
+		t.Fatalf("refresh error = %v, want execution infrastructure failure", err)
+	}
+}

@@ -471,6 +471,23 @@ func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	if err := store.CAS(ctx, "children", uncertain.ID, 0, uncertain); err != nil {
 		t.Fatal(err)
 	}
+	if err := work.Wait(ctx, uncertain.ID); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("wait by id for in-doubt child returned %v", err)
+	}
+	registry := tools.NewRegistry()
+	defer func() {
+		if err := registry.Close(ctx); err != nil {
+			t.Errorf("close child tool registry: %v", err)
+		}
+	}()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Handle(ctx, tools.ToolRequest{
+		RunID: "parent", Name: "subagent_wait", Arguments: json.RawMessage(`{"id":"child-uncertain"}`),
+	}); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("subagent_wait for in-doubt child returned %v", err)
+	}
 	if err := work.WaitChildren(ctx, "parent"); !errors.Is(err, agent.ErrOperationInDoubt) {
 		t.Fatalf("in-doubt child returned %v", err)
 	}
