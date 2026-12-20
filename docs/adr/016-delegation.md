@@ -165,6 +165,18 @@ o diagnóstico de falta de progresso com a mesma contagem, limiar e ação
 preferencial; quando ativo, os detalhes estruturados de `subagent_list` incluem
 `children` e `no_progress`.
 
+Cada plano também persiste uma trilha local de eventos com sequência, revisão do
+plano, ID do nó, tentativa lógica, run relacionado, tipo e código sanitizado. A
+trilha registra decisão, admissão, mudanças de estado, entrega, aceite ou rejeição,
+espera, bloqueio, transferência, nova tentativa, fechamento, recuperação e falta
+de progresso. `sessions delegation-events <run-id>` e `sessions export` projetam
+somente esses campos permitidos; argumentos, brief, evidência textual, mensagens,
+credenciais e detalhes de posse nunca entram no evento. Planos históricos sem
+trilha persistida derivam a visão a partir das tentativas e decisões que já foram
+armazenadas. A comparação offline local/delegada usa intervalos e contadores
+controlados para duração, espera, sobreposição, tokens, aceite e retrabalho; não
+usa thresholds de tempo de parede.
+
 ### Compatibilidade
 
 Execuções novas usam o planejador por padrão. `subagent_takeover` e

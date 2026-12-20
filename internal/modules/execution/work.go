@@ -534,6 +534,22 @@ func scheduledDelegationRecoveryError(err error) error {
 }
 
 func (w *Work) Recover(ctx context.Context, parent string) error {
+	_ = w.recordDelegationLifecycleEvent(ctx, parent, "", parent, "recovery_started", "resume_requested", 0, 0, 0)
+	err := w.recoverDelegationTree(ctx, parent)
+	code := "recovered"
+	if err != nil {
+		code = "recovery_blocked"
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			code = "recovery_canceled"
+		} else if errors.Is(err, agent.ErrOperationInDoubt) {
+			code = "uncertain_effect"
+		}
+	}
+	_ = w.recordDelegationLifecycleEvent(ctx, parent, "", parent, "recovery_resolved", code, 0, 0, 0)
+	return err
+}
+
+func (w *Work) recoverDelegationTree(ctx context.Context, parent string) error {
 	children, superseded, err := w.recoveryTree(ctx, parent)
 	if err != nil {
 		return recoveryPersistenceError("inspect child tree before recovery", err)

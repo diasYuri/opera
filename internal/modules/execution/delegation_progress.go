@@ -72,6 +72,9 @@ func (w *Work) recordDelegationNoProgress(ctx context.Context, parent, kind, sig
 		} else if err != nil {
 			return nil, err
 		}
+		if state.Count == threshold {
+			_ = w.recordDelegationLifecycleEvent(ctx, parent, "", parent, "no_progress", safeNoProgressKind(state.Kind), 0, state.Count, state.Threshold)
+		}
 		if state.Count < threshold {
 			return nil, nil
 		}
