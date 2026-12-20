@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,11 +14,18 @@ import (
 type effectWaiter struct {
 	runID      string
 	paths      []string
-	identities []os.FileInfo
+	identities []effectPathIdentity
 	write      bool
 	ready      chan struct{}
 	granted    bool
 	active     bool
+}
+
+type effectPathIdentity struct {
+	info          os.FileInfo
+	suffix        string
+	opaque        bool
+	targetMissing bool
 }
 
 func (w *Work) EffectWaiterCount(runID string) int {
@@ -47,18 +55,58 @@ func (w *Work) acquireGuardedEffect(ctx context.Context, workspace string, reque
 		paths = []string{"."}
 	}
 	canonical := make([]string, 0, len(paths))
-	identities := make([]os.FileInfo, 0, len(paths))
+	var identities []effectPathIdentity
 	for _, path := range paths {
 		relative, err := workspaceRelativePath(workspace, path)
 		if err != nil {
 			return nil, err
 		}
 		canonical = append(canonical, relative)
-		if info, err := os.Stat(filepath.Join(workspace, filepath.FromSlash(relative))); err == nil {
-			identities = append(identities, info)
-		}
+		identities = append(identities, effectPathIdentities(workspace, relative)...)
 	}
 	return w.acquireEffect(ctx, request.RunID, canonical, identities, IsWorkspaceMutation(request.Name))
+}
+
+func effectPathIdentities(workspace, relative string) []effectPathIdentity {
+	root, err := filepath.Abs(workspace)
+	if err != nil {
+		return nil
+	}
+	target := filepath.Join(root, filepath.FromSlash(relative))
+	_, targetErr := os.Stat(target)
+	targetMissing := targetErr != nil
+	current := target
+	suffix := "."
+	var identities []effectPathIdentity
+	for {
+		if info, err := os.Stat(current); err == nil {
+			opaque := false
+			if info.IsDir() {
+				_, readErr := os.ReadDir(current)
+				opaque = errors.Is(readErr, os.ErrPermission)
+			}
+			identities = append(identities, effectPathIdentity{
+				info:          info,
+				suffix:        filepath.ToSlash(suffix),
+				opaque:        opaque,
+				targetMissing: targetMissing,
+			})
+		}
+		if current == root {
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		if suffix == "." {
+			suffix = filepath.Base(current)
+		} else {
+			suffix = filepath.Join(filepath.Base(current), suffix)
+		}
+		current = parent
+	}
+	return identities
 }
 
 func isWorkspaceControlTool(name string) bool {
@@ -66,11 +114,11 @@ func isWorkspaceControlTool(name string) bool {
 		strings.HasPrefix(name, "memory.") || strings.HasPrefix(name, "skill_") || name == "user_question"
 }
 
-func (w *Work) acquireEffect(ctx context.Context, runID string, paths []string, identities []os.FileInfo, write bool) (func(), error) {
+func (w *Work) acquireEffect(ctx context.Context, runID string, paths []string, identities []effectPathIdentity, write bool) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	waiter := &effectWaiter{runID: runID, paths: append([]string(nil), paths...), identities: append([]os.FileInfo(nil), identities...), write: write, ready: make(chan struct{})}
+	waiter := &effectWaiter{runID: runID, paths: append([]string(nil), paths...), identities: append([]effectPathIdentity(nil), identities...), write: write, ready: make(chan struct{})}
 	w.effectMu.Lock()
 	if len(w.waitingEffects) == 0 && w.effectAvailableLocked(waiter) {
 		w.grantEffectLocked(waiter)
@@ -165,7 +213,10 @@ func effectRequestsConflict(left, right *effectWaiter) bool {
 	}
 	for _, a := range left.identities {
 		for _, b := range right.identities {
-			if os.SameFile(a, b) {
+			if !os.SameFile(a.info, b.info) {
+				continue
+			}
+			if scopesOverlap(a.suffix, b.suffix) || (a.opaque || b.opaque) && (a.targetMissing || b.targetMissing) {
 				return true
 			}
 		}
