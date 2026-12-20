@@ -45,11 +45,25 @@ não incrementa `plan.Revision`: no aceite normal, a revisão continua em 5 e os
 candidatos são 4 e 3. Se o plano avançar para 6 depois do aceite, os candidatos
 são 5 e 4. Não é possível distinguir esses candidatos nos dados antigos. Esse
 é um compromisso explícito para repetição idempotente somente de leitura, sem
-mutação; revisões fora da janela são rejeitadas. Quando o pai precisa alterar escopo
-ou delegar uma nova execução, pode revisar o plano com um novo ID por entrega
+mutação; revisões fora da janela são rejeitadas. Quando o pai precisa alterar
+escopo ou reestruturar o plano, pode revisá-lo com um novo ID por entrega
 rejeitada, preservando a task e os demais nós comprometidos. Nesse caso, o
 plano arquiva a atribuição anterior em `RejectedHistory`, reserva o ID antigo
 e exclui a entrega rejeitada da síntese final.
+
+Para corrigir uma entrega rejeitada sem alterar a atribuição, `subagent_retry`
+exige o ID estável, a revisão do plano, a tentativa vigente e um contexto de
+correção de até 4096 bytes. Uma transição por CAS arquiva o run rejeitado,
+mantém escopo e dependências, avança a tentativa e limpa a referência de run
+vigente. A admissão usa uma chave própria por tentativa, então cada nova
+execução recebe um ID de run distinto. Repetir a mesma revisão, tentativa e
+correção retorna o plano vigente sem admitir outro filho. Resultado atrasado
+permanece no histórico, e uma revisão da tentativa anterior aponta para a
+tentativa vigente. Aprovações pendentes e efeitos `pending`/`in_doubt` bloqueiam
+o retry até reconciliação explícita. Retomar um checkpoint existente segue o Y
+e continua no mesmo run; não cria uma tentativa de correção. Depois de duas
+entregas rejeitadas para a mesma atribuição, a orientação e a projeção preferem
+`subagent_takeover`; um novo retry deve mudar a estratégia.
 
 Repetir a mesma decisão para a mesma tentativa e evidência retorna o plano atual
 sem gravar uma nova decisão. Uma referência arquivada permanece consultável e,

@@ -65,6 +65,27 @@ func TestDelegationBriefPreservesRequiredSectionsUnderAggregateBudget(t *testing
 	}
 }
 
+func TestDelegationBriefIncludesCorrectionContextWithoutChangingScope(t *testing.T) {
+	node := DelegationNode{
+		ID: "repair", Objective: "Repair the parser", Deliverable: "Verified parser fix", Owner: "child",
+		ReadScope: []string{"internal/parser"}, WriteScope: []string{"internal/parser"},
+		CorrectionContext: "Add a regression test for escaped delimiters.",
+	}
+	brief, err := delegationBrief(DelegationPlan{Decision: "delegate", Nodes: []DelegationNode{node}}, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Requested correction: Add a regression test for escaped delimiters.\n",
+		"Declared read scope: internal/parser\n",
+		"Declared write scope: internal/parser\n",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("retry brief omitted %q: %s", want, brief)
+		}
+	}
+}
+
 func TestQueuedIdentityAcceptsLegacyClippedLongAssignmentFields(t *testing.T) {
 	objective := strings.Repeat("o", 4096)
 	deliverable := strings.Repeat("d", 4096)

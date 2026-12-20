@@ -216,6 +216,10 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			assignment.NextAction = "review_or_replan"
 		}
 	}
+	if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+		assignment.Reason = "repeated_rejection"
+		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
+	}
 	if node.Owner == "parent" && state == "running" {
 		assignment.Reason = "parent_work_active"
 		assignment.NextAction = "continue_parent_work"
@@ -233,6 +237,19 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		assignment.ReviewDecision = "rejected"
 	}
 	return assignment
+}
+
+func rejectedDeliveryCount(node DelegationNode) int {
+	count := 0
+	for _, attempt := range node.History {
+		if attempt.State == "rejected" {
+			count++
+		}
+	}
+	if node.State == "rejected" {
+		count++
+	}
+	return count
 }
 
 func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, current DelegationNode, hasCurrent bool, currentAssignment SupervisionAssignment, now time.Time) SupervisionAssignment {
@@ -455,7 +472,7 @@ func assignmentReasonAction(state string, child Child, hasChild, dependenciesAcc
 	case "accepted":
 		return "accepted_by_parent", "continue_dependent_work"
 	case "rejected":
-		return "returned_by_parent", "revise_plan"
+		return "returned_by_parent", "request_correction_retry_or_takeover"
 	case "blocked_approval":
 		return "approval_required", "resolve_child_approval"
 	case "blocked":
@@ -657,7 +674,7 @@ func safeEventEnvelope(event agent.EventEnvelope) (agent.EventEnvelope, []string
 func isSupervisionMutation(names []string) bool {
 	for _, name := range names {
 		switch name {
-		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_spawn", "subagent_wait", "subagent_cancel":
+		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_spawn", "subagent_wait", "subagent_cancel":
 			return true
 		}
 	}

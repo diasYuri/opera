@@ -312,7 +312,7 @@ func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 		return ""
 	}
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == "subagent_takeover"
+		return tool.Name == "subagent_takeover" || tool.Name == "subagent_retry"
 	})
 	if len(previous) == len(descriptors) {
 		return ""
@@ -325,7 +325,7 @@ func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) strin
 		return ""
 	}
 	previous := slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
-		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover"
+		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover" || tool.Name == "subagent_retry"
 	})
 	if len(previous) == len(descriptors) {
 		return ""

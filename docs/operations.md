@@ -98,6 +98,13 @@ deliveries remain in history and include the current node and attempt when a
 replacement exists. Repeating the same review is idempotent; a different review
 against an archived node points back to its history and current attempt.
 
+For a rejected delivery, `subagent_retry` accepts the current plan revision and
+attempt with a correction context capped at 4096 bytes. It archives the rejected
+run and starts a distinct child run under the same assignment and scopes. The
+parent must explicitly accept the current delivery before dependent assignments
+are admitted; checkpoint recovery continues to resume through Y in its existing
+run.
+
 Recover a stopped process with `opera resume <root-run-id>`. A live owner keeps
 the lock. Do not delete lock files. Recoverable interruptions can retry twice
 with persisted delays near 1 and 4 seconds. Explicit cancellation stops retries.

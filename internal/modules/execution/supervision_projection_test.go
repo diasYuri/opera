@@ -149,6 +149,30 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 	}
 }
 
+func TestSupervisionPrefersTakeoverAfterTwoRejectedDeliveries(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	child := Child{ID: "current-run", ParentID: "root", Status: ChildCompleted, attempt: 1, Outcome: Result{State: "completed"}}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 8, Decision: "delegate", Nodes: []DelegationNode{{
+		ID: "repair", Owner: "child", State: "rejected", ChildID: child.ID, Attempt: 2,
+		History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", Rejected: "missing regression evidence"}},
+	}}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	view, err := work.Supervision(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Assignments) != 2 || view.Assignments[1].Attempt != 2 || view.Assignments[1].NextAction != "takeover_preferred_or_change_retry_strategy" {
+		t.Fatalf("repeated rejection did not prefer takeover for the current attempt: %+v", view.Assignments)
+	}
+}
+
 func TestLegacySupervisionProjectionMapsUncertainOutcomeAndHidesPrompt(t *testing.T) {
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 1, 1)

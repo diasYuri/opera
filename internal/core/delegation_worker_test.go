@@ -1255,8 +1255,7 @@ func (p *failedChildProvider) Stream(ctx context.Context, request providers.Stre
 		p.mu.Lock()
 		guidance := requestText(request)
 		p.sawFailureSteering = strings.Contains(guidance, "failed-assignment") &&
-			strings.Contains(guidance, "inspect the current attempt") && strings.Contains(guidance, "reject") &&
-			strings.Contains(guidance, "same task_id") && strings.Contains(guidance, "new node ID")
+			strings.Contains(guidance, "subagent_retry") && strings.Contains(guidance, "subagent_takeover")
 		p.mu.Unlock()
 		return fakeEvents(ctx, request, toolCall("list-failed-child", "subagent_list", `{}`))
 	case 4:

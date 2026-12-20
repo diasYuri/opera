@@ -246,6 +246,9 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_takeover"); ok {
 		t.Fatal("pre-context-read composition registered subagent_takeover")
 	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-context-read composition registered subagent_retry")
+	}
 
 	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil {
@@ -355,6 +358,9 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	if _, _, ok := runtime.Extensions.Registry.Get("subagent_takeover"); ok {
 		t.Fatal("pre-takeover composition registered subagent_takeover")
 	}
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-takeover composition registered subagent_retry")
+	}
 	oldGeneration := runtime.Extensions.ToolGeneration()
 	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
@@ -397,8 +403,14 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 			hasReview = true
 		}
 	}
-	if hasTakeover || !hasPlan || !hasReview {
-		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
+	hasRetry := false
+	for _, tool := range requests[0].Context.Tools {
+		if tool.Name == "subagent_retry" {
+			hasRetry = true
+		}
+	}
+	if hasTakeover || hasRetry || !hasPlan || !hasReview {
+		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v retry=%v plan=%v review=%v", hasTakeover, hasRetry, hasPlan, hasReview)
 	}
 }
 
@@ -410,7 +422,7 @@ func preTakeoverWorkPack(id string) ToolPack {
 			return err
 		}
 		for _, descriptor := range legacy.List() {
-			if descriptor.Name == "subagent_takeover" {
+			if descriptor.Name == "subagent_takeover" || descriptor.Name == "subagent_retry" {
 				continue
 			}
 			_, handler, ok := legacy.Get(descriptor.Name)
