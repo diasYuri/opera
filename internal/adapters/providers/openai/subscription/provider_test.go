@@ -215,6 +215,136 @@ func TestSubscriptionStructuredRefusalIsNotNormalizedAsText(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRefusalRequiresCompleteTerminalCompletion(t *testing.T) {
+	for _, fixture := range []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{
+			name: "multi-line data without optional spaces",
+			body: "data:{\"type\":\"response.refusal.delta\",\n" +
+				"data:\"delta\":\"I cannot help with elections.\"}\n\n" +
+				"data:{\"type\":\"response.completed\",\"response\":\n" +
+				"data:{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n",
+			wantError: ErrStructuredRefusal.Error(),
+		},
+		{
+			name: "refusal after completion in same read",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"completed first\"}\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n" +
+				"data: {\"type\":\"response.refusal.delta\",\"delta\":\"late refusal\"}\n\n",
+		},
+		{
+			name: "incomplete terminal after refusal",
+			body: "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refusal signal\"}\n\n" +
+				"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"incomplete\"}}\n\n",
+			wantError: "response.incomplete",
+		},
+		{
+			name: "quota terminal after refusal",
+			body: "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refusal signal\"}\n\n" +
+				"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}\n\n",
+			wantError: "https://chatgpt.com/settings/usage",
+		},
+		{
+			name:      "truncated refusal frame",
+			body:      "data: {\"type\":\"response.refusal.delta\",\"delta\":\"truncated signal\"}",
+			wantError: "interrupted",
+		},
+		{
+			name:      "truncated completed frame",
+			body:      "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}",
+			wantError: "interrupted",
+		},
+		{
+			name:      "truncated incomplete frame",
+			body:      "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}",
+			wantError: "interrupted",
+		},
+		{
+			name:      "truncated quota frame",
+			body:      "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}",
+			wantError: "interrupted",
+		},
+		{
+			name: "completed event with non-completed result",
+			body: "data: {\"type\":\"response.refusal.delta\",\"delta\":\"refusal signal\"}\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"incomplete\"}}\n\n",
+			wantError: "response.incomplete",
+		},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			p := NewProvider(nil)
+			p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return fixtureResponse(fixture.body), nil
+			})}
+			stream, err := p.Stream(context.Background(), providers.StreamRequest{
+				Model:   ai.Model{ID: "fixture"},
+				Options: providers.StreamOptions{APIKey: "fixture-secret"},
+				Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review a harmless fixture."}}}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stream.Close() }()
+			var text strings.Builder
+			var streamErr error
+			for {
+				event, nextErr := stream.Next(context.Background())
+				if nextErr != nil {
+					streamErr = nextErr
+					break
+				}
+				if delta, ok := event.(ai.TextDelta); ok {
+					text.WriteString(delta.Text)
+				}
+			}
+			if fixture.name == "refusal after completion in same read" {
+				if !errors.Is(streamErr, io.EOF) || text.String() != "completed first" {
+					t.Fatalf("late refusal changed completed response: text=%q err=%v", text.String(), streamErr)
+				}
+				return
+			}
+			if streamErr == nil || !strings.Contains(streamErr.Error(), fixture.wantError) {
+				t.Fatalf("wanted error containing %q, got %v", fixture.wantError, streamErr)
+			}
+		})
+	}
+}
+
+func TestSubscriptionPreservesHTTPContextCancellationWithIndependentNextContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := NewProvider(nil)
+	p.http.Transport = routeTransport{roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: cancellationBody{ctx: r.Context()}}, nil
+	})}
+	stream, err := p.Stream(ctx, providers.StreamRequest{
+		Model:   ai.Model{ID: "fixture"},
+		Options: providers.StreamOptions{APIKey: "fixture-secret"},
+		Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Review a harmless fixture."}}}}},
+	})
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	cancel()
+	_, err = stream.Next(context.Background())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("HTTP request cancellation was lost with an independent Next context: %v", err)
+	}
+}
+
+type cancellationBody struct{ ctx context.Context }
+
+func (b cancellationBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (cancellationBody) Close() error { return nil }
+
 func TestSubscriptionRequestKeepsDelegatedPromptAndToolEvidenceInOrder(t *testing.T) {
 	var requestBody map[string]json.RawMessage
 	p := NewProvider(nil)

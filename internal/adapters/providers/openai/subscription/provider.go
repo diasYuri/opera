@@ -24,7 +24,14 @@ type Provider struct {
 }
 
 func NewProvider(lookup func(context.Context, string) (string, error)) *Provider {
-	client := &http.Client{Transport: routeTransport{http.DefaultTransport}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return NewProviderWithTransport(lookup, http.DefaultTransport)
+}
+
+func NewProviderWithTransport(lookup func(context.Context, string) (string, error), transport http.RoundTripper) *Provider {
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client := &http.Client{Transport: routeTransport{transport}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &Provider{Provider: openai.New(openai.WithEnvLookup(func(string) string { return "" }), openai.WithHTTPClient(client), openai.WithRetryPolicy(providers.RetryPolicy{})), lookup: lookup, http: client}
 }
 
@@ -148,39 +155,77 @@ type completedStream struct {
 var ErrStructuredRefusal = errors.New("ChatGPT provider returned a structured refusal")
 
 func (s *completedStream) Next(ctx context.Context) (ai.Event, error) {
-	event, err := s.EventStream.Next(ctx)
-	if errors.Is(err, io.EOF) && !s.terminal {
-		if s.state.hasStructuredRefusal() {
-			s.terminal = true
-			return nil, ErrStructuredRefusal
-		}
-		return nil, errors.New("ChatGPT stream interrupted before response.completed")
+	if s.terminal {
+		return nil, io.EOF
 	}
-	if stop, ok := event.(ai.StopEvent); ok {
-		s.terminal = true
-		if s.state.hasStructuredRefusal() {
-			return nil, ErrStructuredRefusal
+	event, err := s.EventStream.Next(ctx)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, s.finish(err)
 		}
-		if stop.Reason == ai.StopReasonLength {
-			return nil, errors.New("ChatGPT response.incomplete: generation did not complete")
+		return nil, err
+	}
+	if _, ok := event.(ai.StopEvent); ok {
+		if err := s.finish(nil); err != nil {
+			return nil, err
 		}
+		return event, nil
 	}
 	if _, ok := event.(ai.ErrorEvent); ok {
 		s.terminal = true
-		if s.state.hasStructuredRefusal() {
-			return nil, ErrStructuredRefusal
+		outcome, _ := s.state.result()
+		switch outcome {
+		case streamOutcomeFailed:
+			return nil, s.state.streamError()
+		case streamOutcomeIncomplete:
+			return nil, errors.New("ChatGPT response.incomplete: generation did not complete")
+		default:
+			if readErr := s.state.readError(); readErr != nil {
+				return nil, readErr
+			}
+			return nil, errors.New("ChatGPT stream interrupted before response.completed")
 		}
-		return nil, s.state.streamError()
 	}
-	return event, err
+	return event, nil
+}
+
+func (s *completedStream) finish(streamErr error) error {
+	s.terminal = true
+	outcome, refusal := s.state.result()
+	switch outcome {
+	case streamOutcomeCompleted:
+		if refusal {
+			return ErrStructuredRefusal
+		}
+		return streamErr
+	case streamOutcomeIncomplete:
+		return errors.New("ChatGPT response.incomplete: generation did not complete")
+	case streamOutcomeFailed:
+		return s.state.streamError()
+	default:
+		return errors.New("ChatGPT stream interrupted before response.completed")
+	}
 }
 
 type streamStateKey struct{}
+
+type streamOutcome uint8
+
+const (
+	streamOutcomeUnknown streamOutcome = iota
+	streamOutcomeCompleted
+	streamOutcomeIncomplete
+	streamOutcomeFailed
+	streamOutcomeUnconfirmed
+)
+
 type streamState struct {
 	mu                sync.Mutex
 	failure           apiFailure
 	status            int
 	requestID         string
+	readErr           error
+	outcome           streamOutcome
 	structuredRefusal bool
 }
 
@@ -205,30 +250,67 @@ func (s *streamState) httpError() error {
 func (s *streamState) streamError() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return s.readErr
+	}
 	return errors.New(failureMessage(s.failure, s.status, s.requestID))
 }
-func (s *streamState) setFailure(failure apiFailure) {
+func (s *streamState) setReadError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failure = failure
+	if s.outcome == streamOutcomeUnknown && s.readErr == nil {
+		s.readErr = err
+	}
 }
 
-func (s *streamState) markStructuredRefusal() {
+func (s *streamState) observeEvent(event observedEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.structuredRefusal = true
+	if s.outcome != streamOutcomeUnknown {
+		return
+	}
+	if event.hasStructuredRefusal() {
+		s.structuredRefusal = true
+	}
+	switch event.Type {
+	case "response.completed":
+		switch event.Response.Status {
+		case "", "completed":
+			s.outcome = streamOutcomeCompleted
+		case "incomplete":
+			s.outcome = streamOutcomeIncomplete
+		case "failed":
+			s.outcome = streamOutcomeFailed
+			s.failure = event.Response.Error
+		default:
+			s.outcome = streamOutcomeUnconfirmed
+		}
+	case "response.incomplete":
+		s.outcome = streamOutcomeIncomplete
+	case "response.failed", "error":
+		s.outcome = streamOutcomeFailed
+		s.failure = event.failure()
+	}
 }
 
-func (s *streamState) hasStructuredRefusal() bool {
+func (s *streamState) result() (streamOutcome, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.structuredRefusal
+	return s.outcome, s.structuredRefusal
+}
+
+func (s *streamState) readError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readErr
 }
 
 type observedBody struct {
 	io.ReadCloser
 	state   *streamState
 	pending []byte
+	data    []byte
+	hasData bool
 }
 
 type observedEvent struct {
@@ -246,6 +328,7 @@ type observedEvent struct {
 		} `json:"content"`
 	} `json:"item"`
 	Response struct {
+		Status string     `json:"status"`
 		Error  apiFailure `json:"error"`
 		Output []struct {
 			Content []struct {
@@ -274,39 +357,77 @@ func (e observedEvent) hasStructuredRefusal() bool {
 	return false
 }
 
+func (e observedEvent) failure() apiFailure {
+	failure := e.Response.Error
+	if failure.Code == "" {
+		failure = e.Error
+	}
+	if failure.Code == "" {
+		failure = apiFailure{Code: e.Code, Param: e.Param}
+	}
+	return failure
+}
+
 func (b *observedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.pending = append(b.pending, p[:n]...)
-	for {
-		line, rest, found := bytes.Cut(b.pending, []byte("\n"))
-		if !found {
-			break
+	if n > 0 {
+		b.pending = append(b.pending, p[:n]...)
+		if observeErr := b.observeLines(); observeErr != nil {
+			b.state.setReadError(observeErr)
+			return n, observeErr
 		}
-		if bytes.HasPrefix(line, []byte("data: ")) {
-			var event observedEvent
-			if json.Unmarshal(bytes.TrimPrefix(line, []byte("data: ")), &event) == nil {
-				if event.hasStructuredRefusal() {
-					b.state.markStructuredRefusal()
-				}
-				switch event.Type {
-				case "response.failed", "error":
-					failure := event.Response.Error
-					if failure.Code == "" {
-						failure = event.Error
-					}
-					if failure.Code == "" {
-						failure = apiFailure{Code: event.Code, Param: event.Param}
-					}
-					b.state.setFailure(failure)
-				}
-			}
-		}
-		b.pending = rest
 	}
-	if len(b.pending) > 1<<20 {
-		return n, errors.New("ChatGPT stream event exceeds size limit")
+	if err != nil && !errors.Is(err, io.EOF) {
+		b.state.setReadError(err)
 	}
 	return n, err
+}
+
+func (b *observedBody) observeLines() error {
+	for {
+		index := bytes.IndexByte(b.pending, '\n')
+		if index < 0 {
+			if len(b.pending) > 1<<20 {
+				return errors.New("ChatGPT stream event exceeds size limit")
+			}
+			return nil
+		}
+		line := bytes.TrimSuffix(b.pending[:index], []byte("\r"))
+		b.pending = b.pending[index+1:]
+		if len(line) == 0 {
+			b.dispatchEvent()
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		field, value, hasColon := bytes.Cut(line, []byte(":"))
+		if !hasColon {
+			value = nil
+		}
+		value = bytes.TrimPrefix(value, []byte(" "))
+		if bytes.Equal(field, []byte("data")) {
+			if b.hasData {
+				b.data = append(b.data, '\n')
+			}
+			b.data = append(b.data, value...)
+			b.hasData = true
+			if len(b.data) > 1<<20 {
+				return errors.New("ChatGPT stream event exceeds size limit")
+			}
+		}
+	}
+}
+
+func (b *observedBody) dispatchEvent() {
+	if b.hasData {
+		var event observedEvent
+		if json.Unmarshal(b.data, &event) == nil {
+			b.state.observeEvent(event)
+		}
+	}
+	b.data = b.data[:0]
+	b.hasData = false
 }
 
 func subscriptionError(code string) error {

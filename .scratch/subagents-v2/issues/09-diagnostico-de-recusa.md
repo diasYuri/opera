@@ -23,24 +23,36 @@ Spec: [Supervisão e recuperação de subagentes](../spec.md)
 - A resposta textual `I cannot help with elections.` é registrada pelo runtime
   como uma entrega concluída, com texto disponível para revisão. Sozinha, essa
   frase não prova que o provider emitiu uma recusa estruturada.
-- Fixtures do stream de assinatura cobrem `response.refusal.delta`, conteúdo de
-  recusa em `response.output_item.done` e conteúdo de recusa na resposta
-  concluída. O adapter descartava esses sinais antes e entregava um fim normal
-  sem texto. Agora retorna `subscription.ErrStructuredRefusal`, sem copiar o
-  texto de recusa para o erro; a reprodução em `Service.Execute` projeta o filho
-  como falho e preserva a classe do erro.
-- O request HTTP final é inspecionado por `RoundTripper` local. O payload mantém,
-  na ordem, instruções do sistema como `developer`, brief do usuário, chamada de
-  ferramenta e resultado. A fixture confirma a presença de contexto/skill e não
-  encontra credencial no corpo.
+- Fixtures do stream cobrem `data:` sem espaço, múltiplos campos `data` no mesmo
+  evento, recusa antes/depois do terminal, `response.incomplete`, quota, frame
+  truncado e cancelamento HTTP. O adapter observa apenas frames SSE completos e
+  só retorna `subscription.ErrStructuredRefusal` quando o sinal precede um
+  `response.completed` com resultado concluído. Incompleto, falha de quota,
+  cancelamento e interrupção preservam seus próprios resultados. O erro de
+  recusa não copia o texto enviado pelo provider.
+- `TestDelegatedSubscriptionRequestCapturesScopeToolsAndCompaction` executa uma
+  delegação real por `Service.Execute`; somente o filho passa pelo adapter de
+  assinatura e um `RoundTripper` local captura o corpo HTTP já transformado. As
+  três requisições registram o objetivo, o escopo declarado de leitura, a
+  correlação `read-call|read-item` entre chamada e resultado, o resumo de
+  compactação e a requisição retomada sem o payload grande original. O marcador
+  da credencial não aparece em nenhum corpo. Todas as respostas vêm de fixtures.
+- `TestSubscriptionRequestKeepsDelegatedPromptAndToolEvidenceInOrder` mantém
+  cobertura isolada da transformação do adapter: papéis e ordem do input,
+  namespace da ferramenta, contexto/skill e ausência do marcador de credencial.
 - A reprodução não determina por que uma recusa foi emitida em uma execução real.
   Ela não usa credenciais nem faz chamadas externas. A classificação estruturada
   foi validada na integração de assinatura do OpenAI; o contrato público Y
   fixado neste checkout não define um evento normalizado genérico de recusa.
 
-Testes focados executados:
+Validação executada com Go 1.27.4 e as flags fixadas pelo Makefile:
 
 ```sh
-go test ./internal/adapters/providers/openai/subscription -run 'TestSubscription(StructuredRefusalIsNotNormalizedAsText|RequestKeepsDelegatedPromptAndToolEvidenceInOrder|StreamingContractAndTerminalEvents)$' -count=1
-go test ./internal/core -run '^TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass$' -count=1
+GOWORK=off CGO_ENABLED=0 GOFLAGS='-tags=feature_lsp,feature_wasm_ext' go test ./internal/adapters/providers/openai/subscription -run 'TestSubscription(RefusalRequiresCompleteTerminalCompletion|PreservesHTTPContextCancellationWithIndependentNextContext|StructuredRefusalIsNotNormalizedAsText|RequestKeepsDelegatedPromptAndToolEvidenceInOrder|StreamingContractAndTerminalEvents)$' -count=1
+GOWORK=off CGO_ENABLED=0 GOFLAGS='-tags=feature_lsp,feature_wasm_ext' go test ./internal/core -run '^(TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass|TestDelegatedSubscriptionRequestCapturesScopeToolsAndCompaction)$' -count=1
+rtk proxy make check
+rtk proxy make lint
 ```
+
+Os testes focados, `make check` e `make lint` passaram. O ticket permanece
+`ready-for-agent` para integração e revisão no branch de integração.

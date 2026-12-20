@@ -2,6 +2,10 @@ package core_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,9 +118,156 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 	}
 }
 
+func TestDelegatedSubscriptionRequestCapturesScopeToolsAndCompaction(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := configuration(t)
+	cfg.Values["provider"] = config.Value{Value: subscription.ProviderID, Source: "test"}
+	cfg.Values["limits.context_tokens"] = config.Value{Value: 18000, Source: "test"}
+	readme := "Sanitized subscription scope fixture: package sample.\n" + strings.Repeat("large unneeded output ", 2400)
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "README.md"), []byte(readme), 0600); err != nil {
+		t.Fatal(err)
+	}
+	credentialMarker := "credential-marker-must-never-enter-request-body"
+	transport := &delegatedSubscriptionTransport{credentialMarker: credentialMarker}
+	childProvider := subscription.NewProviderWithTransport(func(context.Context, string) (string, error) {
+		return credentialMarker, nil
+	}, transport)
+	provider := &refusalDiagnosticProvider{
+		FakeProvider:  providertest.NewFakeProvider(),
+		childTurns:    make(map[string]int),
+		parentBlocked: make(chan struct{}),
+		providerID:    subscription.ProviderID,
+		childProvider: childProvider,
+	}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	completed := make(chan error, 1)
+	go func() {
+		_, runErr := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Review a harmless code fixture."}, nil)
+		completed <- runErr
+	}()
+	select {
+	case <-provider.parentBlocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("parent did not reach the post-wait observation point")
+	}
+	cancel()
+	if runErr := <-completed; runErr != nil && !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("parent run returned an unexpected error after cancellation: %v", runErr)
+	}
+
+	bodies := transport.requestBodies()
+	if len(bodies) != 3 {
+		t.Fatalf("subscription child made %d requests, want initial, compaction, and resumed requests", len(bodies))
+	}
+	for i, body := range bodies {
+		if strings.Contains(string(body), credentialMarker) {
+			t.Fatalf("credential marker appeared in request body %d", i+1)
+		}
+	}
+	if !strings.Contains(string(bodies[0]), "Objective: Use $opera to review a harmless Go fixture for correctness") ||
+		!strings.Contains(string(bodies[0]), "Declared read scope: README.md") {
+		t.Fatal("final subscription request omitted the child objective or declared read scope")
+	}
+	if !correlatedToolHistoryPresent(bodies) {
+		t.Fatal("subscription request did not preserve the child tool call/result correlation")
+	}
+	if !strings.Contains(string(bodies[2]), "COMPACTED_CHILD_SUMMARY_MARKER") || strings.Contains(string(bodies[2]), "large unneeded output") {
+		t.Fatal("resumed child request did not use compacted evidence instead of replaying the large tool result")
+	}
+	children, err := runtime.Service.Work.Children(context.Background(), provider.rootID)
+	if err != nil || len(children) != 1 || children[0].Status != execmod.ChildCompleted || !strings.Contains(children[0].Outcome.Text, "completed after compaction") {
+		t.Fatalf("compacted subscription child did not complete: %+v, %v", children, err)
+	}
+}
+
+type delegatedSubscriptionTransport struct {
+	mu               sync.Mutex
+	credentialMarker string
+	bodies           [][]byte
+}
+
+func (t *delegatedSubscriptionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Header.Get("Authorization") != "Bearer "+t.credentialMarker || request.URL.String() != "https://api.openai.com/v1/responses" {
+		return nil, errors.New("unexpected offline subscription request")
+	}
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return nil, err
+	}
+	_ = request.Body.Close()
+	var input struct {
+		Tools json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(body, &input); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.bodies = append(t.bodies, append([]byte(nil), body...))
+	call := len(t.bodies)
+	t.mu.Unlock()
+	switch call {
+	case 1:
+		return subscriptionFixtureResponse("data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"read-item\",\"call_id\":\"read-call\",\"name\":\"read_file\"}}\n\n" +
+			"data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"read-item\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n" +
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"child-read\",\"status\":\"completed\"}}\n\n"), nil
+	case 2:
+		if len(input.Tools) != 0 {
+			return nil, errors.New("expected the second subscription request to compact without tools")
+		}
+		return subscriptionTextResponse("## Decisions and evidence\nCOMPACTED_CHILD_SUMMARY_MARKER: README contains sanitized package sample evidence.\n\n## Outcomes and open questions\nThe child can finish the bounded review."), nil
+	default:
+		if len(input.Tools) == 0 {
+			return nil, errors.New("expected the resumed child request to restore its tools")
+		}
+		return subscriptionTextResponse("Child completed after compaction with the README evidence."), nil
+	}
+}
+
+func (t *delegatedSubscriptionTransport) requestBodies() [][]byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	bodies := make([][]byte, len(t.bodies))
+	for i, body := range t.bodies {
+		bodies[i] = append([]byte(nil), body...)
+	}
+	return bodies
+}
+
+func subscriptionFixtureResponse(body string) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func subscriptionTextResponse(text string) *http.Response {
+	textJSON, _ := json.Marshal(text)
+	return subscriptionFixtureResponse("data: {\"type\":\"response.output_text.delta\",\"delta\":" + string(textJSON) + "}\n\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"child-completed\",\"status\":\"completed\"}}\n\n")
+}
+
+func correlatedToolHistoryPresent(bodies [][]byte) bool {
+	for _, body := range bodies {
+		serialized := string(body)
+		if strings.Contains(serialized, "[tool_call id=read-call|read-item name=read_file]") &&
+			strings.Contains(serialized, "[tool_result id=read-call|read-item name=read_file error=false]") &&
+			strings.Contains(serialized, "Sanitized subscription scope fixture: package sample") {
+			return true
+		}
+	}
+	return false
+}
+
 type refusalDiagnosticProvider struct {
 	*providertest.FakeProvider
 	mu            sync.Mutex
+	providerID    string
+	childProvider providers.Provider
 	rootID        string
 	rootTurn      int
 	childTurns    map[string]int
@@ -126,7 +277,12 @@ type refusalDiagnosticProvider struct {
 	blockOnce     sync.Once
 }
 
-func (p *refusalDiagnosticProvider) ID() string { return "openai" }
+func (p *refusalDiagnosticProvider) ID() string {
+	if p.providerID != "" {
+		return p.providerID
+	}
+	return "openai"
+}
 
 func (p *refusalDiagnosticProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
 	p.mu.Lock()
@@ -155,7 +311,11 @@ func (p *refusalDiagnosticProvider) Stream(ctx context.Context, request provider
 	}
 	turn := p.childTurns[request.Options.RunID]
 	p.childTurns[request.Options.RunID] = turn + 1
+	childProvider := p.childProvider
 	p.mu.Unlock()
+	if childProvider != nil {
+		return childProvider.Stream(ctx, request)
+	}
 	if turn == 0 {
 		return fakeEvents(ctx, request, toolCall("fixture-read", "read_file", `{"path":"README.md"}`))
 	}
