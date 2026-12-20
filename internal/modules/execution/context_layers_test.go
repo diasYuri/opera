@@ -433,6 +433,9 @@ func TestDeriveTaskStateAppendsNewRejectionBeforeExistingMatchInPlanOrder(t *tes
 	if second.History[0].NodeID != "b" || second.History[1].NodeID != "a" {
 		t.Fatalf("unexpected history order: %+v", second.History)
 	}
+	if !strings.Contains(second.RejectedAttempts[0], "rejection b") || !strings.Contains(second.RejectedAttempts[1], "rejection a") {
+		t.Fatalf("unexpected summary order: %+v", second.RejectedAttempts)
+	}
 }
 
 func TestDeriveTaskStateAppendsNewRejectionBeforeBackfilledLegacyMatchAtCap(t *testing.T) {
@@ -508,6 +511,68 @@ func TestDeriveTaskStateKeepsAmbiguousLegacyHistoryStableAtCapOnReplay(t *testin
 		if second.History[i].NodeID != first.History[i].NodeID || second.History[i].Reason != first.History[i].Reason {
 			t.Fatalf("replay rotated capped history with ambiguous legacy entry at %d: first=%+v second=%+v", i, first.History, second.History)
 		}
+	}
+}
+
+func TestDeriveTaskStateRetainsNewRejectionBeforeTenObservedRetriesAtCap(t *testing.T) {
+	makeNode := func(id string) DelegationNode {
+		return DelegationNode{
+			ID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "node " + id + " rejection",
+		}
+	}
+	firstPlan := &DelegationPlan{Decision: "delegate"}
+	for _, id := range []string{"b", "c", "d", "e", "f", "g", "h", "i", "k", "l"} {
+		firstPlan.RejectedHistory = append(firstPlan.RejectedHistory, makeNode(id))
+	}
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: firstPlan}, SupervisionProjection{Plan: firstPlan}, nil, summarizer.ClassificationContext{}, summarizer.TaskState{}, 2)
+	secondPlan := &DelegationPlan{Decision: "delegate", RejectedHistory: []DelegationNode{makeNode("j")}}
+	secondPlan.RejectedHistory = append(secondPlan.RejectedHistory, firstPlan.RejectedHistory...)
+	second := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, first, 3)
+	if len(second.History) != 10 || second.History[9].NodeID != "repair-j" {
+		t.Fatalf("expected genuinely new repair-j retained at tail, got %+v", second.History)
+	}
+	third := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: secondPlan}, SupervisionProjection{Plan: secondPlan}, nil, summarizer.ClassificationContext{}, second, 4)
+	for i := range second.History {
+		if third.History[i].NodeID != second.History[i].NodeID {
+			t.Fatalf("replay rotated history at %d: second=%+v third=%+v", i, second.History, third.History)
+		}
+	}
+}
+
+func TestDeriveTaskStateRetainsNewRejectionWithOverlappingLegacyRecordsAtCap(t *testing.T) {
+	prior := summarizer.TaskState{}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		prior.History = append(prior.History, summarizer.TaskHistoryEntry{
+			NodeID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Status: "rejected",
+			Attempt: 1, Reason: "node " + id + " rejection",
+		})
+	}
+	prior.History = append(prior.History,
+		summarizer.TaskHistoryEntry{TaskID: "task-repair", Objective: "Repair objective one", Status: "rejected", Reason: "shared reason", Attempt: 1},
+		summarizer.TaskHistoryEntry{TaskID: "task-repair", Objective: "Repair objective two", Status: "rejected", Reason: "shared reason", Attempt: 1},
+	)
+	plan := &DelegationPlan{Decision: "delegate"}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		plan.RejectedHistory = append(plan.RejectedHistory, DelegationNode{
+			ID: "repair-" + id, TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected",
+			Attempt: 1, Rejected: "node " + id + " rejection",
+		})
+	}
+	plan.RejectedHistory = append(plan.RejectedHistory,
+		DelegationNode{ID: "repair-j", TaskID: "task-repair", Objective: "Repair the parser", Owner: "child", State: "rejected", Attempt: 1, Rejected: "new j rejection"},
+		DelegationNode{ID: "repair-k", TaskID: "task-repair", Objective: "Repair objective one", Owner: "child", State: "rejected", Attempt: 1, Rejected: "shared reason"},
+		DelegationNode{ID: "repair-l", TaskID: "task-repair", Objective: "Repair objective two", Owner: "child", State: "rejected", Attempt: 1, Rejected: "shared reason"},
+	)
+	first := DeriveTaskState(WorkSnapshot{RunID: "root", Plan: plan}, SupervisionProjection{Plan: plan}, nil, summarizer.ClassificationContext{}, prior, 2)
+	foundJ := false
+	for _, entry := range first.History {
+		if entry.NodeID == "repair-j" {
+			foundJ = true
+		}
+	}
+	if !foundJ {
+		t.Fatalf("expected new repair-j retained with overlapping legacy entries: %+v", first.History)
 	}
 }
 
