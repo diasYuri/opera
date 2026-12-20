@@ -1033,27 +1033,36 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	if len(blockedGuidance) > 0 {
 		blockedHint = " " + strings.Join(blockedGuidance, " ")
 	}
+	eligibleRejected, repeatedRejected, eligibleBlocked, readinessGuidance, err := w.completionTakeoverGuidance(ctx, runID, plan.Nodes)
+	if err != nil {
+		return agent.CompletionAllow, err
+	}
 	if len(rejected) > 0 {
-		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_retry with the existing node ID, current attempt, plan revision, and a concise correction to start a new child run under the same assignment, or call subagent_takeover to continue as the parent. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
-		var repeated []string
-		for _, node := range plan.Nodes {
-			if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
-				repeated = append(repeated, node.ID)
-			}
+		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
+		if len(repeatedRejected) > 0 {
+			text += fmt.Sprintf(" Assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If you choose subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt.", strings.Join(repeatedRejected, ", "))
+		} else if len(eligibleRejected) > 0 {
+			text += fmt.Sprintf(" For eligible child-owned assignments %s, use subagent_retry with a concise correction or subagent_takeover to continue as the parent.", strings.Join(eligibleRejected, ", "))
 		}
-		if len(repeated) > 0 {
-			text = fmt.Sprintf("Rejected assignments %s need supervision. Assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If you choose subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt. Submit a revised subagent_plan with a fresh ID only when changing scope. Preserve other committed nodes and dependencies, and verify prior effects before retrying.", strings.Join(rejected, ", "), strings.Join(repeated, ", "))
+		if len(readinessGuidance) > 0 {
+			text += " " + strings.Join(readinessGuidance, " ")
 		}
 		text += blockedHint
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require correction retry, takeover, or replacement", strings.Join(rejected, ", "))
+				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require supervision and recovery", strings.Join(rejected, ", "))
 			}
 		}
 	}
 	if len(failed) > 0 {
-		text = fmt.Sprintf("Failed child assignments: %s. Inspect the current attempt for each assignment with subagent_list or subagent_wait. Call subagent_takeover with its existing node ID, current plan revision, and attempt to continue as the parent; pending approvals or uncertain effects must be reconciled first. If you reject a completed result, use subagent_retry with the current plan revision and attempt plus a concise correction to delegate a new child run, or take over as the parent. Use a revised plan with a new node ID only when changing scope. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		text = fmt.Sprintf("Failed child assignments: %s. Inspect the current attempt for each assignment with subagent_list or subagent_wait. Use a revised plan with a new node ID only when changing scope. Preserve unchanged committed nodes and dependencies. Do not accept a failed child as evidence.", strings.Join(failed, ", "))
+		if len(eligibleBlocked) > 0 {
+			text += fmt.Sprintf(" After rejecting a completed delivery, use subagent_retry with the current plan revision and attempt plus a concise correction to delegate a new child run, or call subagent_takeover for eligible child-owned assignments %s with their current plan revision and attempt to continue as the parent.", strings.Join(eligibleBlocked, ", "))
+		}
+		if len(readinessGuidance) > 0 {
+			text += " " + strings.Join(readinessGuidance, " ")
+		}
 		if len(rejected) > 0 {
 			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}
@@ -1061,7 +1070,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and takeover or replanning", strings.Join(failed, ", "))
+				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and recovery", strings.Join(failed, ", "))
 			}
 		}
 	}
@@ -1073,4 +1082,53 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "delegation_gate"},
 	))
 	return agent.CompletionContinue, nil
+}
+
+func (w *Work) completionTakeoverGuidance(ctx context.Context, parent string, nodes []DelegationNode) ([]string, []string, []string, []string, error) {
+	var eligibleRejected, repeatedRejected, eligibleBlocked, guidance []string
+	for _, node := range nodes {
+		if node.State != "rejected" && node.State != "blocked" {
+			continue
+		}
+		readiness, child, err := w.delegationTakeoverReadiness(ctx, parent, node)
+		if err != nil {
+			return nil, nil, nil, nil, childSupervisionError(fmt.Sprintf("check takeover eligibility for delegation node %q", node.ID), err)
+		}
+		switch readiness {
+		case takeoverChildReady:
+			switch node.State {
+			case "rejected":
+				eligibleRejected = append(eligibleRejected, node.ID)
+				if rejectedDeliveryCount(node) >= 2 {
+					repeatedRejected = append(repeatedRejected, node.ID)
+				}
+			case "blocked":
+				eligibleBlocked = append(eligibleBlocked, node.ID)
+			}
+		case takeoverChildIneligible:
+			if node.Owner == "parent" {
+				guidance = append(guidance, fmt.Sprintf("Parent-owned assignment %s cannot be taken over or correction-retried; revise the plan with a fresh assignment ID.", node.ID))
+			} else {
+				guidance = append(guidance, fmt.Sprintf("Assignment %s is not a blocked or rejected child-owned assignment; review or replan it.", node.ID))
+			}
+		case takeoverChildMissing:
+			guidance = append(guidance, fmt.Sprintf("Assignment %s has a missing child record; inspect the durable child record before retrying or replanning.", node.ID))
+		case takeoverChildActive:
+			switch child.Status {
+			case ChildQueued:
+				guidance = append(guidance, fmt.Sprintf("Assignment %s has a queued child; wait for the child to start.", node.ID))
+			case ChildRunning:
+				guidance = append(guidance, fmt.Sprintf("Assignment %s has a running child; monitor the child.", node.ID))
+			case ChildWaitingApproval:
+				guidance = append(guidance, fmt.Sprintf("Assignment %s has a pending approval; resolve the child approval.", node.ID))
+			case ChildInterrupted:
+				guidance = append(guidance, fmt.Sprintf("Assignment %s is interrupted; resume the parent explicitly.", node.ID))
+			default:
+				guidance = append(guidance, fmt.Sprintf("Assignment %s has a child that has not settled; inspect its current state.", node.ID))
+			}
+		case takeoverChildEffectUncertain:
+			guidance = append(guidance, fmt.Sprintf("Assignment %s has a pending or uncertain child effect; reconcile it before retrying or replanning.", node.ID))
+		}
+	}
+	return eligibleRejected, repeatedRejected, eligibleBlocked, guidance, nil
 }

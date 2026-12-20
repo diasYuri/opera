@@ -108,6 +108,9 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 					return view, fmt.Errorf("check takeover eligibility for delegation node %q: %w", node.ID, readinessErr)
 				}
 				switch readiness {
+				case takeoverChildIneligible:
+					assignment.Reason = "takeover_unavailable"
+					assignment.NextAction = "review_or_replan"
 				case takeoverChildMissing:
 					assignment.Reason = "child_record_missing"
 					assignment.NextAction = "review_or_replan"
@@ -287,6 +290,10 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		}
 	}
 	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, node.Optional, now)
+	if node.Owner == "parent" && state == "rejected" {
+		assignment.Reason = "parent_attempt_rejected"
+		assignment.NextAction = "review_or_replan"
+	}
 	if state != "abandoned" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
 		if !requiredRecoveryAction(assignment.NextAction) {
 			switch childDelivery {
@@ -305,7 +312,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			}
 		}
 	}
-	takeoverEligible := node.State == "blocked" || node.State == "rejected"
+	takeoverEligible := takeoverAssignmentEligible(node)
 	if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
 		assignment.Reason = "repeated_invalid_delivery"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
