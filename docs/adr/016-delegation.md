@@ -64,9 +64,11 @@ o retry até reconciliação explícita. Retomar um checkpoint existente segue o
 e continua no mesmo run; não cria uma tentativa de correção. Depois de duas
 entregas inválidas para a mesma atribuição, a orientação e a projeção preferem
 `subagent_takeover`; um novo retry deve mudar a estratégia. A projeção só prefere
-`subagent_takeover` quando a atribuição atual está bloqueada ou rejeitada; a
-resolução de aprovação pendente e a reconciliação de efeito incerto preservam
-suas ações obrigatórias. A supervisão persiste diagnósticos sanitizados de falta
+`subagent_takeover` quando a atribuição atual está bloqueada ou rejeitada, o run
+filho registrado existe e terminou, e não há efeito `pending`/`in_doubt`. Um
+run ainda ativo mantém a ação de monitoramento, a ausência do registro de filho
+mantém revisão ou replanejamento, e efeitos pendentes preservam a reconciliação
+obrigatória. A supervisão persiste diagnósticos sanitizados de falta
 de progresso por run. Dois erros equivalentes consecutivos apresentam inspeção
 do estado atual e mudança de estratégia como recuperação. Três replanejamentos
 ou revisões idempotentes equivalentes sem avanço apresentam a mesma recuperação.
@@ -75,9 +77,10 @@ nó integra a assinatura de erro de revisão obsoleta. Replays de rejeições
 arquivadas contam como revisão idempotente da tentativa correspondente. A
 assinatura e a marca de progresso persistidas são hashes; não contêm texto de
 erro, evidência ou contexto. Ferramentas de inspeção somente leitura, incluindo
-`subagent_list`, não avançam a marca. Operações verificadas do pai e mudanças
-observáveis em atribuições ou checkpoints reiniciam a sequência de planos
-equivalentes. A projeção somente leitura suprime um diagnóstico assim que a marca
+`subagent_list`, não avançam a marca. Somente operações concluídas do pai e
+mudanças observáveis em atribuições ou checkpoints reiniciam a sequência de
+planos equivalentes; operações falhas não alteram a marca. A projeção somente
+leitura suprime um diagnóstico assim que a marca
 persistida difere do progresso atual; JSON inválido do diagnóstico é ignorado sem
 bloquear a inspeção de atribuições ou resultados já concluídos. Replanejamentos
 repetidos enquanto um filho está enfileirado, executando ou aguardando aprovação

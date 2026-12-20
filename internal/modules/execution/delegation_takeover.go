@@ -133,31 +133,69 @@ func (w *Work) validateTakeoverChild(ctx context.Context, parent string, node De
 	child, err := w.child(ctx, node.ChildID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return errors.New("assignment child run is missing; inspect the durable child record before takeover")
+			readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, Child{}, false)
+			if readinessErr != nil {
+				return readinessErr
+			}
+			if readiness == takeoverChildMissing {
+				return errors.New("assignment child run is missing; inspect the durable child record before takeover")
+			}
 		}
 		return fmt.Errorf("load assignment child before takeover: %w", err)
 	}
+	readiness, err := w.takeoverChildReadiness(ctx, parent, node, child, true)
+	if err != nil {
+		return err
+	}
+	switch readiness {
+	case takeoverChildReady:
+		return nil
+	case takeoverChildActive:
+		if node.State == "rejected" {
+			return errors.New("rejected assignment child has not settled")
+		}
+		return errors.New("blocked assignment child has not settled")
+	case takeoverChildEffectUncertain:
+		return agent.ErrOperationInDoubt
+	default:
+		return errors.New("assignment child run is missing; inspect the durable child record before takeover")
+	}
+}
+
+type takeoverChildReadiness uint8
+
+const (
+	takeoverChildReady takeoverChildReadiness = iota
+	takeoverChildMissing
+	takeoverChildActive
+	takeoverChildEffectUncertain
+)
+
+func (w *Work) takeoverChildReadiness(ctx context.Context, parent string, node DelegationNode, child Child, hasChild bool) (takeoverChildReadiness, error) {
+	if node.ChildID == "" {
+		return takeoverChildReady, nil
+	}
+	if !hasChild {
+		return takeoverChildMissing, nil
+	}
 	if child.ID != node.ChildID || child.ParentID != parent {
-		return ErrDelegationPlanConflict
+		return takeoverChildMissing, ErrDelegationPlanConflict
 	}
 	if node.State == "rejected" && child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
-		return errors.New("rejected assignment child has not settled")
+		return takeoverChildActive, nil
 	}
 	if node.State == "blocked" && child.Status != ChildFailed && child.Status != ChildCanceled {
-		return errors.New("blocked assignment child has not settled")
+		return takeoverChildActive, nil
 	}
 	if child.Outcome.State == "in_doubt" || child.Outcome.ExitCode == 4 {
-		return agent.ErrOperationInDoubt
-	}
-	if w.Service == nil || w.Service.Store == nil {
-		return nil
+		return takeoverChildEffectUncertain, nil
 	}
 	pending, err := w.pendingChildOperation(ctx, child.ID)
 	if err != nil {
-		return fmt.Errorf("check child effects before takeover: %w", err)
+		return takeoverChildReady, fmt.Errorf("check child effects before takeover: %w", err)
 	}
 	if pending {
-		return agent.ErrOperationInDoubt
+		return takeoverChildEffectUncertain, nil
 	}
-	return nil
+	return takeoverChildReady, nil
 }

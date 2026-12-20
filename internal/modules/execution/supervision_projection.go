@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -101,6 +102,38 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 				usedChildren[child.ID] = true
 			}
 			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
+			if assignment.NextAction == "takeover_preferred_or_change_retry_strategy" {
+				readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, child, hasChild)
+				if readinessErr != nil {
+					return view, fmt.Errorf("check takeover eligibility for delegation node %q: %w", node.ID, readinessErr)
+				}
+				switch readiness {
+				case takeoverChildMissing:
+					assignment.Reason = "child_record_missing"
+					assignment.NextAction = "review_or_replan"
+				case takeoverChildActive:
+					switch child.Status {
+					case ChildQueued:
+						assignment.Reason = "child_queued"
+						assignment.NextAction = "wait_for_child_start"
+					case ChildRunning:
+						assignment.Reason = "child_running"
+						assignment.NextAction = "monitor_child"
+					case ChildWaitingApproval:
+						assignment.Reason = "approval_required"
+						assignment.NextAction = "resolve_child_approval"
+					case ChildInterrupted:
+						assignment.Reason = "execution_interrupted"
+						assignment.NextAction = "resume_parent_explicitly"
+					default:
+						assignment.Reason = "child_not_settled"
+						assignment.NextAction = "review_or_replan"
+					}
+				case takeoverChildEffectUncertain:
+					assignment.Reason = "uncertain_effect"
+					assignment.NextAction = "reconcile_uncertain_effect"
+				}
+			}
 			activeAssignments = append(activeAssignments, assignment)
 			byNode[node.ID] = assignment
 		}

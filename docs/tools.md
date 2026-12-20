@@ -77,14 +77,17 @@ Equivalent scope paths such as `internal`, `./internal` and `internal/` share a
 normalized plan signature. Replaying an archived rejection counts as an
 idempotent review of that attempt, and stale-review errors are tracked per node.
 After two invalid deliveries for one assignment, the assignment projection
-prefers `subagent_takeover` only while that assignment is blocked or rejected;
-pending approval resolution and uncertain-effect reconciliation keep their
-required actions. Replanning while a child is queued, running or waiting for
-approval does not trigger the equivalent-plan threshold. Verified parent work
-or an observable assignment/checkpoint change resets the equivalent-plan count,
-and stale diagnostics are suppressed as soon as their progress mark no longer
-matches current state. A parent can continue useful sibling and unrelated work
-while acting on the diagnostic.
+prefers `subagent_takeover` only while that assignment is blocked or rejected,
+any recorded child exists and has settled, and it has no pending durable
+operation or in-doubt effect. A running child remains available to monitor, a
+missing child record remains available to inspect or replan, and pending effects
+keep their reconciliation action. Replanning while a child is queued, running or
+waiting for approval does not trigger the equivalent-plan threshold. Verified
+completed parent work or an observable assignment/checkpoint change resets the
+equivalent-plan count; failed parent operations do not. Stale diagnostics are
+suppressed as soon as their progress mark no longer matches current state. A
+parent can continue useful sibling and unrelated work while acting on the
+diagnostic.
 
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`

@@ -228,7 +228,7 @@ func (w *Work) delegationProgressMark(ctx context.Context, parent string) string
 	if w.Service != nil && w.Service.Store != nil {
 		if operations, err := w.Service.Store.Operations(ctx, parent); err == nil {
 			for _, operation := range operations {
-				if operation.State == agent.OperationPending || isNoProgressTrackedTool(operation.ToolName) || isNonMutatingProgressTool(operation.ToolName) {
+				if operation.State != agent.OperationCompleted || isNoProgressTrackedTool(operation.ToolName) || isNonMutatingProgressTool(operation.ToolName) {
 					continue
 				}
 				mark.Operations = append(mark.Operations, operationMark{ToolCallID: operation.ToolCallID, ToolName: operation.ToolName, State: string(operation.State)})

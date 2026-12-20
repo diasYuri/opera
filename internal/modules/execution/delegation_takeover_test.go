@@ -334,6 +334,74 @@ func TestTakeoverBlocksPendingAndUncertainEffects(t *testing.T) {
 	}
 }
 
+func TestSupervisionOnlyPrefersTakeoverWhenChildIsEligible(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		outcome      string
+		status       ChildStatus
+		operations   []agent.OperationRecord
+		missing      bool
+		wantAction   string
+		wantTakeover bool
+	}{
+		{
+			name:       "pending durable operation",
+			outcome:    "failed",
+			status:     ChildFailed,
+			operations: []agent.OperationRecord{{IdempotencyKey: "effect-1", State: agent.OperationPending}},
+			wantAction: "reconcile_uncertain_effect",
+		},
+		{name: "missing child record", outcome: "failed", status: ChildFailed, missing: true, wantAction: "review_or_replan"},
+		{name: "running child", outcome: "running", status: ChildRunning, wantAction: "monitor_child"},
+		{name: "in-doubt child", outcome: "in_doubt", status: ChildFailed, wantAction: "reconcile_uncertain_effect"},
+		{name: "eligible settled child", outcome: "failed", status: ChildFailed, wantAction: "takeover_preferred_or_change_retry_strategy", wantTakeover: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			work, store, plan := takeoverFixture(t, "blocked", test.outcome, test.operations)
+			child, err := work.child(ctx, plan.Nodes[0].ChildID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child.Status = test.status
+			if test.status == ChildRunning {
+				child.Outcome = Result{ID: child.ID, State: "running"}
+			}
+			if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+				t.Fatal(err)
+			}
+			if test.missing {
+				plan.Nodes[0].ChildID = "missing-child"
+			}
+			plan.Nodes[0].History = []DelegationAttempt{
+				{Attempt: 1, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+				{Attempt: 2, Owner: "child", State: "rejected", DeliveryState: "invalid"},
+			}
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := work.Supervision(ctx, "root")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var current SupervisionAssignment
+			for _, assignment := range snapshot.Assignments {
+				if assignment.NodeID == "repair" && !assignment.Archived {
+					current = assignment
+				}
+			}
+			if current.NextAction != test.wantAction {
+				t.Fatalf("takeover readiness action = %q, want %q: %+v", current.NextAction, test.wantAction, current)
+			}
+			if _, err := work.TakeoverDelegationNode(ctx, "root", "repair", plan.Revision, plan.Nodes[0].Attempt); test.wantTakeover && err != nil {
+				t.Fatalf("eligible takeover failed: %v", err)
+			} else if !test.wantTakeover && err == nil {
+				t.Fatal("takeover succeeded although supervision did not recommend it")
+			}
+		})
+	}
+}
+
 func TestCloseRequiresAuthorizationAndSettledReconciledChild(t *testing.T) {
 	ctx := context.Background()
 	t.Run("legacy recorded close replay", func(t *testing.T) {
