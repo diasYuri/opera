@@ -479,6 +479,70 @@ func TestGuardedEffectsLockEquivalentPathsUnderSearchOnlyDirectory(t *testing.T)
 	})
 }
 
+func TestGuardedEffectsSerializeSearchOnlyDirectoryAliasOverlaps(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	searchOnly := filepath.Join(workspace, "search-only")
+	canonicalDirectory := filepath.Join(searchOnly, "Caf\u00e9Dir")
+	aliasDirectory := filepath.Join(searchOnly, "cafe\u0301dir")
+	if err := os.MkdirAll(canonicalDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonicalDirectory, "existing.go"), []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonicalDirectory, "other.go"), []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	canonicalInfo, err := os.Stat(canonicalDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Stat(aliasDirectory)
+	if err != nil || !os.SameFile(canonicalInfo, aliasInfo) {
+		t.Skip("workspace filesystem is case or normalization sensitive")
+	}
+	if err := os.Chmod(searchOnly, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(searchOnly, 0700) })
+	if _, err := os.ReadDir(searchOnly); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+
+	canonicalDir := filepath.Join("search-only", "Caf\u00e9Dir")
+	aliasDir := filepath.Join("search-only", "cafe\u0301dir")
+	for _, tc := range []struct {
+		name  string
+		write string
+		read  string
+	}{
+		{name: "directory and existing child", write: canonicalDir, read: filepath.Join(aliasDir, "existing.go")},
+		{name: "directory and missing child", write: canonicalDir, read: filepath.Join(aliasDir, "new.go")},
+		{name: "matching missing leaves", write: filepath.Join(canonicalDir, "new.go"), read: filepath.Join(aliasDir, "new.go")},
+		{name: "case variant missing leaves", write: filepath.Join(canonicalDir, "new.go"), read: filepath.Join(aliasDir, "NEW.GO")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertGuardedEffectAliasConflict(t, workspace, tc.write, tc.read)
+		})
+	}
+
+	t.Run("existing siblings under search-only ancestor remain disjoint", func(t *testing.T) {
+		assertGuardedEffectsAllowDisjointPaths(t, workspace, filepath.Join(canonicalDir, "existing.go"), filepath.Join(canonicalDir, "other.go"))
+	})
+
+	t.Run("readable sibling paths remain disjoint", func(t *testing.T) {
+		if err := os.Mkdir(filepath.Join(workspace, "readable"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		assertGuardedEffectsAllowDisjointPaths(t, workspace, "readable/a.go", "readable/b.go")
+	})
+}
+
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 	workspace := t.TempDir()
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
@@ -643,6 +707,36 @@ func assertGuardedEffectAliasConflict(t *testing.T, workspace, canonicalPath, al
 		}
 	case <-ctx.Done():
 		t.Fatal("write did not finish after it was released")
+	}
+}
+
+func assertGuardedEffectsAllowDisjointPaths(t *testing.T, workspace, writePath, readPath string) {
+	t.Helper()
+	work := NewWork(newDelegationMemoryRecords(), 1, 1)
+	guard := &Guard{Workspace: workspace, Work: work}
+	work.Service = &Service{Workspace: workspace, Guard: guard}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	releaseWrite, err := work.acquireGuardedEffect(ctx, workspace, fileEffect("write_file", writePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseWrite()
+	readEntered := make(chan error, 1)
+	go func() {
+		request := fileEffect("read_file", readPath)
+		_, err := guard.Middleware(ctx, request, tools.ToolDescriptor{Name: request.Name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			return tools.ToolResponse{}, nil
+		})
+		readEntered <- err
+	}()
+	select {
+	case err := <-readEntered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("read of a disjoint sibling waited behind the write")
 	}
 }
 
