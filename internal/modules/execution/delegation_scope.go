@@ -28,6 +28,8 @@ type gitScopeArguments struct {
 	Paths []string `json:"paths"`
 }
 
+const workspaceSymlinkHopLimit = 255
+
 func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegationRunScope, error) {
 	if child, err := w.child(ctx, runID); err == nil && child.ParentID != "" {
 		scope := delegationRunScope{inherited: true}
@@ -319,19 +321,21 @@ func workspaceRelativePath(workspace, value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	root, err = resolveWorkspacePath(root, make(map[string]struct{}))
+	seen := make(map[string]struct{})
+	hops := 0
+	root, err = resolveWorkspacePath(root, seen, &hops)
 	if err != nil {
 		return "", err
 	}
 	resolved := value
 	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(workspace, resolved)
+		resolved = filepath.Join(root, resolved)
 	}
 	resolved, err = filepath.Abs(filepath.Clean(resolved))
 	if err != nil {
 		return "", err
 	}
-	resolved, err = resolveWorkspacePath(resolved, make(map[string]struct{}))
+	resolved, err = resolveWorkspacePath(resolved, seen, &hops)
 	if err != nil {
 		return "", err
 	}
@@ -342,7 +346,7 @@ func workspaceRelativePath(workspace, value string) (string, error) {
 	return filepath.ToSlash(relative), nil
 }
 
-func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error) {
+func resolveWorkspacePath(value string, seen map[string]struct{}, hops *int) (string, error) {
 	if !filepath.IsAbs(value) {
 		absolute, err := filepath.Abs(value)
 		if err != nil {
@@ -350,10 +354,10 @@ func resolveWorkspacePath(value string, seen map[string]struct{}) (string, error
 		}
 		value = absolute
 	}
-	return resolveWorkspacePathFrom("", value, seen)
+	return resolveWorkspacePathFrom("", value, seen, hops)
 }
 
-func resolveWorkspacePathFrom(base, value string, seen map[string]struct{}) (string, error) {
+func resolveWorkspacePathFrom(base, value string, seen map[string]struct{}, hops *int) (string, error) {
 	current := base
 	components := value
 	if filepath.IsAbs(value) {
@@ -392,20 +396,78 @@ func resolveWorkspacePathFrom(base, value string, seen map[string]struct{}) (str
 		if _, exists := seen[candidate]; exists {
 			return "", fmt.Errorf("resolve workspace path %q: symlink cycle", candidate)
 		}
+		*hops = *hops + 1
+		if *hops > workspaceSymlinkHopLimit {
+			return "", fmt.Errorf("resolve workspace path %q: exceeded symlink hop limit %d", candidate, workspaceSymlinkHopLimit)
+		}
 		seen[candidate] = struct{}{}
 		target, err := os.Readlink(candidate)
 		if err != nil {
 			delete(seen, candidate)
 			return "", err
 		}
-		resolved, err := resolveWorkspacePathFrom(current, target, seen)
+		resolved, err := resolveWorkspacePathFrom(current, target, seen, hops)
 		delete(seen, candidate)
 		if err != nil {
 			return "", err
 		}
 		current = resolved
 	}
-	return filepath.Clean(current), nil
+	return canonicalizeExistingPrefix(current)
+}
+
+func canonicalizeExistingPrefix(value string) (string, error) {
+	prefix := value
+	var missing []string
+	for {
+		_, err := os.Lstat(prefix)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(prefix))
+		prefix = parent
+	}
+	canonical, err := canonicalizeExistingPath(prefix)
+	if err != nil {
+		return "", err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		canonical = filepath.Join(canonical, missing[i])
+	}
+	return filepath.Clean(canonical), nil
+}
+
+func canonicalizeExistingPath(value string) (string, error) {
+	volume := filepath.VolumeName(value)
+	current := workspacePathRoot(value)
+	components := strings.TrimPrefix(value, volume)
+	for _, component := range strings.FieldsFunc(components, func(r rune) bool {
+		return r == rune(filepath.Separator) || filepath.Separator == '\\' && r == '/'
+	}) {
+		entries, err := os.ReadDir(current)
+		if err != nil {
+			return "", err
+		}
+		name := component
+		for _, entry := range entries {
+			if entry.Name() == component {
+				name = entry.Name()
+				break
+			}
+			if strings.EqualFold(entry.Name(), component) {
+				name = entry.Name()
+			}
+		}
+		current = filepath.Join(current, name)
+	}
+	return filepath.EvalSymlinks(current)
 }
 
 func workspacePathRoot(value string) string {
@@ -481,12 +543,13 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 			return nil, true, err
 		}
 	}
+	pathsArray := name == "git_diff" || name == "git_log"
 	values := input.Paths
-	if name != "git_diff" && name != "git_log" {
-		values = nil
-		if strings.TrimSpace(input.Path) != "" {
-			values = append(values, input.Path)
+	if !pathsArray {
+		if strings.TrimSpace(input.Path) == "" {
+			return []string{"."}, true, nil
 		}
+		values = []string{input.Path}
 	}
 	if len(values) == 0 {
 		return []string{"."}, true, nil
@@ -494,7 +557,7 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 	paths := make([]string, 0, len(values))
 	for _, value := range values {
 		if strings.TrimSpace(value) == "" {
-			continue
+			return nil, true, errors.New("git paths must not contain blank elements")
 		}
 		if filepath.IsAbs(value) {
 			return nil, true, errors.New("git paths must be relative to the working directory")
