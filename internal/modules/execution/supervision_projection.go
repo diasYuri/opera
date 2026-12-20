@@ -176,6 +176,10 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 	if hasChild && attempt == 0 {
 		attempt = 1
 	}
+	childDelivery := ""
+	if hasChild {
+		childDelivery = classifyChildDelivery(child, node.DeliveryContractVersion)
+	}
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
 		AssignmentOwner: node.Owner,
@@ -183,7 +187,9 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		DeliveryState:   deliveryStateForPlanState(state),
 		Attempt:         attempt,
 	}
-	if node.DeliveryState != "" {
+	if node.Owner == "child" && node.DeliveryContractVersion > 0 && state == "review" {
+		assignment.DeliveryState = "invalid"
+	} else if node.DeliveryState != "" {
 		assignment.DeliveryState = node.DeliveryState
 	}
 	if hasChild {
@@ -194,26 +200,28 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			retryAt := child.retryAt
 			assignment.RetryAt = &retryAt
 		}
-		assignment.Evidence = childEvidence(child)
+		assignment.Evidence = childEvidenceForState(child, childDelivery)
 		if node.State != "accepted" && node.State != "rejected" {
-			assignment.DeliveryState = childDeliveryState(child)
+			assignment.DeliveryState = childDelivery
 		}
 	}
 	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
 	if hasChild && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
-		switch childDeliveryState(child) {
-		case "partial":
-			assignment.Reason = "partial_delivery"
-			assignment.NextAction = "inspect_evidence_and_review"
-		case "invalid":
-			assignment.Reason = "invalid_delivery"
-			assignment.NextAction = "reject_or_replan"
-		case "refused":
-			assignment.Reason = "provider_refusal"
-			assignment.NextAction = "reject_or_replan"
-		case "blocked", "failure", "canceled":
-			assignment.Reason = "delivery_" + childDeliveryState(child)
-			assignment.NextAction = "review_or_replan"
+		if !requiredRecoveryAction(assignment.NextAction) {
+			switch childDelivery {
+			case "partial":
+				assignment.Reason = "partial_delivery"
+				assignment.NextAction = "inspect_evidence_and_review"
+			case "invalid":
+				assignment.Reason = "invalid_delivery"
+				assignment.NextAction = "reject_or_replan"
+			case "refused":
+				assignment.Reason = "provider_refusal"
+				assignment.NextAction = "reject_or_replan"
+			case "blocked", "failure", "canceled":
+				assignment.Reason = "delivery_" + childDelivery
+				assignment.NextAction = "review_or_replan"
+			}
 		}
 	}
 	if node.Owner == "parent" && state == "running" {
@@ -233,6 +241,15 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		assignment.ReviewDecision = "rejected"
 	}
 	return assignment
+}
+
+func requiredRecoveryAction(action string) bool {
+	switch action {
+	case "resolve_child_approval", "reconcile_uncertain_effect", "wait_for_retry":
+		return true
+	default:
+		return false
+	}
 }
 
 func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, current DelegationNode, hasCurrent bool, currentAssignment SupervisionAssignment, now time.Time) SupervisionAssignment {
@@ -278,7 +295,11 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior DelegationAttempt, child Child, hasChild bool, now time.Time) SupervisionAssignment {
 	deliveryState := prior.DeliveryState
 	if deliveryState == "" {
-		deliveryState = deliveryStateForPlanState(prior.State)
+		if hasChild {
+			deliveryState = childDeliveryState(child)
+		} else {
+			deliveryState = deliveryStateForPlanState(prior.State)
+		}
 	}
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
@@ -302,9 +323,6 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
 		assignment.Evidence = childEvidence(child)
-		if prior.DeliveryState == "" && prior.State != "accepted" && prior.State != "rejected" {
-			assignment.DeliveryState = childDeliveryState(child)
-		}
 	}
 	return assignment
 }
@@ -327,10 +345,7 @@ func deliveryStateForPlanState(state string) string {
 }
 
 func childDeliveryState(child Child) string {
-	if child.DeliveryState != "" {
-		return child.DeliveryState
-	}
-	return classifyDelivery(child.Outcome, child.Status, nil, child.DeliveryContractVersion)
+	return classifyChildDelivery(child, child.DeliveryContractVersion)
 }
 
 func reviewDecisionForState(state string) string {
@@ -395,7 +410,11 @@ func childPlanState(status ChildStatus) string {
 }
 
 func childEvidence(child Child) EvidenceProjection {
-	switch childDeliveryState(child) {
+	return childEvidenceForState(child, childDeliveryState(child))
+}
+
+func childEvidenceForState(child Child, deliveryState string) EvidenceProjection {
+	switch deliveryState {
 	case "refused":
 		return EvidenceProjection{Available: true, Kind: "provider_signal", Checkpoint: child.Outcome.Checkpoint}
 	case "invalid":

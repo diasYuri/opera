@@ -597,7 +597,7 @@ func (p skillResumeProvider) Stream(ctx context.Context, request providers.Strea
 	if request.Options.RunID != rootID {
 		p.script.childRequest = request
 		p.script.mu.Unlock()
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Resumed child result."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Resumed child result.")})
 	}
 	p.script.mu.Unlock()
 	return fakeEvents(ctx, request, ai.TextDelta{Text: "Parent result."})
@@ -792,7 +792,7 @@ func (p parentRecoveryProvider) Stream(ctx context.Context, request providers.St
 			close(p.script.childStarted)
 		}
 		p.script.mu.Unlock()
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Recovered child result."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Recovered child result.")})
 	}
 	p.script.rootCalls++
 	rootCalls := p.script.rootCalls
@@ -832,7 +832,7 @@ func (p queuedBriefProvider) Stream(ctx context.Context, request providers.Strea
 		p.script.childCalls++
 		p.script.childRequest = request
 		p.script.mu.Unlock()
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Resumed the queued parser review."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Resumed the queued parser review.")})
 	}
 	turn := p.script.rootTurn
 	p.script.rootTurn++
@@ -951,12 +951,12 @@ func (p briefProvider) Stream(ctx context.Context, request providers.StreamReque
 			p.script.mu.Unlock()
 		}
 		if node == "prerequisite" {
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "PREREQUISITE_PRIVATE_RESULT_MARKER The parser ignores blank lines under the current contract."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("PREREQUISITE_PRIVATE_RESULT_MARKER The parser ignores blank lines under the current contract.")})
 		}
 		if node == "sibling" {
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "SIBLING_PRIVATE_RESULT_MARKER private sibling analysis"})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("SIBLING_PRIVATE_RESULT_MARKER private sibling analysis")})
 		}
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Dependent child result."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Dependent child result.")})
 	}
 	turn := p.script.rootTurn
 	p.script.rootTurn++
@@ -993,7 +993,7 @@ func (p briefProvider) Stream(ctx context.Context, request providers.StreamReque
 		if err := json.Unmarshal(doc.Data, &fields); err != nil {
 			return nil, err
 		}
-		outcome, err := json.Marshal(execmod.Result{ID: siblingID, State: "completed", StructuredOutput: json.RawMessage(`{"private":"SIBLING_STRUCTURED_PRIVATE_MARKER"}`)})
+		outcome, err := json.Marshal(execmod.Result{ID: siblingID, State: "completed", StructuredOutput: json.RawMessage(structuredChildResponse("SIBLING_STRUCTURED_PRIVATE_MARKER"))})
 		if err != nil {
 			return nil, err
 		}
@@ -1238,7 +1238,7 @@ func (p *failedChildProvider) Stream(ctx context.Context, request providers.Stre
 		if childCall == 1 {
 			return nil, errors.New("scripted child provider failure")
 		}
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "The replacement completed the verified fixture check."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("The replacement completed the verified fixture check.")})
 	}
 	turn := p.rootTurn
 	p.rootTurn++
@@ -1347,7 +1347,7 @@ func (p *childBoundaryFailureProvider) Stream(ctx context.Context, request provi
 	}
 	if request.Options.RunID != p.rootID {
 		p.mu.Unlock()
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Child findings are ready for review."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Child findings are ready for review.")})
 	}
 	turn := p.rootTurn
 	p.rootTurn++
@@ -1594,7 +1594,7 @@ func (p scriptProvider) childStream(ctx context.Context, request providers.Strea
 		p.script.activeChildren--
 		p.script.mu.Unlock()
 	}
-	return p.reply(ctx, request, ai.TextDelta{Text: "Node " + assignment + " returned a concrete result and evidence."})
+	return p.reply(ctx, request, ai.TextDelta{Text: structuredChildResponse("Node " + assignment + " returned a concrete result and evidence.")})
 }
 
 func (p scriptProvider) reply(ctx context.Context, request providers.StreamRequest, events ...ai.Event) (providers.EventStream, error) {
@@ -1669,11 +1669,21 @@ func (p singleSlotProvider) Stream(ctx context.Context, request providers.Stream
 	p.script.mu.Lock()
 	p.script.started = append(p.script.started, assignment)
 	p.script.mu.Unlock()
-	return fakeEvents(ctx, request, ai.TextDelta{Text: "Completed " + assignment + " with a concrete result."})
+	return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Completed " + assignment + " with a concrete result.")})
 }
 
 func toolCall(id, name, arguments string) ai.Event {
 	return ai.ToolCallEvent{ContentIndex: 0, ToolCall: ai.ToolCall{ID: id, Name: name, Arguments: json.RawMessage(arguments)}, Complete: true}
+}
+
+func structuredChildResponse(summary string) string {
+	raw, _ := json.Marshal(struct {
+		Status   string   `json:"status"`
+		Summary  string   `json:"summary"`
+		Findings []string `json:"findings"`
+		Evidence []string `json:"evidence"`
+	}{Status: "ready_for_review", Summary: summary, Findings: []string{}, Evidence: []string{"scripted provider verified the assigned result"}})
+	return string(raw)
 }
 
 func scriptPlan(request providers.StreamRequest) (execmod.DelegationPlan, error) {
@@ -1757,11 +1767,11 @@ func (p *rejectedReviewProvider) Stream(ctx context.Context, r providers.StreamR
 					if !hasToolResult(r, "git_diff") {
 						return fakeEvents(ctx, r, toolCall("diff", "git_diff", `{"cwd":".","max_output_bytes":20000}`))
 					}
-					return fakeEvents(ctx, r, ai.TextDelta{Text: "Checked git status and diff."})
+					return fakeEvents(ctx, r, ai.TextDelta{Text: structuredChildResponse("Checked git status and diff.")})
 				}
 			}
 		}
-		return fakeEvents(ctx, r, ai.TextDelta{Text: "Unrelated response."})
+		return fakeEvents(ctx, r, ai.TextDelta{Text: structuredChildResponse("Unrelated response.")})
 	}
 	synthesisEvidence := childSynthesisEvidence(r)
 	if synthesisEvidence != "" {
@@ -2012,7 +2022,7 @@ func (p *takeoverScriptProvider) Stream(ctx context.Context, request providers.S
 		if childCall == 1 {
 			return nil, errors.New("scripted child provider failure")
 		}
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Dependent verification completed."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Dependent verification completed.")})
 	}
 	turn := p.rootTurn
 	p.rootTurn++
@@ -2435,7 +2445,7 @@ func (p *serializedEffectProvider) Stream(ctx context.Context, request providers
 		if turn == 0 {
 			return fakeEvents(ctx, request, toolCall("child-write", "write_file", `{"path":"internal/shared.go","content":"child update"}`))
 		}
-		return fakeEvents(ctx, request, ai.TextDelta{Text: "Child write completed."})
+		return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Child write completed.")})
 	}
 	switch turn {
 	case 0:

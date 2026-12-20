@@ -93,6 +93,10 @@ func (w *Work) claimChild(ctx context.Context, id string) (Child, error) {
 		child.StartedAt = time.Now().UTC()
 		child.FinishedAt = time.Time{}
 		child.retryAt = time.Time{}
+		child.DeliveryState = ""
+		child.Error = ""
+		child.LegacyResult = nil
+		child.Outcome = Result{ID: child.ID, SessionID: child.Outcome.SessionID, State: "running", Checkpoint: child.Outcome.Checkpoint}
 		if err := w.casChild(ctx, child, doc.Version); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
@@ -235,9 +239,10 @@ func (w *Work) CancelChild(ctx context.Context, parent, id string) error {
 		if child.Status != ChildCanceled {
 			child.ExplicitCancel = true
 			child.Status = ChildCanceled
-			child.Outcome.Approval = nil
-			child.Outcome.ExitCode = 130
-			child.Outcome.State = "canceled"
+			child.DeliveryState = "canceled"
+			child.Error = ""
+			child.LegacyResult = nil
+			child.Outcome = Result{ID: child.ID, SessionID: child.Outcome.SessionID, State: "canceled", ExitCode: 130, Checkpoint: child.Outcome.Checkpoint}
 			child.FinishedAt = time.Now().UTC()
 			if err := w.casChild(ctx, child, doc.Version); errors.Is(err, records.ErrConflict) {
 				continue

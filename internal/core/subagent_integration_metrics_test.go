@@ -121,7 +121,7 @@ func (p stage78MeasurementProvider) Stream(ctx context.Context, request provider
 	p.script.active--
 	p.script.outputTokens += 16
 	p.script.mu.Unlock()
-	return fakeEvents(ctx, request, ai.TextDelta{Text: "Synthetic finding for " + node})
+	return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Synthetic finding for " + node)})
 }
 
 func (p stage78MeasurementProvider) rootStream(ctx context.Context, request providers.StreamRequest, turn int) (providers.EventStream, error) {

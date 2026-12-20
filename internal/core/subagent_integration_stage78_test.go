@@ -359,7 +359,7 @@ func (p stage78IntegrationProvider) child(ctx context.Context, request providers
 				return nil, err
 			}
 			p.finishChild("a")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "A recovered and confirmed B's configuration constraint."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("A recovered and confirmed B's configuration constraint.")})
 		}
 	case "b":
 		switch call {
@@ -380,12 +380,12 @@ func (p stage78IntegrationProvider) child(ctx context.Context, request providers
 				return nil, err
 			}
 			p.finishChild("b")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "B verified the configuration constraint."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("B verified the configuration constraint.")})
 		}
 	case "c":
 		if call == 1 {
 			p.finishChild("c")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "C integrated and verified A and B."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("C integrated and verified A and B.")})
 		}
 	}
 	return nil, fmt.Errorf("unexpected provider call %d for assignment %q", call, node)

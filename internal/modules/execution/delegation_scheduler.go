@@ -651,19 +651,20 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		return DelegationPlan{}, errors.New("child result is not ready for review")
 	}
 	deliveryState := node.DeliveryState
-	if node.Owner == "child" && deliveryState == "" {
-		if node.ChildID != "" {
-			child, childErr := w.child(ctx, node.ChildID)
-			if childErr != nil && !errors.Is(childErr, sql.ErrNoRows) {
-				return DelegationPlan{}, childErr
-			}
-			if childErr == nil {
-				deliveryState = childDeliveryState(child)
-			}
+	if node.Owner == "child" && node.DeliveryContractVersion > 0 {
+		deliveryState = "invalid"
+	}
+	if node.Owner == "child" && node.ChildID != "" {
+		child, childErr := w.child(ctx, node.ChildID)
+		if childErr != nil && !errors.Is(childErr, sql.ErrNoRows) {
+			return DelegationPlan{}, childErr
 		}
-		if deliveryState == "" && node.State == "review" {
-			deliveryState = "ready_for_review"
+		if childErr == nil {
+			deliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
 		}
+	}
+	if deliveryState == "" && node.State == "review" && node.DeliveryContractVersion == 0 {
+		deliveryState = "ready_for_review"
 	}
 	if decision == "accept" && node.Owner == "child" && !deliveryReviewable(deliveryState) {
 		return DelegationPlan{}, fmt.Errorf("delivery type %q cannot be accepted; reject or replan the assignment", deliveryState)
@@ -699,9 +700,7 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 			} else {
 				current.Nodes[i].State = "rejected"
 				current.Nodes[i].Rejected = strings.TrimSpace(evidence)
-				if current.Nodes[i].DeliveryState == "" {
-					current.Nodes[i].DeliveryState = deliveryState
-				}
+				current.Nodes[i].DeliveryState = deliveryState
 			}
 			found = true
 		}

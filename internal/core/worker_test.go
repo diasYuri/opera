@@ -50,7 +50,7 @@ func (p workerProvider) Stream(ctx context.Context, req providers.StreamRequest)
 			raw, _ := json.Marshal(map[string]string{"path": text + ".txt", "content": "verified"})
 			call("write", "write_file", string(raw))
 		} else {
-			events = append(events, ai.TextDelta{Text: "child verified"})
+			events = append(events, ai.TextDelta{Text: structuredChildResponse("child verified")})
 		}
 	} else {
 		if !done["subagent_plan"] {
@@ -390,7 +390,11 @@ func (p nestedProvider) Stream(ctx context.Context, req providers.StreamRequest)
 		}
 	}
 	if len(events) == 0 {
-		events = append(events, ai.TextDelta{Text: "nested result"})
+		if strings.HasPrefix(text, "Assignment: ") {
+			events = append(events, ai.TextDelta{Text: structuredChildResponse("nested result")})
+		} else {
+			events = append(events, ai.TextDelta{Text: "nested result"})
+		}
 	}
 	events = append(events, ai.StopEvent{Reason: ai.StopReasonStop})
 	return providertest.NewFakeProvider(providertest.WithFakeResponses(providertest.FakeResponse{Events: events})).Stream(ctx, req)
