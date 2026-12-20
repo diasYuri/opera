@@ -96,6 +96,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 			var value any
 			var err error
 			var noProgress *NoProgressDiagnostic
+			var listedChildren []Child
 			switch name {
 			case "subagent_spawn":
 				mode := w.delegationModeForRun(req.RunID)
@@ -207,6 +208,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 					}
 				}
 				value = children
+				listedChildren = children
 			case "subagent_wait":
 				if in.ID == "" {
 					err = w.WaitChildren(ctx, req.RunID)
@@ -252,13 +254,26 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				return tools.ToolResponse{}, err
 			}
 			raw, err := json.Marshal(value)
+			if err != nil {
+				return tools.ToolResponse{}, err
+			}
+			if noProgress != nil {
+				noProgress.AvailableActions = preferredNoProgressActions(w.noProgressActions(ctx, req.RunID), noProgress.NextAction)
+				value = struct {
+					Children   []Child               `json:"children"`
+					NoProgress *NoProgressDiagnostic `json:"no_progress"`
+				}{Children: listedChildren, NoProgress: noProgress}
+				raw, err = json.Marshal(value)
+				if err != nil {
+					return tools.ToolResponse{}, err
+				}
+			}
 			response := tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: string(raw)}}, Details: raw}
-			if err == nil && noProgress != nil {
-				noProgress.AvailableActions = w.noProgressActions(ctx, req.RunID)
-				message := fmt.Sprintf("No progress detected after %d equivalent %s attempts. Recover with: %s.", noProgress.Count, strings.ReplaceAll(noProgress.Kind, "_", " "), strings.Join(noProgress.AvailableActions, ", "))
+			if noProgress != nil {
+				message := fmt.Sprintf("No progress detected for %s after %d attempts (threshold %d). Preferred action: %s. Available actions: %s.", strings.ReplaceAll(noProgress.Kind, "_", " "), noProgress.Count, noProgress.Threshold, noProgress.NextAction, strings.Join(noProgress.AvailableActions, ", "))
 				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: message})
 			}
-			return response, err
+			return response, nil
 		})); err != nil {
 			return err
 		}

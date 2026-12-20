@@ -272,10 +272,11 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 			}
 		}
 	}
-	if invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
+	takeoverEligible := node.State == "blocked" || node.State == "rejected"
+	if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
 		assignment.Reason = "repeated_invalid_delivery"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
-	} else if node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+	} else if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
 		assignment.Reason = "repeated_rejection"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
 	}
