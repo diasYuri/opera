@@ -338,6 +338,7 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 		assignment.Evidence = childEvidence(child)
 		if node.DeliveryState == "" {
 			assignment.DeliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
+			assignment.Evidence = childEvidenceForState(child, assignment.DeliveryState)
 		}
 		if child.attempt > assignment.Attempt {
 			assignment.Attempt = child.attempt
@@ -361,7 +362,7 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 	deliveryState := prior.DeliveryState
 	if deliveryState == "" {
 		if hasChild {
-			deliveryState = childDeliveryState(child)
+			deliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
 		} else {
 			deliveryState = deliveryStateForPlanState(prior.State)
 		}
@@ -393,7 +394,11 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 		assignment.RunID = child.ID
 		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
-		assignment.Evidence = childEvidence(child)
+		if prior.DeliveryState == "" {
+			assignment.Evidence = childEvidenceForState(child, deliveryState)
+		} else {
+			assignment.Evidence = childEvidence(child)
+		}
 	}
 	return assignment
 }
@@ -594,6 +599,9 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 	}
 	for _, assignment := range assignments {
 		if !assignment.Archived && assignment.State == "review" {
+			if assignment.DeliveryState == "invalid" {
+				return "review", assignment.NextAction
+			}
 			return "review", "inspect_evidence_and_review"
 		}
 	}

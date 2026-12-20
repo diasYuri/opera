@@ -543,6 +543,9 @@ func TestVersionedReviewWithoutLinkedChildAdvisesRejectOrReplan(t *testing.T) {
 	if assignment.DeliveryState != "invalid" || assignment.Reason != "invalid_delivery" || assignment.NextAction != "reject_or_replan" {
 		t.Fatalf("missing linked child projection = %+v, want invalid delivery and reject_or_replan", assignment)
 	}
+	if view.Plan == nil || view.Plan.State != "review" || view.Plan.NextAction != "reject_or_replan" {
+		t.Fatalf("missing linked child plan action = %+v, want review and reject_or_replan", view.Plan)
+	}
 }
 
 func TestArchivedRejectedAttemptUsesLinkedLegacyChildDeliveryState(t *testing.T) {
@@ -550,17 +553,21 @@ func TestArchivedRejectedAttemptUsesLinkedLegacyChildDeliveryState(t *testing.T)
 		name         string
 		status       ChildStatus
 		outcomeState string
+		contract     uint8
+		text         string
 		wantDelivery string
+		wantEvidence string
 	}{
-		{name: "failed child", status: ChildFailed, outcomeState: "failed", wantDelivery: "failure"},
-		{name: "canceled child", status: ChildCanceled, outcomeState: "canceled", wantDelivery: "canceled"},
+		{name: "failed child", status: ChildFailed, outcomeState: "failed", wantDelivery: "failure", wantEvidence: "execution_outcome"},
+		{name: "canceled child", status: ChildCanceled, outcomeState: "canceled", wantDelivery: "canceled", wantEvidence: "run_state"},
+		{name: "versioned plain text", status: ChildCompleted, outcomeState: "completed", contract: 1, text: "unstructured legacy text", wantDelivery: "invalid", wantEvidence: "invalid_delivery"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			child := Child{ID: "legacy-child", Status: test.status, Outcome: Result{ID: "legacy-child", State: test.outcomeState}}
+			child := Child{ID: "legacy-child", Status: test.status, Outcome: Result{ID: "legacy-child", State: test.outcomeState, Text: test.text}}
 			prior := DelegationAttempt{Attempt: 1, Owner: "child", State: "rejected", ChildID: child.ID}
-			assignment := projectArchivedAttempt(DelegationNode{ID: "task"}, DelegationNode{}, false, prior, child, true, time.Now())
-			if assignment.RunState != string(test.status) || assignment.DeliveryState != test.wantDelivery {
-				t.Fatalf("archived legacy attempt = %+v, want run %q and delivery %q", assignment, test.status, test.wantDelivery)
+			assignment := projectArchivedAttempt(DelegationNode{ID: "task", DeliveryContractVersion: test.contract}, DelegationNode{}, false, prior, child, true, time.Now())
+			if assignment.RunState != string(test.status) || assignment.DeliveryState != test.wantDelivery || assignment.Evidence.Kind != test.wantEvidence || !assignment.Evidence.Available {
+				t.Fatalf("archived legacy attempt = %+v, want run %q, delivery %q, and evidence %q", assignment, test.status, test.wantDelivery, test.wantEvidence)
 			}
 		})
 	}
@@ -570,8 +577,8 @@ func TestArchivedRejectedDeliveryUsesAssignmentContractWhenClassificationIsMissi
 	child := Child{ID: "legacy-child", Status: ChildCompleted, Outcome: Result{ID: "legacy-child", State: "completed", Text: "unstructured legacy text"}}
 	node := DelegationNode{ID: "rejected", Owner: "child", State: "rejected", ChildID: child.ID, DeliveryContractVersion: 1}
 	assignment := projectArchivedRejection(node, child, true, DelegationNode{}, false, SupervisionAssignment{}, time.Now())
-	if assignment.RunState != string(ChildCompleted) || assignment.DeliveryState != "invalid" {
-		t.Fatalf("archived versioned rejection = %+v, want completed run and invalid delivery", assignment)
+	if assignment.RunState != string(ChildCompleted) || assignment.DeliveryState != "invalid" || !assignment.Evidence.Available || assignment.Evidence.Kind != "invalid_delivery" {
+		t.Fatalf("archived versioned rejection = %+v, want completed run, invalid delivery, and invalid_delivery evidence", assignment)
 	}
 }
 
