@@ -133,7 +133,7 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 		t.Fatalf("assignments = %+v, want archived delivery, prior attempt, and current attempt", view.Assignments)
 	}
 	archived := view.Assignments[0]
-	if archived.NodeID != "old-review" || archived.RunID != "rejected-run" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry-review" || archived.CurrentAttempt != 1 {
+	if archived.NodeID != "old-review" || archived.RunID != "rejected-run" || archived.State != "rejected" || archived.RunState != "completed" || archived.DeliveryState != "ready_for_review" || archived.ReviewDecision != "rejected" || !archived.Archived || archived.CurrentNodeID != "retry-review" || archived.CurrentAttempt != 1 {
 		t.Fatalf("archived delivery projection = %+v", archived)
 	}
 	if archived.Legacy || archived.NextAction != "inspect_history_and_current_attempt" {
@@ -144,7 +144,7 @@ func TestSupervisionArchivesRejectedDeliveryAndLinksCurrentAttempt(t *testing.T)
 		t.Fatalf("nested archived attempt projection = %+v", prior)
 	}
 	current := view.Assignments[2]
-	if current.NodeID != "retry-review" || current.State != "review" || current.RunState != "completed" || current.DeliveryState != "awaiting_review" || current.Archived {
+	if current.NodeID != "retry-review" || current.State != "review" || current.RunState != "completed" || current.DeliveryState != "ready_for_review" || current.Archived {
 		t.Fatalf("current attempt projection = %+v", current)
 	}
 }

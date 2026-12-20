@@ -170,7 +170,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 							for key, value := range map[string]any{
 								"node_id": assignment.NodeID, "run_state": assignment.RunState,
 								"delivery_state": assignment.DeliveryState, "archived": assignment.Archived,
-								"assignment_owner": assignment.AssignmentOwner,
+								"assignment_owner": assignment.AssignmentOwner, "review_decision": assignment.ReviewDecision,
 							} {
 								c.Extra[key], err = json.Marshal(value)
 								if err != nil {
@@ -272,7 +272,7 @@ func markArchivedChild(child *Child, assignment SupervisionAssignment, revision 
 	for key, value := range map[string]any{
 		"attempt": child.attempt, "plan_revision": revision, "node_id": assignment.NodeID,
 		"run_state": assignment.RunState, "delivery_state": assignment.DeliveryState,
-		"archived": true, "assignment_owner": assignment.AssignmentOwner,
+		"archived": true, "assignment_owner": assignment.AssignmentOwner, "review_decision": assignment.ReviewDecision,
 		"current_node_id": assignment.CurrentNodeID, "current_attempt": assignment.CurrentAttempt,
 		"current_owner": assignment.CurrentOwner,
 	} {

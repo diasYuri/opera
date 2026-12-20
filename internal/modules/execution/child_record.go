@@ -74,30 +74,32 @@ func (r ChildRequest) MarshalJSON() ([]byte, error) {
 // as opaque legacy data; Outcome is Opera's execution result and CAS versions
 // remain persistence metadata on records.Document.
 type Child struct {
-	ID                   string          `json:"id"`
-	ParentID             string          `json:"parent_id"`
-	Depth                int             `json:"depth"`
-	Name                 string          `json:"name"`
-	Mode                 string          `json:"mode"`
-	Status               ChildStatus     `json:"status"`
-	Request              ChildRequest    `json:"request"`
-	LegacyResult         json.RawMessage `json:"result,omitempty"`
-	Error                string          `json:"error,omitempty"`
-	CreatedAt            time.Time       `json:"created_at"`
-	StartedAt            time.Time       `json:"started_at,omitempty"`
-	FinishedAt           time.Time       `json:"finished_at,omitempty"`
-	Version              uint64          `json:"version"`
-	ExplicitCancel       bool            `json:"explicit_cancel,omitempty"`
-	TaskID               string          `json:"task_id,omitempty"`
-	Outcome              Result          `json:"outcome"`
-	admissionFingerprint string
-	nodeID               string
-	attempt              uint64
-	owner                string
-	skillPrompt          string
-	retryCount           uint8
-	retryAt              time.Time
-	Extra                map[string]json.RawMessage `json:"-"`
+	ID                      string          `json:"id"`
+	ParentID                string          `json:"parent_id"`
+	Depth                   int             `json:"depth"`
+	Name                    string          `json:"name"`
+	Mode                    string          `json:"mode"`
+	Status                  ChildStatus     `json:"status"`
+	DeliveryState           string          `json:"delivery_state,omitempty"`
+	DeliveryContractVersion uint8           `json:"delivery_contract_version,omitempty"`
+	Request                 ChildRequest    `json:"request"`
+	LegacyResult            json.RawMessage `json:"result,omitempty"`
+	Error                   string          `json:"error,omitempty"`
+	CreatedAt               time.Time       `json:"created_at"`
+	StartedAt               time.Time       `json:"started_at,omitempty"`
+	FinishedAt              time.Time       `json:"finished_at,omitempty"`
+	Version                 uint64          `json:"version"`
+	ExplicitCancel          bool            `json:"explicit_cancel,omitempty"`
+	TaskID                  string          `json:"task_id,omitempty"`
+	Outcome                 Result          `json:"outcome"`
+	admissionFingerprint    string
+	nodeID                  string
+	attempt                 uint64
+	owner                   string
+	skillPrompt             string
+	retryCount              uint8
+	retryAt                 time.Time
+	Extra                   map[string]json.RawMessage `json:"-"`
 }
 
 func (c *Child) UnmarshalJSON(data []byte) error {
@@ -122,7 +124,7 @@ func (c *Child) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return err
 	}
-	for _, name := range []string{"id", "parent_id", "depth", "name", "mode", "status", "request", "result", "error", "created_at", "started_at", "finished_at", "version", "explicit_cancel", "task_id", "outcome", "admission_fingerprint", "node_id", "attempt", "owner", "skill_prompt", "retry_count", "retry_at"} {
+	for _, name := range []string{"id", "parent_id", "depth", "name", "mode", "status", "delivery_state", "delivery_contract_version", "request", "result", "error", "created_at", "started_at", "finished_at", "version", "explicit_cancel", "task_id", "outcome", "admission_fingerprint", "node_id", "attempt", "owner", "skill_prompt", "retry_count", "retry_at"} {
 		delete(fields, name)
 	}
 	*c = Child(decoded)

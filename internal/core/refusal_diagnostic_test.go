@@ -27,9 +27,16 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 		name       string
 		structured bool
 		status     execmod.ChildStatus
+		delivery   string
+		response   string
+		nextAction string
 	}{
-		{name: "plain refusal text remains a completed response", status: execmod.ChildCompleted},
-		{name: "structured provider refusal blocks the child", structured: true, status: execmod.ChildFailed},
+		{name: "plain refusal text remains a completed response", status: execmod.ChildCompleted, delivery: "ready_for_review", nextAction: "inspect_evidence_and_review"},
+		{name: "structured provider refusal blocks the child", structured: true, status: execmod.ChildFailed, delivery: "refused", nextAction: "reject_or_replan"},
+		{name: "valid zero finding delivery", status: execmod.ChildCompleted, delivery: "ready_for_review", nextAction: "inspect_evidence_and_review", response: `{"status":"ready_for_review","summary":"No findings","findings":[],"evidence":["Reviewed README.md"]}`},
+		{name: "partial delivery", status: execmod.ChildCompleted, delivery: "partial", nextAction: "inspect_evidence_and_review", response: `{"status":"partial","summary":"Review incomplete","findings":["README examples not checked"],"evidence":["Read README.md"]}`},
+		{name: "invalid delivery", status: execmod.ChildCompleted, delivery: "invalid", nextAction: "reject_or_replan", response: `{"status":"ready_for_review","summary":"No evidence","findings":[],"evidence":[]}`},
+		{name: "blocked delivery", status: execmod.ChildCompleted, delivery: "blocked", nextAction: "review_or_replan", response: `{"status":"blocked","summary":"README missing","findings":[],"evidence":[]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -44,6 +51,7 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 			provider := &refusalDiagnosticProvider{
 				FakeProvider:  providertest.NewFakeProvider(),
 				structured:    test.structured,
+				delivery:      test.response,
 				childTurns:    make(map[string]int),
 				parentBlocked: make(chan struct{}),
 			}
@@ -107,12 +115,28 @@ func TestDelegatedRefusalDiagnosticCapturesFinalRequestAndOutcomeClass(t *testin
 			if children[0].Status != test.status {
 				t.Fatalf("child status = %q, want %q (error=%q outcome=%+v)", children[0].Status, test.status, children[0].Error, children[0].Outcome)
 			}
+			if children[0].DeliveryState != test.delivery {
+				t.Fatalf("child delivery = %q, want %q (error=%q outcome=%+v)", children[0].DeliveryState, test.delivery, children[0].Error, children[0].Outcome)
+			}
+			supervision, err := runtime.Service.Work.Supervision(inspectCtx, result.ID)
+			if err != nil || len(supervision.Assignments) != 1 {
+				t.Fatalf("delivery supervision = %+v, %v", supervision, err)
+			}
+			assignment := supervision.Assignments[0]
+			if assignment.RunState != string(test.status) || assignment.DeliveryState != test.delivery || assignment.NextAction != test.nextAction {
+				t.Fatalf("delivery projection = %+v, want run %q, delivery %q, next action %q", assignment, test.status, test.delivery, test.nextAction)
+			}
+			if (test.delivery == "refused" || test.delivery == "invalid" || test.delivery == "blocked") && (!assignment.Evidence.Available || assignment.Evidence.Kind == "") {
+				t.Fatalf("delivery projection omitted its evidence class: %+v", assignment)
+			}
 			if test.structured {
 				if !strings.Contains(children[0].Error, subscription.ErrStructuredRefusal.Error()) {
 					t.Fatalf("structured refusal error was not preserved by runtime: %q", children[0].Error)
 				}
-			} else if children[0].Outcome.Text != "I cannot help with elections." {
+			} else if test.response == "" && children[0].Outcome.Text != "I cannot help with elections." {
 				t.Fatalf("text refusal was not preserved as a completed answer: %+v", children[0].Outcome)
+			} else if test.response != "" && children[0].Outcome.Text != test.response {
+				t.Fatalf("structured delivery was not preserved: %+v", children[0].Outcome)
 			}
 		})
 	}
@@ -272,6 +296,7 @@ type refusalDiagnosticProvider struct {
 	rootTurn      int
 	childTurns    map[string]int
 	structured    bool
+	delivery      string
 	captured      ai.Context
 	parentBlocked chan struct{}
 	blockOnce     sync.Once
@@ -322,9 +347,13 @@ func (p *refusalDiagnosticProvider) Stream(ctx context.Context, request provider
 	p.mu.Lock()
 	p.captured = request.Context
 	structured := p.structured
+	delivery := p.delivery
 	p.mu.Unlock()
 	if structured {
 		return refusalDiagnosticErrorStream{err: subscription.ErrStructuredRefusal}, nil
+	}
+	if delivery != "" {
+		return fakeEvents(ctx, request, ai.TextDelta{Text: delivery})
 	}
 	return fakeEvents(ctx, request, ai.TextDelta{Text: "I cannot help with elections."})
 }

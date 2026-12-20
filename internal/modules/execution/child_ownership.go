@@ -177,6 +177,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 			default:
 				current.Status = ChildFailed
 			}
+			current.DeliveryState = classifyDelivery(result, current.Status, runErr, current.DeliveryContractVersion)
 			current.owner = ""
 			if err := w.casChild(ctx, current, doc.Version); errors.Is(err, records.ErrConflict) {
 				continue

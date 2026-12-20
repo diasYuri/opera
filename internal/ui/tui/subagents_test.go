@@ -50,12 +50,12 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		Plan:  &execution.SupervisionPlan{Decision: "delegate", Reason: "delegation_selected", Revision: 2, State: "review", NextAction: "inspect_evidence_and_review"},
 		Assignments: []execution.SupervisionAssignment{
 			{
-				NodeID: "old-review", RunID: "old-run", AssignmentOwner: "child", State: "rejected", RunState: "completed", DeliveryState: "rejected", Archived: true,
+				NodeID: "old-review", RunID: "old-run", AssignmentOwner: "child", State: "rejected", RunState: "completed", DeliveryState: "ready_for_review", ReviewDecision: "rejected", Archived: true,
 				CurrentNodeID: "retry-review", CurrentAttempt: 2, CurrentOwner: "child", Reason: "rejected_archived", Attempt: 1,
 				Evidence: execution.EvidenceProjection{Available: true, Kind: "review_recorded"}, NextAction: "inspect_history_and_current_attempt",
 			},
 			{
-				NodeID: "takeover", RunID: "old-child-run", AssignmentOwner: "child", State: "blocked", RunState: "failed", DeliveryState: "blocked", Archived: true,
+				NodeID: "takeover", RunID: "old-child-run", AssignmentOwner: "child", State: "blocked", RunState: "failed", DeliveryState: "refused", Archived: true,
 				CurrentNodeID: "takeover", CurrentAttempt: 2, CurrentOwner: "parent", Attempt: 1, NextAction: "inspect_history_and_current_attempt",
 			},
 			{
@@ -63,12 +63,13 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 				NextAction: "continue_parent_work",
 			},
 			{
-				NodeID: "retry-review", RunID: "child-run", AssignmentOwner: "child", State: "accepted", RunState: "completed", DeliveryState: "accepted", Reason: "accepted_by_parent", Attempt: 2,
+				NodeID: "retry-review", RunID: "child-run", AssignmentOwner: "child", State: "accepted", RunState: "completed", DeliveryState: "ready_for_review", ReviewDecision: "accepted", Reason: "accepted_by_parent", Attempt: 2,
 				Evidence: execution.EvidenceProjection{Available: true, Kind: "parent_review"}, NextAction: "continue_dependent_work",
 			},
 			{
-				NodeID: "review-cli", RunID: "review-run", AssignmentOwner: "child", State: "review", RunState: "completed", DeliveryState: "awaiting_review", Reason: "awaiting_parent_review", Attempt: 2,
-				Evidence: execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
+				NodeID: "review-cli", RunID: "review-run", AssignmentOwner: "child", State: "review", RunState: "completed", DeliveryState: "partial", Reason: "awaiting_parent_review", Attempt: 2,
+				ReviewDecision: "",
+				Evidence:       execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
 			},
 		},
 	}
@@ -81,7 +82,7 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
 	}
 	view := ansi.Strip(m.View().Content)
-	for _, want := range []string{"old-review · rejected · archived", "run completed", "owner child", "current retry-review #2 · child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked · archived", "current takeover #2 · parent", "attempt 1", "retry-review · accepted", "delivery accepted", "evidence", "next: review"} {
+	for _, want := range []string{"old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
 		}
@@ -155,6 +156,23 @@ func TestSubagentTimerUnits(t *testing.T) {
 		d := time.Duration(seconds) * time.Second
 		if got := subagentTimer(palette{}, &d); got != want {
 			t.Errorf("%ds: got %q, want %q", seconds, got, want)
+		}
+	}
+}
+
+func TestSubagentRowsShowRunDeliveryAndParentReviewSeparately(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
+	m.width, m.height = 100, 24
+	m.subagents = []SubagentItem{{
+		ID: "child", Name: "review", Owner: "child", Status: "review", RunState: "completed",
+		DeliveryState: "partial", Attempt: 2,
+	}}
+
+	view := ansi.Strip(m.subagentListView(4))
+	for _, want := range []string{"Run completed", "delivery partial", "awaiting parent review", "attempt 2"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("subagent row omitted %q: %q", want, view)
 		}
 	}
 }
