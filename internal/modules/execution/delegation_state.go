@@ -28,6 +28,12 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	if s.preTakeover(metadata.ToolGeneration) || s.preContextRead(metadata.ToolGeneration) {
 		return delegationPreTakeover
 	}
+	if s.preRetry(metadata.ToolGeneration) {
+		return delegationPreRetry
+	}
+	if s.preClose(metadata.ToolGeneration) {
+		return delegationPreClose
+	}
 	if metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration) {
 		return delegationRestricted
 	}

@@ -77,6 +77,14 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 			metadata, err := service.Metadata(ctx, run)
 			return err == nil && metadata.ToolGeneration == generation
 		}
+		extensions.PreRetryView = func(ctx context.Context, run, generation string) bool {
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ToolGeneration == generation
+		}
+		extensions.PreCloseView = func(ctx context.Context, run, generation string) bool {
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ToolGeneration == generation
+		}
 		extensions.IsChildRun = func(ctx context.Context, run string) bool {
 			if run == "" {
 				return false

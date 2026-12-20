@@ -29,8 +29,8 @@ type Service struct {
 	WithoutContextGenerationSource   func() string
 	PreDelegationGenerationSource    func() string
 	PreTakeoverGenerationSource      func() string
-	PreRetryGenerationSource         func() string
 	PreContextReadGenerationSource   func() string
+	PreRetryGenerationSource         func() string
 	PreCloseGenerationSource         func() string
 	cursorKeyOnce                    sync.Once
 	cursorKey                        []byte
@@ -258,7 +258,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
 			isPreRead := s.preContextRead(metadata.ToolGeneration)
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !isPreRead)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
 			s.Guard.SetLegacyContextRead(id, isPreRead)
 			defer s.Guard.SetLegacyContextRead(id, false)

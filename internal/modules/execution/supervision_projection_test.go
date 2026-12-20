@@ -110,8 +110,11 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 		ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 3,
 		Decision: "delegate",
 		Nodes: []DelegationNode{
-			{ID: "optional", Owner: "parent", State: "abandoned", AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 1},
+			{ID: "optional", Owner: "parent", Optional: true, State: "abandoned", AbandonedBy: "root", AbandonReason: "No longer needed", AbandonRevision: 1},
 			{ID: "dependent", Owner: "child", State: "pending", DependsOn: []string{"optional"}},
+			{ID: "dependent-chain", Owner: "child", State: "pending", DependsOn: []string{"dependent"}},
+			{ID: "cycle-one", Owner: "child", State: "pending", DependsOn: []string{"cycle-two"}},
+			{ID: "cycle-two", Owner: "child", State: "pending", DependsOn: []string{"cycle-one"}},
 		},
 	}
 	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
@@ -121,7 +124,7 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Assignments) != 2 {
+	if len(view.Assignments) != 5 {
 		t.Fatalf("assignments = %+v", view.Assignments)
 	}
 	byID := make(map[string]SupervisionAssignment, len(view.Assignments))
@@ -135,6 +138,54 @@ func TestSupervisionShowsAbandonmentAndBlocksRequiredDependents(t *testing.T) {
 	blocked := byID["dependent"]
 	if blocked.State != "blocked_dependency" || blocked.Reason != "required_dependency_abandoned" || blocked.NextAction != "revise_or_close_assignment" || blocked.DeliveryState != "blocked" {
 		t.Fatalf("required dependent was not observably blocked: %+v", blocked)
+	}
+	chained := byID["dependent-chain"]
+	if chained.State != "blocked_dependency" || chained.Reason != "required_dependency_abandoned" || chained.NextAction != "revise_or_close_assignment" {
+		t.Fatalf("transitive dependent was not observably blocked: %+v", chained)
+	}
+	for _, id := range []string{"cycle-one", "cycle-two"} {
+		if cycle := byID[id]; cycle.State != "pending" {
+			t.Fatalf("unrelated cycle changed state or did not terminate: %+v", cycle)
+		}
+	}
+}
+
+func TestBlockedDependencyHintPreservesRepeatedSteeringDedup(t *testing.T) {
+	for _, state := range []string{"rejected", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := context.Background()
+			store := newDelegationMemoryRecords()
+			work := NewWork(store, 2, 1)
+			plan := DelegationPlan{
+				ParentID: "root", RootID: "root", Workspace: "/workspace", Revision: 2,
+				Decision: "delegate",
+				Nodes: []DelegationNode{
+					{ID: "abandoned", Owner: "parent", Optional: true, State: "abandoned"},
+					{ID: "blocked-dependent", Owner: "child", State: "pending", DependsOn: []string{"abandoned"}},
+				},
+			}
+			if state == "rejected" {
+				plan.Nodes = append(plan.Nodes, DelegationNode{ID: "rejected", Owner: "child", State: "rejected", Rejected: "missing verification", Attempt: 1})
+			} else {
+				child := Child{ID: "failed-child", ParentID: "root", Status: ChildFailed, Outcome: Result{ID: "failed-child", State: "failed", ExitCode: 1}, attempt: 1}
+				if err := store.Put(ctx, "children", child.ID, child); err != nil {
+					t.Fatal(err)
+				}
+				plan.Nodes = append(plan.Nodes, DelegationNode{ID: "failed", Owner: "child", ChildID: child.ID, State: "blocked", Rejected: "child did not complete successfully", Attempt: 1})
+			}
+			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+				t.Fatal(err)
+			}
+			a := agent.New(nil, nil)
+			decision, err := work.beforeDelegationComplete(ctx, a, "root")
+			if err != nil || decision != agent.CompletionContinue {
+				t.Fatalf("initial completion decision=%v err=%v", decision, err)
+			}
+			decision, err = work.beforeDelegationComplete(ctx, a, "root")
+			if decision != agent.CompletionAllow || err == nil {
+				t.Fatalf("repeated completion decision=%v err=%v", decision, err)
+			}
+		})
 	}
 }
 

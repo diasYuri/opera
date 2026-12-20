@@ -1015,6 +1015,10 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	if needsReview && !pending {
 		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
 	}
+	blockedHint := ""
+	if len(blockedDependencies) > 0 {
+		blockedHint = fmt.Sprintf(" Assignments %s are blocked because a required prerequisite was abandoned. Revise the plan or close each dependent assignment with subagent_close and an explicit reason.", strings.Join(blockedDependencies, ", "))
+	}
 	if len(rejected) > 0 {
 		text = fmt.Sprintf("Rejected assignments %s. Inspect the rejection reasons and current plan revision. Call subagent_retry with the existing node ID, current attempt, plan revision, and a concise correction to start a new child run under the same assignment, or call subagent_takeover to continue as the parent. Submit a revised subagent_plan with a fresh ID only when changing scope. Keep other committed nodes and dependencies unchanged. Verify prior effects before retrying.", strings.Join(rejected, ", "))
 		var repeated []string
@@ -1026,6 +1030,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		if len(repeated) > 0 {
 			text = fmt.Sprintf("Rejected assignments %s need supervision. Assignments %s have reached two rejected deliveries; prefer subagent_takeover to continue as the parent. If you choose subagent_retry, make a meaningful strategy change and include a concise correction for the current attempt. Submit a revised subagent_plan with a fresh ID only when changing scope. Preserve other committed nodes and dependencies, and verify prior effects before retrying.", strings.Join(rejected, ", "), strings.Join(repeated, ", "))
 		}
+		text += blockedHint
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
@@ -1038,6 +1043,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		if len(rejected) > 0 {
 			text += fmt.Sprintf(" Also replace rejected assignments %s while preserving other committed nodes.", strings.Join(rejected, ", "))
 		}
+		text += blockedHint
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
@@ -1045,8 +1051,8 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			}
 		}
 	}
-	if len(blockedDependencies) > 0 {
-		text += fmt.Sprintf(" Assignments %s are blocked because a required prerequisite was abandoned. Revise the plan or close each dependent assignment with subagent_close and an explicit reason.", strings.Join(blockedDependencies, ", "))
+	if len(rejected) == 0 && len(failed) == 0 {
+		text += blockedHint
 	}
 	a.Steer(summarizer.TagMessageDetails(
 		ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: text}}},

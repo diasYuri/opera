@@ -48,6 +48,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 			!s.preContextRead(metadata.ToolGeneration) &&
 			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
+			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preClose(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {

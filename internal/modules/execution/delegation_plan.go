@@ -20,6 +20,7 @@ const (
 	delegationBoardOnly
 	delegationPreTakeover
 	delegationPreRetry
+	delegationPreClose
 )
 const (
 	delegationPlanKind      = "delegation_plans"
@@ -28,7 +29,7 @@ const (
 )
 
 func (mode delegationAccess) planned() bool {
-	return mode == delegationPlanned || mode == delegationPreTakeover || mode == delegationPreRetry
+	return mode == delegationPlanned || mode == delegationPreTakeover || mode == delegationPreRetry || mode == delegationPreClose
 }
 
 // DelegationPlan is one parent's versioned decision and work graph. The plan
@@ -51,6 +52,7 @@ type DelegationNode struct {
 	Objective               string                `json:"objective"`
 	Deliverable             string                `json:"deliverable"`
 	Owner                   string                `json:"owner"` // "parent" or "child".
+	Optional                bool                  `json:"optional,omitempty"`
 	DependsOn               []string              `json:"depends_on,omitempty"`
 	ReadScope               []string              `json:"read_scope,omitempty"`
 	WriteScope              []string              `json:"write_scope,omitempty"`

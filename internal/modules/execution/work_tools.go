@@ -171,6 +171,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 								"node_id": assignment.NodeID, "run_state": assignment.RunState,
 								"delivery_state": assignment.DeliveryState, "archived": assignment.Archived,
 								"assignment_owner": assignment.AssignmentOwner, "assignment_state": assignment.State,
+								"optional":          assignment.Optional,
 								"assignment_reason": assignment.Reason, "assignment_next_action": assignment.NextAction,
 								"abandoned_by": assignment.AbandonedBy, "abandon_reason": assignment.AbandonReason,
 								"review_decision": assignment.ReviewDecision,

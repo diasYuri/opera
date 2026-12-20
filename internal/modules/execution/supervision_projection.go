@@ -35,6 +35,7 @@ type SupervisionAssignment struct {
 	NodeID          string             `json:"node_id,omitempty"`
 	RunID           string             `json:"run_id,omitempty"`
 	AssignmentOwner string             `json:"assignment_owner,omitempty"`
+	Optional        bool               `json:"optional,omitempty"`
 	State           string             `json:"state"`
 	RunState        string             `json:"run_state,omitempty"`
 	DeliveryState   string             `json:"delivery_state,omitempty"`
@@ -167,11 +168,34 @@ func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
 }
 
 func hasAbandonedDependency(node DelegationNode, nodes []DelegationNode) bool {
-	for _, dependencyID := range node.DependsOn {
-		for _, candidate := range nodes {
-			if candidate.ID == dependencyID && candidate.State == "abandoned" {
+	byID := make(map[string]DelegationNode, len(nodes))
+	for _, candidate := range nodes {
+		byID[candidate.ID] = candidate
+	}
+	visited := make(map[string]bool, len(nodes))
+	var reachesAbandoned func(string) bool
+	reachesAbandoned = func(id string) bool {
+		if visited[id] {
+			return false
+		}
+		visited[id] = true
+		dependency, ok := byID[id]
+		if !ok {
+			return false
+		}
+		if dependency.State == "abandoned" {
+			return true
+		}
+		for _, ancestorID := range dependency.DependsOn {
+			if reachesAbandoned(ancestorID) {
 				return true
 			}
+		}
+		return false
+	}
+	for _, dependencyID := range node.DependsOn {
+		if reachesAbandoned(dependencyID) {
+			return true
 		}
 	}
 	return false
@@ -201,6 +225,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 	assignment := SupervisionAssignment{
 		NodeID:          node.ID,
 		AssignmentOwner: node.Owner,
+		Optional:        node.Optional,
 		State:           state,
 		DeliveryState:   deliveryStateForPlanState(state),
 		AbandonedBy:     node.AbandonedBy,
@@ -226,7 +251,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		}
 	}
 	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
-	if node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
+	if state != "abandoned" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
 		if !requiredRecoveryAction(assignment.NextAction) {
 			switch childDelivery {
 			case "partial":

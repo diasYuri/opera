@@ -77,6 +77,8 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		manager.PreTakeoverView = func(context.Context, string, string) bool { return true }
+		manager.PreRetryView = func(context.Context, string, string) bool { return true }
+		manager.PreCloseView = func(context.Context, string, string) bool { return true }
 		manager.LegacyContextView = func(context.Context, string, string) bool { return true }
 		t.Cleanup(func() {
 			if err := manager.Close(ctx); err != nil {

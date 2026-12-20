@@ -91,6 +91,25 @@ func TestEnabledWorkRegistersPlanningReviewAndBoardTools(t *testing.T) {
 		if !json.Valid(descriptor.InputSchema) {
 			t.Errorf("tool %q has invalid schema %s", name, descriptor.InputSchema)
 		}
+		if name == "subagent_plan" {
+			var schema struct {
+				Properties map[string]struct {
+					Items struct {
+						Properties map[string]struct {
+							Type    string `json:"type"`
+							Default *bool  `json:"default"`
+						} `json:"properties"`
+					} `json:"items"`
+				} `json:"properties"`
+			}
+			if err := json.Unmarshal(descriptor.InputSchema, &schema); err != nil {
+				t.Fatal(err)
+			}
+			optional := schema.Properties["nodes"].Items.Properties["optional"]
+			if optional.Type != "boolean" || optional.Default == nil || *optional.Default {
+				t.Errorf("optional plan assignment schema = %+v", optional)
+			}
+		}
 	}
 }
 
