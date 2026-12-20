@@ -652,6 +652,29 @@ func TestWaitChildrenPreservesInfrastructureErrorAfterExplicitCancellation(t *te
 	}
 }
 
+func TestWaitChildrenPreservesInfrastructureErrorWrappingCancellation(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child-with-wrapped-cancellation")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	jobErr := fmt.Errorf("%w: %w", ErrExecutionInfrastructure, context.Canceled)
+	work.jobs[child.ID] = &childJob{done: done, err: jobErr}
+
+	err := work.WaitChildren(ctx, child.ParentID)
+	if !errors.Is(err, ErrExecutionInfrastructure) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitChildren error = %v, want infrastructure failure wrapping cancellation", err)
+	}
+}
+
 type childrenListFailureRecords struct {
 	Records
 	err error
