@@ -452,7 +452,7 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 		result.State = "waiting_children"
 		result.ExitCode = 3
 		runErr = nil
-		children, e := s.Work.Children(ctx, id)
+		children, e := s.Work.approvalChildren(ctx, id)
 		if e != nil {
 			return Result{ID: id, ExitCode: 1}, executionInfrastructureError("load children for pending completion", e)
 		}

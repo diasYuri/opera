@@ -42,6 +42,10 @@ func (s *supervisorExecutionStore) Load(context.Context, string) (agent.Snapshot
 	return s.snapshot, s.loadErr
 }
 
+func (s *supervisorExecutionStore) Read(context.Context, string, uint64) ([]agent.EventEnvelope, error) {
+	return nil, nil
+}
+
 func (s *supervisorExecutionStore) GetMetadata(context.Context, string) (json.RawMessage, error) {
 	return json.Marshal(s.metadata)
 }
@@ -387,6 +391,125 @@ func TestRecoverChildRunsWaitsForLiveGrandchildProcessBeforeClassifyingPendingEf
 	current, err := work.child(ctx, active.ID)
 	if err != nil || current.Status != ChildWaitingApproval {
 		t.Fatalf("sibling approval was applied while the descendant process was live: child=%+v err=%v", current, err)
+	}
+}
+
+func TestRecoverChildRunsWaitsForCanceledChildProcessBeforeClassifyingPendingEffect(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	canceled := queuedChild("canceled-pending-child")
+	canceled.Status = ChildCanceled
+	canceled.ExplicitCancel = true
+	canceled.Outcome = Result{ID: canceled.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", canceled.ID, 0, storedChild{Child: canceled}); err != nil {
+		t.Fatal(err)
+	}
+	active := queuedChild("approval-blocked-by-canceled-process")
+	active.Status = ChildWaitingApproval
+	active.Outcome = Result{ID: active.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "canceled-child-blocker-approval", Agent: active.ID}}
+	if err := store.CAS(ctx, "children", active.ID, 0, storedChild{Child: active}); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &supervisorExecutionStore{operations: []agent.OperationRecord{{RunID: canceled.ID, IdempotencyKey: "canceled-pending-effect", ToolName: "write_file", State: agent.OperationPending}}}
+	service := &Service{Store: ledger}
+	work := NewWork(store, 1, 1)
+	service.Work = work
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, canceled.ID)
+	if err := work.Recover(ctx, canceled.ParentID); !errors.Is(err, ErrChildrenPending) {
+		t.Fatalf("work recovery misclassified a canceled live child: %v", err)
+	}
+	request := Request{Approve: "canceled-child-blocker-approval"}
+	result, handled, err := service.recoverChildRuns(ctx, canceled.ParentID, &request, Result{ID: canceled.ParentID})
+	if !handled || !errors.Is(err, ErrChildrenPending) || errors.Is(err, agent.ErrOperationInDoubt) || result.ExitCode != 3 || result.State != "waiting_children" {
+		t.Fatalf("pre-approval recovery misclassified a canceled live child: result=%+v handled=%t err=%v", result, handled, err)
+	}
+	stopOwner()
+	current, err := work.child(ctx, active.ID)
+	if err != nil || current.Status != ChildWaitingApproval {
+		t.Fatalf("sibling approval was applied while the canceled child process was live: child=%+v err=%v", current, err)
+	}
+}
+
+func TestWorkRecoverScansLiveDescendantsBelowArchivedChildren(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "records.db")
+	store := openChildStore(t, ctx, dbPath)
+	closeChildStoreOnCleanup(t, store)
+	archived := queuedChild("archived-completed-effect-child")
+	archived.Status = ChildFailed
+	archived.Outcome = Result{ID: archived.ID, State: "in_doubt", ExitCode: 4}
+	if err := store.CAS(ctx, "children", archived.ID, 0, storedChild{Child: archived}); err != nil {
+		t.Fatal(err)
+	}
+	grandchild := queuedChild("live-effect-below-archived-child")
+	grandchild.ParentID = archived.ID
+	grandchild.Request.ParentID = archived.ID
+	grandchild.Depth = 2
+	grandchild.Status = ChildRunning
+	grandchild.attempt = 1
+	grandchild.owner = "live-nested-process"
+	if err := store.CAS(ctx, "children", grandchild.ID, 0, storedChild{Child: grandchild}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: archived.ParentID, RootID: archived.ParentID, Decision: "local", Revision: 2, RejectedHistory: []DelegationNode{{
+		ID: "archived", Owner: "child", State: "rejected", ChildID: archived.ID, Attempt: 1,
+	}}}
+	if err := store.Put(ctx, delegationPlanKind, archived.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &supervisorExecutionStore{operations: []agent.OperationRecord{
+		{RunID: archived.ID, IdempotencyKey: "archived-completed-effect", ToolName: "write_file", State: agent.OperationCompleted},
+		{RunID: grandchild.ID, IdempotencyKey: "nested-pending-effect", ToolName: "write_file", State: agent.OperationPending},
+	}}
+	service := &Service{Store: ledger}
+	work := NewWork(store, 1, 2)
+	service.Work = work
+	work.Service = service
+	stopOwner := startSupervisorLockOwner(t, dbPath, grandchild.ID)
+	if err := work.Recover(ctx, archived.ID); !errors.Is(err, ErrChildrenPending) {
+		t.Fatalf("immediate parent recovery missed its live descendant: %v", err)
+	}
+	if err := work.Recover(ctx, archived.ParentID); !errors.Is(err, ErrChildrenPending) {
+		t.Fatalf("root recovery missed a live descendant below an archived child: %v", err)
+	}
+	stopOwner()
+}
+
+func TestFinalizePendingChildrenReturnsCurrentApprovalInsteadOfHistoricalApproval(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	historical := queuedChild("historical-finalization-approval")
+	historical.Status = ChildWaitingApproval
+	historical.CreatedAt = time.Now().UTC().Add(-time.Minute)
+	historical.Outcome = Result{ID: historical.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "historical-finalization-approval-id", Agent: historical.ID}}
+	if err := store.CAS(ctx, "children", historical.ID, 0, storedChild{Child: historical}); err != nil {
+		t.Fatal(err)
+	}
+	current := queuedChild("current-finalization-approval")
+	current.Status = ChildWaitingApproval
+	current.Outcome = Result{ID: current.ID, State: "awaiting_approval", ExitCode: 3, Approval: &Approval{ID: "current-finalization-approval-id", Agent: current.ID}}
+	if err := store.CAS(ctx, "children", current.ID, 0, storedChild{Child: current}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{ParentID: historical.ParentID, RootID: historical.ParentID, Decision: "delegate", Revision: 3, RejectedHistory: []DelegationNode{{
+		ID: "replaced", Owner: "child", State: "rejected", ChildID: "latest-finalization-attempt", Attempt: 2,
+		History: []DelegationAttempt{{Attempt: 1, Owner: "child", State: "rejected", ChildID: historical.ID}},
+	}}}
+	if err := store.Put(ctx, delegationPlanKind, historical.ParentID, plan); err != nil {
+		t.Fatal(err)
+	}
+	ledger := &supervisorExecutionStore{}
+	work := NewWork(store, 1, 1)
+	service := &Service{Store: ledger, Records: store, Work: work}
+	work.Service = service
+	response := agent.RunResponse{Snapshot: agent.NewSnapshot(historical.ParentID, agent.AgentSnapshot{RunID: historical.ParentID})}
+	result, err := service.finalizeRun(ctx, Result{ID: historical.ParentID}, Metadata{}, 0, response, ErrChildrenPending, nil, func() error { return nil })
+	if err != nil || result.ExitCode != 3 || result.Approval == nil || result.Approval.ID != "current-finalization-approval-id" {
+		t.Fatalf("finalization returned a historical approval: result=%+v err=%v", result, err)
 	}
 }
 

@@ -207,24 +207,23 @@ func (w *Work) pendingChildOperation(ctx context.Context, id string) (bool, erro
 	return false, nil
 }
 
-func (w *Work) lockStoppedChildProcess(ctx context.Context, child Child) (func(), bool, error) {
-	if child.Status != ChildRunning {
-		return func() {}, false, nil
-	}
-	w.mu.Lock()
-	job := w.jobs[child.ID]
-	active := false
-	if job != nil {
-		select {
-		case <-job.done:
-			delete(w.jobs, child.ID)
-		default:
-			active = true
+func (w *Work) lockChildProcessForPendingEffect(ctx context.Context, child Child) (func(), bool, error) {
+	if child.Status == ChildRunning {
+		w.mu.Lock()
+		job := w.jobs[child.ID]
+		active := false
+		if job != nil {
+			select {
+			case <-job.done:
+				delete(w.jobs, child.ID)
+			default:
+				active = true
+			}
 		}
-	}
-	w.mu.Unlock()
-	if active {
-		return nil, false, ErrChildrenPending
+		w.mu.Unlock()
+		if active {
+			return nil, false, ErrChildrenPending
+		}
 	}
 	release, acquired, err := w.tryChildProcessLock(ctx, child.ID)
 	if err != nil {
@@ -246,7 +245,7 @@ func (w *Work) blockStoppedPendingChild(ctx context.Context, child Child) error 
 	if !w.hasChildProcessLocker() {
 		return errors.Join(agent.ErrOperationInDoubt, errors.New("durable in_doubt projection requires a process-lock-capable adapter"))
 	}
-	release, acquired, err := w.tryChildProcessLock(ctx, child.ID)
+	release, acquired, err := w.lockChildProcessForPendingEffect(ctx, child)
 	if err != nil {
 		return err
 	}
@@ -381,7 +380,7 @@ func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
 			return recoveryPersistenceError("inspect child operation before approval recovery", err)
 		}
 		if pending {
-			release, _, lockErr := w.lockStoppedChildProcess(ctx, child)
+			release, _, lockErr := w.lockChildProcessForPendingEffect(ctx, child)
 			if lockErr != nil {
 				return lockErr
 			}
@@ -392,6 +391,49 @@ func (w *Work) checkRecoveryBlockers(ctx context.Context, parent string) error {
 			if _, archived := superseded[child.ID]; !archived {
 				return agent.ErrOperationInDoubt
 			}
+		}
+	}
+	return nil
+}
+
+func (w *Work) recoverTreeBlockers(ctx context.Context, children []Child, superseded map[string]struct{}) error {
+	for _, child := range children {
+		if child.Depth > w.MaxDepth {
+			return errors.New("persisted child exceeds current depth limit")
+		}
+		pending, err := w.pendingChildOperation(ctx, child.ID)
+		if err != nil {
+			return recoveryPersistenceError("inspect child operation before recovery", err)
+		}
+		if pending {
+			if child.Status == ChildRunning {
+				release, locked, lockErr := w.lockChildProcessForPendingEffect(ctx, child)
+				if lockErr != nil {
+					return lockErr
+				}
+				if !locked {
+					return ErrChildrenPending
+				}
+				completed, reconcileErr := w.reconcileStoppedChild(ctx, child)
+				release()
+				if errors.Is(reconcileErr, agent.ErrOperationInDoubt) {
+					return reconcileErr
+				}
+				if reconcileErr != nil {
+					return reconcileErr
+				}
+				if !completed {
+					return ErrChildrenPending
+				}
+				return agent.ErrOperationInDoubt
+			}
+			return w.pendingChildRecoveryResult(ctx, child)
+		}
+		if _, archived := superseded[child.ID]; archived {
+			continue
+		}
+		if child.Outcome.ExitCode == 4 {
+			return agent.ErrOperationInDoubt
 		}
 	}
 	return nil
