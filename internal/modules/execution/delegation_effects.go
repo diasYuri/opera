@@ -23,6 +23,8 @@ type effectWaiter struct {
 
 type effectPathIdentity struct {
 	info              os.FileInfo
+	targetInfo        os.FileInfo
+	fullPath          string
 	suffix            string
 	hasOpaqueAncestor bool
 	deepest           bool
@@ -74,7 +76,7 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 		return nil
 	}
 	target := filepath.Join(root, filepath.FromSlash(relative))
-	_, targetErr := os.Stat(target)
+	targetInfo, targetErr := os.Stat(target)
 	targetMissing := targetErr != nil
 	current := target
 	suffix := "."
@@ -91,6 +93,8 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 			}
 			identities = append(identities, effectPathIdentity{
 				info:              info,
+				targetInfo:        targetInfo,
+				fullPath:          target,
 				suffix:            filepath.ToSlash(suffix),
 				hasOpaqueAncestor: opaqueAncestor,
 				deepest:           !deepestFound,
@@ -228,13 +232,32 @@ func effectRequestsConflict(left, right *effectWaiter) bool {
 				continue
 			}
 			bothMissingAtDeepestAncestor := a.deepest && b.deepest && a.targetMissing && b.targetMissing
-			missingTargetWrite := (a.deepest && a.targetMissing && left.write) || (b.deepest && b.targetMissing && right.write)
-			if scopesOverlap(a.suffix, b.suffix) || ((bothMissingAtDeepestAncestor || missingTargetWrite) && (a.hasOpaqueAncestor || b.hasOpaqueAncestor)) {
+			if scopesOverlap(a.suffix, b.suffix) {
+				return true
+			}
+			if !a.hasOpaqueAncestor && !b.hasOpaqueAncestor {
+				continue
+			}
+			if bothMissingAtDeepestAncestor {
+				return true
+			}
+			if a.deepest && a.targetMissing && left.write && sameFileAfterCreation(a.fullPath, b.targetInfo) {
+				return true
+			}
+			if b.deepest && b.targetMissing && right.write && sameFileAfterCreation(b.fullPath, a.targetInfo) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func sameFileAfterCreation(path string, target os.FileInfo) bool {
+	if target == nil {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && os.SameFile(info, target)
 }
 
 func (g *Guard) acquireToolEffect(ctx context.Context, request tools.ToolRequest) (func(), error) {

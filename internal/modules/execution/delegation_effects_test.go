@@ -673,6 +673,34 @@ func TestGuardedEffectsSerializeMissingWriteAliasAfterCreation(t *testing.T) {
 	}
 }
 
+func TestGuardedEffectsMissingWriteAllowsExistingSiblingRead(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("search-only directory permissions are not enforced for this user or platform")
+	}
+	workspace := t.TempDir()
+	searchOnly := filepath.Join(workspace, "search-only")
+	canonicalDirectory := filepath.Join(searchOnly, "Caf\u00e9Dir")
+	if err := os.MkdirAll(canonicalDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonicalDirectory, "existing.go"), []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(searchOnly, 0100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(searchOnly, 0700) })
+	if _, err := os.ReadDir(searchOnly); err == nil {
+		t.Skip("directory read permission is not enforced")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("reading a search-only directory returned %v", err)
+	}
+
+	assertGuardedEffectsAllowDisjointPaths(t, workspace,
+		filepath.Join("search-only", "Caf\u00e9Dir", "new.go"),
+		filepath.Join("search-only", "Caf\u00e9Dir", "existing.go"))
+}
+
 func TestGuardedEffectsLockGitBlamePathRelativeToCWD(t *testing.T) {
 	workspace := t.TempDir()
 	work := NewWork(newDelegationMemoryRecords(), 1, 1)
