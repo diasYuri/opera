@@ -23,6 +23,8 @@ type Store struct {
 	db        *sql.DB
 	Workspace string
 	path      string
+	readOnly  bool
+	empty     bool
 }
 type Document = records.Document
 
@@ -116,20 +118,34 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 	}
 	return tx.Commit()
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
 
 // TryChildProcessLock supplies execution with an OS lock tied to the durable
 // database location. A successful lock proves any prior owner process exited.
 func (s *Store) TryChildProcessLock(ctx context.Context, id string) (func(), bool, error) {
+	if s.readOnly {
+		return nil, false, ErrReadOnly
+	}
 	return processlock.TryAcquire(ctx, filepath.Join(filepath.Dir(s.path), "child-locks"), id)
 }
 
 func (s *Store) Get(ctx context.Context, bucket, key string) (Document, error) {
+	if s.empty {
+		return Document{Key: key}, sql.ErrNoRows
+	}
 	d := Document{Key: key}
 	err := s.db.QueryRowContext(ctx, "SELECT data,version FROM opera_documents WHERE workspace=? AND bucket=? AND key=?", s.Workspace, bucket, key).Scan(&d.Data, &d.Version)
 	return d, err
 }
 func (s *Store) List(ctx context.Context, bucket string) ([]Document, error) {
+	if s.empty {
+		return []Document{}, nil
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT key,data,version FROM opera_documents WHERE workspace=? AND bucket=? ORDER BY key", s.Workspace, bucket)
 	if err != nil {
 		return nil, err
@@ -146,6 +162,9 @@ func (s *Store) List(ctx context.Context, bucket string) ([]Document, error) {
 	return out, rows.Err()
 }
 func (s *Store) Put(ctx context.Context, bucket, key string, value any) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -154,6 +173,9 @@ func (s *Store) Put(ctx context.Context, bucket, key string, value any) error {
 	return err
 }
 func (s *Store) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err

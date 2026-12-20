@@ -13,25 +13,48 @@ import (
 
 var _ execution.ContextArchiveStore = (*operasqlite.Store)(nil)
 
-func storageDefinition(keys compositionKeys, data, workspace string) component.Definition {
+func storageDefinition(keys compositionKeys, data, workspace string, inspection bool) component.Definition {
 	return componentDefinition("storage", "durable-storage", []component.ServiceRef{component.Reference(keys.store), component.Reference(keys.records)}, nil, func(ctx context.Context, scope *component.Scope) error {
-		store, err := sqlite.Open(ctx, filepath.Join(data, "opera.db"))
-		if err != nil {
+		path := filepath.Join(data, "opera.db")
+		var store execution.ExecutionStore
+		var closeStore func() error
+		if inspection {
+			readOnly, openErr := operasqlite.OpenExecutionReadOnly(ctx, path)
+			if openErr != nil {
+				return openErr
+			}
+			store, closeStore = readOnly, readOnly.Close
+		} else {
+			writable, openErr := sqlite.Open(ctx, path)
+			if openErr != nil {
+				return openErr
+			}
+			store, closeStore = writable, writable.Close
+		}
+		if err := scope.Track(func(context.Context) error { return closeStore() }); err != nil {
+			return errors.Join(err, closeStore())
+		}
+		var records execution.Records
+		var closeRecords func() error
+		if inspection {
+			readOnly, openErr := operasqlite.OpenReadOnly(ctx, path, workspace)
+			if openErr != nil {
+				return openErr
+			}
+			records, closeRecords = readOnly, readOnly.Close
+		} else {
+			writable, openErr := operasqlite.Open(ctx, path, workspace)
+			if openErr != nil {
+				return openErr
+			}
+			records, closeRecords = writable, writable.Close
+		}
+		if err := scope.Track(func(context.Context) error { return closeRecords() }); err != nil {
+			return errors.Join(err, closeRecords())
+		}
+		if err := component.Provide(scope, keys.records, records); err != nil {
 			return err
 		}
-		if err := scope.Track(func(context.Context) error { return store.Close() }); err != nil {
-			return errors.Join(err, store.Close())
-		}
-		records, err := operasqlite.Open(ctx, filepath.Join(data, "opera.db"), workspace)
-		if err != nil {
-			return err
-		}
-		if err := scope.Track(func(context.Context) error { return records.Close() }); err != nil {
-			return errors.Join(err, records.Close())
-		}
-		if err := component.Provide(scope, keys.records, execution.Records(records)); err != nil {
-			return err
-		}
-		return component.Provide(scope, keys.store, execution.ExecutionStore(store))
+		return component.Provide(scope, keys.store, store)
 	})
 }

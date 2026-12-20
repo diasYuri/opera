@@ -29,12 +29,29 @@ func TestSubagentIntegrationSyntheticLocalVsPlannedMeasurement(t *testing.T) {
 	if planned.maxConcurrent < 2 || planned.overlap <= 0 {
 		t.Fatalf("planned assignments did not overlap: max=%d overlap=%s", planned.maxConcurrent, planned.overlap)
 	}
-	t.Logf("offline synthetic comparison (same A/B fixture, %s provider delay per assignment): local elapsed=%s calls=%d input_token_estimate=%d synthetic_output_tokens=%d total_token_estimate=%d assignment_span=%s overlap=0; planned elapsed=%s calls=%d input_token_estimate=%d synthetic_output_tokens=%d total_token_estimate=%d assignment_span=%s overlap=%s max_concurrent=%d",
-		stage78MeasurementDelay, local.elapsed.Round(time.Millisecond), local.calls, local.inputTokens,
-		local.outputTokens, local.inputTokens+local.outputTokens, local.workSpan.Round(time.Millisecond),
-		planned.elapsed.Round(time.Millisecond), planned.calls, planned.inputTokens,
-		planned.outputTokens, planned.inputTokens+planned.outputTokens, planned.workSpan.Round(time.Millisecond),
-		planned.overlap.Round(time.Millisecond), planned.maxConcurrent)
+	comparison, err := execmod.CompareDelegationMeasurements(local.scenario, planned.scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if comparison.Local.Assignments != 2 || comparison.Delegated.Assignments != 2 || comparison.Local.AcceptedAssignments != 2 || comparison.Delegated.AcceptedAssignments != 2 {
+		t.Fatalf("scripted runtime acceptance observations were incomplete: %+v", comparison)
+	}
+	if comparison.Local.TotalTokens == 0 || comparison.Delegated.TotalTokens == 0 || comparison.Delegated.Wait <= 0 || comparison.Delegated.MaxConcurrent < 2 || comparison.Delegated.Overlap <= 0 {
+		t.Fatalf("scripted runtime metrics were incomplete: %+v", comparison)
+	}
+	if comparison.Local.Elapsed <= 0 || comparison.Delegated.Elapsed <= 0 || comparison.Local.WorkSpan <= 0 || comparison.Delegated.WorkSpan <= 0 {
+		t.Fatalf("scripted runtime durations were incomplete: %+v", comparison)
+	}
+	if comparison.Local.AcceptanceRate != 1 || comparison.Delegated.AcceptanceRate != 1 || comparison.Local.Rework != 0 || comparison.Delegated.Rework != 0 {
+		t.Fatalf("scripted runtime acceptance and rework observations were incomplete: %+v", comparison)
+	}
+	if comparison.Local.OutputTokens != local.outputTokens || comparison.Delegated.OutputTokens != planned.outputTokens {
+		t.Fatalf("scripted runtime output observations were not measured from provider events: local=%d/%d delegated=%d/%d", comparison.Local.OutputTokens, local.outputTokens, comparison.Delegated.OutputTokens, planned.outputTokens)
+	}
+	if comparison.Local.OutputTokens != stage78ObservedOutputTokens(local.outputEvents) || comparison.Delegated.OutputTokens != stage78ObservedOutputTokens(planned.outputEvents) {
+		t.Fatalf("scripted runtime token totals did not match emitted provider events: local=%d/%d delegated=%d/%d", comparison.Local.OutputTokens, stage78ObservedOutputTokens(local.outputEvents), comparison.Delegated.OutputTokens, stage78ObservedOutputTokens(planned.outputEvents))
+	}
+	t.Logf("offline scripted-provider runtime comparison: %+v", comparison)
 }
 
 type stage78Measurement struct {
@@ -44,28 +61,34 @@ type stage78Measurement struct {
 	calls         int
 	inputTokens   int64
 	outputTokens  int64
+	outputEvents  [][]ai.Event
 	maxConcurrent int
+	scenario      execmod.DelegationMeasurementScenario
 }
 
 type stage78MeasurementScript struct {
-	mu           sync.Mutex
-	planned      bool
-	rootID       string
-	rootTurn     int
-	childStarts  map[string]time.Time
-	childEnds    map[string]time.Time
-	childStreams map[string]int
-	active       int
-	maxActive    int
-	entered      int
-	bothEntered  chan struct{}
-	once         sync.Once
-	localStarts  []time.Time
-	localEnds    []time.Time
-	localActive  int
-	calls        int
-	inputTokens  int64
-	outputTokens int64
+	mu               sync.Mutex
+	planned          bool
+	rootID           string
+	rootTurn         int
+	childStarts      map[string]time.Time
+	childEnds        map[string]time.Time
+	childStreams     map[string]int
+	active           int
+	maxActive        int
+	entered          int
+	bothEntered      chan struct{}
+	once             sync.Once
+	localStarts      map[string]time.Time
+	localEnds        map[string]time.Time
+	assignmentInput  map[string]int64
+	assignmentOutput map[string]int64
+	localCompleted   map[string]bool
+	localActive      int
+	calls            int
+	inputTokens      int64
+	outputTokens     int64
+	outputEvents     [][]ai.Event
 }
 
 type stage78MeasurementProvider struct {
@@ -81,10 +104,18 @@ func (p stage78MeasurementProvider) Stream(ctx context.Context, request provider
 		p.script.rootID = request.Options.RunID
 	}
 	p.script.calls++
-	p.script.inputTokens += providers.EstimateTokens(request.Context)
+	inputTokens := providers.EstimateTokens(request.Context)
+	p.script.inputTokens += inputTokens
 	if request.Options.RunID == p.script.rootID {
 		turn := p.script.rootTurn
 		p.script.rootTurn++
+		if !p.script.planned && (turn == 1 || turn == 2) {
+			node := "a"
+			if turn == 2 {
+				node = "b"
+			}
+			p.script.assignmentInput[node] += inputTokens
+		}
 		p.script.mu.Unlock()
 		return p.rootStream(ctx, request, turn)
 	}
@@ -94,6 +125,7 @@ func (p stage78MeasurementProvider) Stream(ctx context.Context, request provider
 		return nil, fmt.Errorf("measurement assignment missing for %s", request.Options.RunID)
 	}
 	p.script.childStreams[node]++
+	p.script.assignmentInput[node] += inputTokens
 	first := p.script.childStreams[node] == 1
 	if first {
 		p.script.active++
@@ -115,13 +147,17 @@ func (p stage78MeasurementProvider) Stream(ctx context.Context, request provider
 	started := time.Now()
 	time.Sleep(stage78MeasurementDelay)
 	finished := time.Now()
+	response := structuredChildResponse("Synthetic finding for " + node)
+	outputTokens := stage78OutputTokenCount(ai.TextDelta{Text: response})
 	p.script.mu.Lock()
 	p.script.childStarts[node] = started
 	p.script.childEnds[node] = finished
 	p.script.active--
-	p.script.outputTokens += 16
+	p.script.outputTokens += outputTokens
+	p.script.assignmentOutput[node] += outputTokens
+	p.script.outputEvents = append(p.script.outputEvents, []ai.Event{ai.TextDelta{Text: response}})
 	p.script.mu.Unlock()
-	return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("Synthetic finding for " + node)})
+	return fakeEvents(ctx, request, ai.TextDelta{Text: response})
 }
 
 func (p stage78MeasurementProvider) rootStream(ctx context.Context, request providers.StreamRequest, turn int) (providers.EventStream, error) {
@@ -139,16 +175,17 @@ func (p stage78MeasurementProvider) rootStream(ctx context.Context, request prov
 			started := time.Now()
 			time.Sleep(stage78MeasurementDelay)
 			finished := time.Now()
-			p.script.mu.Lock()
-			p.script.localStarts = append(p.script.localStarts, started)
-			p.script.localEnds = append(p.script.localEnds, finished)
-			p.script.localActive--
-			p.script.mu.Unlock()
 			node := "a"
 			if turn == 2 {
 				node = "b"
 			}
-			return p.reply(ctx, request, toolCall("stage78-local-"+node, "task_list", `{}`))
+			p.script.mu.Lock()
+			p.script.localStarts[node] = started
+			p.script.localEnds[node] = finished
+			p.script.localActive--
+			p.script.localCompleted[node] = true
+			p.script.mu.Unlock()
+			return p.replyForAssignment(ctx, request, node, toolCall("stage78-local-"+node, "task_list", `{}`))
 		default:
 			return p.reply(ctx, request, ai.TextDelta{Text: "Local integration complete."})
 		}
@@ -156,17 +193,9 @@ func (p stage78MeasurementProvider) rootStream(ctx context.Context, request prov
 	switch turn {
 	case 0:
 		return p.reply(ctx, request, toolCall("stage78-measure-plan", "subagent_plan", `{"decision":"delegate","reason":"two bounded independent findings can run together","nodes":[{"id":"a","objective":"Measure synthetic A","deliverable":"A fixture finding","owner":"child","read_scope":["docs"]},{"id":"b","objective":"Measure synthetic B","deliverable":"B fixture finding","owner":"child","read_scope":["internal"]}]}`))
-	case 1, 2:
-		plan, err := scriptPlan(request)
-		if err != nil {
-			return nil, err
-		}
-		node := "a"
-		if turn == 2 {
-			node = "b"
-		}
-		return p.reply(ctx, request, toolCall("stage78-measure-wait-"+node, "subagent_wait", mustJSON(map[string]string{"id": childID(plan, node)})))
-	case 3:
+	case 1:
+		return p.reply(ctx, request, ai.TextDelta{Text: "The planned assignments are running."})
+	case 2:
 		return p.reply(ctx, request,
 			toolCall("stage78-measure-review-a", "subagent_review", `{"node_id":"a","attempt":1,"decision":"accept","evidence":"synthetic A finding checked"}`),
 			toolCall("stage78-measure-review-b", "subagent_review", `{"node_id":"b","attempt":1,"decision":"accept","evidence":"synthetic B finding checked"}`))
@@ -176,10 +205,51 @@ func (p stage78MeasurementProvider) rootStream(ctx context.Context, request prov
 }
 
 func (p stage78MeasurementProvider) reply(ctx context.Context, request providers.StreamRequest, events ...ai.Event) (providers.EventStream, error) {
+	outputTokens := stage78OutputTokenCount(events...)
 	p.script.mu.Lock()
-	p.script.outputTokens += 16
+	p.script.outputTokens += outputTokens
+	p.script.outputEvents = append(p.script.outputEvents, append([]ai.Event(nil), events...))
 	p.script.mu.Unlock()
 	return fakeEvents(ctx, request, events...)
+}
+
+func (p stage78MeasurementProvider) replyForAssignment(ctx context.Context, request providers.StreamRequest, node string, events ...ai.Event) (providers.EventStream, error) {
+	outputTokens := stage78OutputTokenCount(events...)
+	p.script.mu.Lock()
+	p.script.outputTokens += outputTokens
+	p.script.assignmentOutput[node] += outputTokens
+	p.script.outputEvents = append(p.script.outputEvents, append([]ai.Event(nil), events...))
+	p.script.mu.Unlock()
+	return fakeEvents(ctx, request, events...)
+}
+
+func stage78OutputTokenCount(events ...ai.Event) int64 {
+	message := ai.Message{Role: ai.RoleAssistant}
+	var reported int64
+	for _, event := range events {
+		switch value := event.(type) {
+		case ai.TextDelta:
+			message.Content = append(message.Content, ai.ContentBlock{Type: ai.ContentText, Text: value.Text})
+		case ai.ThinkingDelta:
+			message.Content = append(message.Content, ai.ContentBlock{Type: ai.ContentThinking, Thinking: value.Thinking})
+		case ai.ToolCallEvent:
+			message.ToolCalls = append(message.ToolCalls, value.ToolCall)
+		case ai.UsageEvent:
+			reported += value.Usage.OutputTokens + value.Usage.ReasoningTokens
+		}
+	}
+	if reported > 0 {
+		return reported
+	}
+	return providers.EstimateTokens(ai.Context{Messages: []ai.Message{message}})
+}
+
+func stage78ObservedOutputTokens(batches [][]ai.Event) int64 {
+	var total int64
+	for _, batch := range batches {
+		total += stage78OutputTokenCount(batch...)
+	}
+	return total
 }
 
 func runStage78Measurement(t *testing.T, ctx context.Context, planned bool) stage78Measurement {
@@ -188,6 +258,8 @@ func runStage78Measurement(t *testing.T, ctx context.Context, planned bool) stag
 	script := &stage78MeasurementScript{
 		planned: planned, childStarts: map[string]time.Time{}, childEnds: map[string]time.Time{},
 		childStreams: map[string]int{}, bothEntered: make(chan struct{}),
+		localStarts: map[string]time.Time{}, localEnds: map[string]time.Time{},
+		assignmentInput: map[string]int64{}, assignmentOutput: map[string]int64{}, localCompleted: map[string]bool{},
 	}
 	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 		return stage78MeasurementProvider{FakeProvider: providertest.NewFakeProvider(), script: script}, nil
@@ -202,22 +274,77 @@ func runStage78Measurement(t *testing.T, ctx context.Context, planned bool) stag
 		_ = runtime.Close(context.Background())
 		t.Fatalf("planned=%t measurement result=%+v err=%v", planned, result, err)
 	}
+	inspection, err := runtime.Service.Inspect(ctx, result.ID)
+	if err != nil {
+		_ = runtime.Close(context.Background())
+		t.Fatalf("inspect scripted runtime observations: %v", err)
+	}
 	if err := runtime.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
 	script.mu.Lock()
 	defer script.mu.Unlock()
-	starts, ends := script.localStarts, script.localEnds
+	starts := []time.Time{script.localStarts["a"], script.localStarts["b"]}
+	ends := []time.Time{script.localEnds["a"], script.localEnds["b"]}
 	if planned {
 		starts = []time.Time{script.childStarts["a"], script.childStarts["b"]}
 		ends = []time.Time{script.childEnds["a"], script.childEnds["b"]}
 	}
 	span, overlap := stage78SpanAndOverlap(starts, ends)
+	wait := stage78ObservedWait(inspection.DelegationEvents)
+	scenario := execmod.DelegationMeasurementScenario{Elapsed: elapsed, Wait: wait, InputTokens: script.inputTokens, OutputTokens: script.outputTokens}
+	for _, node := range []string{"a", "b"} {
+		start, end := script.localStarts[node], script.localEnds[node]
+		if planned {
+			start, end = script.childStarts[node], script.childEnds[node]
+		}
+		accepted := script.localCompleted[node] && result.ExitCode == 0
+		attempt := uint64(1)
+		if planned {
+			for _, assignment := range inspection.Supervision.Assignments {
+				if assignment.NodeID == node {
+					accepted = assignment.State == "accepted"
+					attempt = assignment.Attempt
+					break
+				}
+			}
+		}
+		scenario.Assignments = append(scenario.Assignments, execmod.DelegationMeasurementInterval{
+			NodeID: node, Attempt: attempt, Start: start.Sub(started), End: end.Sub(started),
+			InputTokens: script.assignmentInput[node], OutputTokens: script.assignmentOutput[node], Accepted: accepted,
+		})
+	}
 	return stage78Measurement{
 		elapsed: elapsed, workSpan: span, overlap: overlap, calls: script.calls,
 		inputTokens: script.inputTokens, outputTokens: script.outputTokens, maxConcurrent: script.maxActive,
+		outputEvents: append([][]ai.Event(nil), script.outputEvents...), scenario: scenario,
 	}
+}
+
+func stage78ObservedWait(events []execmod.DelegationLifecycleEvent) time.Duration {
+	type waitIdentity struct {
+		node, run string
+		attempt   uint64
+	}
+	starts := map[waitIdentity]time.Time{}
+	var total time.Duration
+	for _, event := range events {
+		identity := waitIdentity{node: event.NodeID, run: event.RunID, attempt: event.Attempt}
+		if event.At == nil {
+			continue
+		}
+		switch event.Type {
+		case "wait_started":
+			starts[identity] = *event.At
+		case "wait_resolved":
+			if start, ok := starts[identity]; ok && !event.At.Before(start) {
+				total += event.At.Sub(start)
+				delete(starts, identity)
+			}
+		}
+	}
+	return total
 }
 
 func stage78SpanAndOverlap(starts, ends []time.Time) (time.Duration, time.Duration) {

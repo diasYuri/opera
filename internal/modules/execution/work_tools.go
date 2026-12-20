@@ -221,16 +221,7 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						return tools.ToolResponse{}, errors.New("child does not belong to parent")
 					}
 					w.yield(req.RunID)
-					_ = w.recordDelegationLifecycleEvent(ctx, req.RunID, "", child.ID, "wait_started", "child_wait", child.attempt, 0, 0)
-					err = w.Wait(ctx, in.ID)
-					waitCode := "pending"
-					if current, currentErr := w.child(ctx, in.ID); currentErr == nil {
-						waitCode = safeChildWaitCode(current.Status)
-					}
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-						waitCode = "wait_canceled"
-					}
-					_ = w.recordDelegationLifecycleEvent(ctx, req.RunID, "", child.ID, "wait_resolved", waitCode, child.attempt, 0, 0)
+					err = w.waitChildWithEvents(ctx, req.RunID, in.ID)
 					if err == nil {
 						child, err = w.child(ctx, in.ID)
 					}

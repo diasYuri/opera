@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	operasqlite "github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
 	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
@@ -133,11 +134,18 @@ func TestLegacyParentCanCompleteWhenChildFailed(t *testing.T) {
 	child.Error = "legacy child provider failure"
 	child.Outcome.State = "failed"
 	child.Outcome.ExitCode = 1
-	if err := runtime.Service.Records.Put(context.Background(), "children", child.ID, child); err != nil {
-		closeRuntime(t, runtime)
+	closeRuntime(t, runtime)
+	store, err := operasqlite.Open(context.Background(), filepath.Join(cfg.Paths.Data, "opera.db"), cfg.Paths.Workspace)
+	if err != nil {
 		t.Fatal(err)
 	}
-	closeRuntime(t, runtime)
+	if err := store.Put(context.Background(), "children", child.ID, child); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	provider := namedProvider{agenttest.NewScriptProvider(t,
 		agenttest.TextTurn("resumed after inspecting the failed legacy child"),

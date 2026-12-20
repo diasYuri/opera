@@ -130,11 +130,8 @@ func TestDelegationEventsAllowlistStoredMetadata(t *testing.T) {
 	work := NewWork(store, 1, 1)
 	plan := DelegationPlan{
 		ParentID: "root-run", Revision: 3, Decision: "delegate",
-		Nodes: []DelegationNode{{ID: "review", Owner: "child", State: "running", ChildID: "child-run", Attempt: 1}},
-		LifecycleEvents: []DelegationLifecycleEvent{{
-			Sequence: 90, PlanID: "prompt-secret", PlanRevision: 99, NodeID: "private-message-secret",
-			RunID: "credential-secret", Type: "no_progress", Code: "private event detail", Count: 2, Threshold: 2,
-		}},
+		Nodes:           []DelegationNode{{ID: "review", Owner: "child", State: "running", ChildID: "child-run", Attempt: 1}},
+		LifecycleEvents: json.RawMessage(`[{"sequence":90,"plan_id":"prompt-secret","plan_revision":99,"node_id":"private-message-secret","run_id":"credential-secret","type":"no_progress","code":"private event detail","count":2,"threshold":2}]`),
 	}
 	if err := store.Put(ctx, delegationPlanKind, plan.ParentID, plan); err != nil {
 		t.Fatal(err)
@@ -146,7 +143,7 @@ func TestDelegationEventsAllowlistStoredMetadata(t *testing.T) {
 	if len(events) != 0 {
 		t.Fatalf("unrecognized stored event code was exposed: %+v", events)
 	}
-	plan.LifecycleEvents[0].Code = "repeated_error"
+	plan.LifecycleEvents = json.RawMessage(`[{"sequence":90,"plan_id":"prompt-secret","plan_revision":99,"node_id":"private-message-secret","run_id":"credential-secret","type":"no_progress","code":"repeated_error","count":2,"threshold":2}]`)
 	if err := store.Put(ctx, delegationPlanKind, plan.ParentID, plan); err != nil {
 		t.Fatal(err)
 	}

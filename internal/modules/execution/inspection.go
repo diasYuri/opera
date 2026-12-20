@@ -112,7 +112,7 @@ func (s *Service) InspectRecords(ctx context.Context, run, kind string, filter I
 		}
 		rows := make([]DelegationLifecycleEvent, 0, len(view.DelegationEvents))
 		for _, event := range view.DelegationEvents {
-			if event.Sequence <= filter.After || filter.Type != "" && event.Type != filter.Type || filter.ID != "" && event.PlanID != filter.ID && event.NodeID != filter.ID && event.RunID != filter.ID && event.ReplacementNodeID != filter.ID {
+			if event.Sequence > 0 && event.Sequence <= filter.After || filter.Type != "" && event.Type != filter.Type || filter.ID != "" && event.PlanID != filter.ID && event.NodeID != filter.ID && event.RunID != filter.ID && event.ReplacementNodeID != filter.ID {
 				continue
 			}
 			rows = append(rows, event)

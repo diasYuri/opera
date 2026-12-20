@@ -3,11 +3,13 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/diasYuri/opera/internal/adapters/credentials"
+	operasqlite "github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
 	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -34,6 +36,16 @@ func TestSessionsInspectionDoesNotLoadProviderOrCredentials(t *testing.T) {
 	}
 	if strings.Contains(f.err.String(), "provider") {
 		t.Fatal("inspection tried to configure a provider", f.err.String())
+	}
+}
+
+func TestHelpListsDelegationEventsInspection(t *testing.T) {
+	f := newFixture(t)
+	if code := f.app.Run([]string{"--help"}); code != 0 {
+		t.Fatalf("help returned %d: %s", code, f.err.String())
+	}
+	if !strings.Contains(f.out.String(), "delegation-events <run-id>") {
+		t.Fatalf("help omitted delegation-events inspection: %s", f.out.String())
 	}
 }
 
@@ -87,24 +99,46 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	}
 	runID := result.ID
 	childID := "old-child"
-	if err := runtime.Service.Records.Put(context.Background(), "children", childID, execution.Child{
-		ID: childID, ParentID: runID, Status: execution.ChildFailed, Outcome: execution.Result{ID: childID, State: "failed", ExitCode: 1},
-	}); err != nil {
+	records, err := operasqlite.Open(context.Background(), filepath.Join(resolved.Paths.Data, "opera.db"), resolved.Paths.Workspace)
+	if err != nil {
+		_ = runtime.Close(context.Background())
 		t.Fatal(err)
 	}
-	if err := runtime.Service.Records.Put(context.Background(), "delegation_plans", runID, execution.DelegationPlan{
+	if err := records.Put(context.Background(), "children", childID, execution.Child{
+		ID: childID, ParentID: runID, Status: execution.ChildFailed, Outcome: execution.Result{ID: childID, State: "failed", ExitCode: 1},
+	}); err != nil {
+		_ = records.Close()
+		t.Fatal(err)
+	}
+	if err := records.Put(context.Background(), "delegation_plans", runID, execution.DelegationPlan{
 		ParentID: runID, RootID: runID, Workspace: resolved.Paths.Workspace, Revision: 5, Decision: "delegate",
 		Nodes: []execution.DelegationNode{{
 			ID: "repair", Owner: "parent", State: "running", Attempt: 2,
 			History: []execution.DelegationAttempt{{Attempt: 1, Owner: "child", State: "blocked", ChildID: childID, TakeoverRevision: 4}},
 		}, {ID: "retryable", Owner: "child", State: "rejected", Attempt: 1, Rejected: "missing regression check"}},
 	}); err != nil {
+		_ = records.Close()
 		t.Fatal(err)
 	}
-	if err := runtime.Service.Records.Put(context.Background(), "delegation_progress", runID, map[string]any{
+	if err := records.Put(context.Background(), "delegation_lifecycle_events", runID, map[string]any{
+		"next_sequence": 1,
+		"events": []map[string]any{{
+			"sequence": 1, "plan_id": runID, "plan_revision": 5, "node_id": "repair", "attempt": 1,
+			"run_id": childID, "type": "assignment_transferred", "code": "owner_parent",
+		}},
+	}); err != nil {
+		_ = records.Close()
+		t.Fatal(err)
+	}
+	if err := records.Put(context.Background(), "delegation_progress", runID, map[string]any{
 		"kind": "repeated_error", "signature": "sha256-only", "count": 2, "threshold": 2,
 		"next_action": "inspect_current_supervision_and_change_strategy",
 	}); err != nil {
+		_ = records.Close()
+		t.Fatal(err)
+	}
+	if err := records.Close(); err != nil {
+		_ = runtime.Close(context.Background())
 		t.Fatal(err)
 	}
 	ctx := context.Background()

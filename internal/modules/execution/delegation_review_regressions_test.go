@@ -1,0 +1,285 @@
+package execution
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/y/pkg/tools"
+)
+
+func TestMalformedLifecycleRowDoesNotBreakPlanOrInspection(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := json.RawMessage(`{"parent_id":"root","root_id":"root","workspace":"/workspace","revision":2,"decision":"delegate","nodes":[],"lifecycle_events":[{"sequence":1,"plan_id":"root","plan_revision":2,"run_id":"root","type":"recovery_started","code":"resume_requested","at":"credential-secret prompt-secret","attempt":"private-message-secret"}]}`)
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	trail := json.RawMessage(`{"next_sequence":1,"events":[{"sequence":1,"plan_id":"root","plan_revision":2,"run_id":"root","type":"recovery_started","code":"resume_requested","at":"api-key-secret private prompt text","attempt":"child-message-private"}]}`)
+	if err := store.Put(ctx, delegationEventTrailKind, "root", trail); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	if _, err := work.GetDelegationPlan(ctx, "root"); err != nil {
+		t.Fatalf("malformed lifecycle row broke plan loading: %v", err)
+	}
+	service := inspectionTestService(store, work)
+	for _, kind := range []string{"events", "operations"} {
+		if _, err := service.InspectRecords(ctx, "root", kind, InspectFilter{Limit: 10}); err != nil {
+			t.Fatalf("malformed lifecycle row broke sessions %s: %v", kind, err)
+		}
+	}
+	raw, err := service.InspectRecords(ctx, "root", "delegation-events", InspectFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("malformed lifecycle row broke delegation inspection: %v", err)
+	}
+	for _, secret := range []string{"credential-secret", "prompt-secret", "private-message-secret", "api-key-secret", "private prompt text", "child-message-private"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("malformed lifecycle diagnostic exposed %q: %s", secret, raw)
+		}
+	}
+}
+
+func TestInspectAndExportDoNotBackfillSessionIndex(t *testing.T) {
+	ctx := context.Background()
+	store := &countingInspectionRecords{Records: newDelegationMemoryRecords()}
+	service := inspectionTestService(store, NewWork(store, 1, 1))
+	if _, err := service.Inspect(ctx, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Export(ctx, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if store.puts != 0 {
+		t.Fatalf("inspection wrote %d records while session index was missing", store.puts)
+	}
+	if _, err := store.Get(ctx, "sessions", "root"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("inspection created a missing session index: err=%v", err)
+	}
+}
+
+func TestWaitEventsResolveReplannedAttemptAndWaitAll(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := DelegationPlan{
+		ParentID: "root", Revision: 4, Decision: "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old-node", Owner: "child", State: "rejected", ChildID: "old-run", Attempt: 2}},
+		Nodes:           []DelegationNode{{ID: "new-node", Owner: "child", State: "running", ChildID: "new-run", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "children", "old-run", Child{ID: "old-run", ParentID: "root", Status: ChildCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "children", "new-run", Child{ID: "new-run", ParentID: "root", Status: ChildCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 2, 1)
+	if err := work.recordDelegationLifecycleEvent(ctx, "root", "", "old-run", "wait_started", "child_wait", 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	if _, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_wait", Arguments: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldAttempt, waitAllStarted, waitAllResolved bool
+	for _, event := range events {
+		oldAttempt = oldAttempt || event.Type == "wait_started" && event.NodeID == "old-node" && event.Attempt == 2 && event.RunID == "old-run"
+		waitAllStarted = waitAllStarted || event.Type == "wait_started" && event.NodeID == "new-node" && event.RunID == "new-run"
+		waitAllResolved = waitAllResolved || event.Type == "wait_resolved" && event.NodeID == "new-node" && event.RunID == "new-run"
+	}
+	if !oldAttempt || !waitAllStarted || !waitAllResolved {
+		t.Fatalf("wait lifecycle was not correlated for archived attempts and wait-all: %+v", events)
+	}
+}
+
+func TestClosingOptionalDependencyEmitsDependentBlockAndResolution(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "optional", Owner: "parent", Optional: true, State: "pending", Attempt: 1},
+		{ID: "dependent", Owner: "child", State: "pending", Attempt: 1, DependsOn: []string{"optional"}},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	service := &Service{Workspace: t.TempDir(), Store: &supervisorExecutionStore{}, Guard: &Guard{}}
+	service.Guard.SetDelegationMode("root", delegationPlanned)
+	work.Service = service
+	if _, err := work.CloseDelegationNode(ctx, "root", "optional", 1, 1, "No longer needed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.updateDelegationPlan(ctx, "root", func(current *DelegationPlan) error {
+		current.Nodes[1].DependsOn = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocked, resolved bool
+	for _, event := range events {
+		blocked = blocked || event.Type == "assignment_blocked" && event.Code == "dependency_abandoned" && event.NodeID == "dependent"
+		resolved = resolved || event.Type == "assignment_resolved" && event.Code == "dependency_unblocked" && event.NodeID == "dependent"
+	}
+	if !blocked || !resolved {
+		t.Fatalf("dependent block lifecycle was incomplete: %+v", events)
+	}
+}
+
+func TestNoProgressDiagnosticDoesNotAdvanceDurableEventCursor(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := DelegationPlan{ParentID: "root", Revision: 2, Decision: "delegate", LifecycleEvents: json.RawMessage(`[{"sequence":1,"plan_id":"root","plan_revision":2,"run_id":"root","type":"plan_decided","code":"decision_delegate"},{"sequence":2,"plan_id":"root","plan_revision":2,"run_id":"root","type":"assignment_admitted","code":"owner_child","node_id":"node"}]`)}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationProgressBucket, "root", map[string]any{"kind": "repeated_error", "count": 2, "threshold": 2}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	before, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diagnosticSequence uint64
+	for _, event := range before {
+		if event.Type == "no_progress" {
+			diagnosticSequence = event.Sequence
+		}
+	}
+	if err := work.recordDelegationLifecycleEvent(ctx, "root", "", "root", "recovery_started", "resume_requested", 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	service := inspectionTestService(store, work)
+	raw, err := service.InspectRecords(ctx, "root", "delegation-events", InspectFilter{After: diagnosticSequence, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []DelegationLifecycleEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "recovery_started" {
+			return
+		}
+	}
+	t.Fatalf("durable recovery event was skipped after synthetic cursor %d: %s", diagnosticSequence, raw)
+}
+
+func TestConcurrentSQLiteLifecycleAppendsAreContiguous(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/records.db"
+	store, err := sqlite.Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{{ID: "node", Owner: "child", State: "running", ChildID: "child-run", Attempt: 1}}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 4, 1)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var failures []error
+	var failuresMu sync.Mutex
+	for writer := range 4 {
+		wg.Add(1)
+		go func(writer int) {
+			defer wg.Done()
+			<-start
+			for event := range 20 {
+				err := work.recordDelegationLifecycleEvent(ctx, "root", "node", fmt.Sprintf("writer-%d", writer), "wait_started", "child_wait", 1, event, writer)
+				if err != nil {
+					failuresMu.Lock()
+					failures = append(failures, err)
+					failuresMu.Unlock()
+				}
+			}
+		}(writer)
+	}
+	close(start)
+	wg.Wait()
+	if len(failures) != 0 {
+		t.Fatalf("concurrent append errors: %v", failures)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStarted := 0
+	for _, event := range events {
+		if event.Type == "wait_started" {
+			waitStarted++
+		}
+	}
+	if waitStarted != 80 {
+		t.Fatalf("persisted %d concurrent events, want 80; full trail=%+v", waitStarted, events)
+	}
+	for i, event := range events {
+		if event.Sequence != uint64(i+1) {
+			t.Fatalf("event %d has sequence %d, want %d", i, event.Sequence, i+1)
+		}
+	}
+}
+
+func TestDelegationEventTrailRetentionIsBounded(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	if err := store.Put(ctx, delegationPlanKind, "root", DelegationPlan{ParentID: "root", Revision: 1, Decision: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	for range delegationEventRetention + 8 {
+		if err := work.recordDelegationLifecycleEvent(ctx, "root", "", "root", "recovery_started", "resume_requested", 0, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != delegationEventRetention {
+		t.Fatalf("retained %d lifecycle events, want %d", len(events), delegationEventRetention)
+	}
+	if events[0].Sequence != 10 || events[len(events)-1].Sequence != delegationEventRetention+8+1 {
+		t.Fatalf("bounded event trail lost its durable cursor: first=%d last=%d", events[0].Sequence, events[len(events)-1].Sequence)
+	}
+}
+
+type countingInspectionRecords struct {
+	Records
+	puts int
+}
+
+func (s *countingInspectionRecords) Put(ctx context.Context, bucket, key string, value any) error {
+	s.puts++
+	return s.Records.Put(ctx, bucket, key, value)
+}
+
+func inspectionTestService(records Records, work *Work) *Service {
+	store := &supervisorExecutionStore{metadata: Metadata{Workspace: "/workspace", SessionID: "session", HarnessVersion: HarnessVersion}}
+	service := &Service{Store: store, Records: records, Work: work, Workspace: "/workspace"}
+	work.Service = service
+	return service
+}

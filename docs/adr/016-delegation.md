@@ -165,17 +165,22 @@ o diagnóstico de falta de progresso com a mesma contagem, limiar e ação
 preferencial; quando ativo, os detalhes estruturados de `subagent_list` incluem
 `children` e `no_progress`.
 
-Cada plano também persiste uma trilha local de eventos com sequência, revisão do
-plano, ID do nó, tentativa lógica, run relacionado, tipo e código sanitizado. A
-trilha registra decisão, admissão, mudanças de estado, entrega, aceite ou rejeição,
-espera, bloqueio, transferência, nova tentativa, fechamento, recuperação e falta
-de progresso. `sessions delegation-events <run-id>` e `sessions export` projetam
-somente esses campos permitidos; argumentos, brief, evidência textual, mensagens,
-credenciais e detalhes de posse nunca entram no evento. Planos históricos sem
-trilha persistida derivam a visão a partir das tentativas e decisões que já foram
-armazenadas. A comparação offline local/delegada usa intervalos e contadores
-controlados para duração, espera, sobreposição, tokens, aceite e retrabalho; não
-usa thresholds de tempo de parede.
+Cada plano tem uma trilha local independente de eventos, armazenada por run pai
+com CAS, sequência durável e retenção limitada. O plano guarda sua revisão, e a
+trilha guarda o ID do nó, tentativa lógica, run relacionado, tipo e código
+sanitizado. Ela registra decisão, admissão, mudanças de estado, entrega, aceite ou
+rejeição, espera, bloqueio, transferência, nova tentativa, fechamento, recuperação
+e falta de progresso. Uma linha malformada é ignorada e produz somente um
+diagnóstico estrutural sanitizado; ela não impede ler o plano ou outras sessões.
+`sessions delegation-events <run-id>` e `sessions export` projetam somente esses
+campos permitidos; argumentos, brief, evidência textual, mensagens, credenciais e
+detalhes de posse nunca entram no evento. Planos históricos sem trilha persistida
+derivam a visão a partir das tentativas e decisões que já foram armazenadas.
+Inspeção e export abrem bancos existentes em modo somente leitura, não migram nem
+criam bancos e não preenchem o índice de sessões. A comparação offline
+local/delegada usa observações do runtime e intervalos controlados para duração,
+espera, sobreposição, tokens, aceite e retrabalho; não usa thresholds de tempo de
+parede.
 
 ### Compatibilidade
 

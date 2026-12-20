@@ -89,7 +89,7 @@ func DefaultComponentCatalog(additional ...ComponentRegistration) (*ComponentCat
 	}
 	return NewComponentCatalog(append([]ComponentRegistration{
 		entry("storage", StorageSlot, func(input ComponentBuildInput) component.Definition {
-			return storageDefinition(input.keys, input.Config.Paths.Data, input.Config.Paths.Workspace)
+			return storageDefinition(input.keys, input.Config.Paths.Data, input.Config.Paths.Workspace, input.options.Profile == ProfileInspection)
 		}),
 		entry("startup-settings", "", func(input ComponentBuildInput) component.Definition {
 			return settingsDefinition(input.keys, startupSettings{cfg: input.Config, opts: input.options, search: input.search})

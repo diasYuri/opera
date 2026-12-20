@@ -250,7 +250,7 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 			return out, err
 		}
 	}
-	return out, s.ensureSessionIndexed(ctx, id, sessionCheckpoint{Metadata: m, Snapshot: out.Snapshot})
+	return out, nil
 }
 
 func safeInspectionSnapshot(snapshot agent.Snapshot) agent.Snapshot {
