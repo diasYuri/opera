@@ -453,16 +453,24 @@ func canonicalizeExistingPath(value string) (string, error) {
 	}) {
 		entries, err := os.ReadDir(current)
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return filepath.EvalSymlinks(value)
+			}
 			return "", err
 		}
 		name := component
+		candidateInfo, candidateErr := os.Lstat(filepath.Join(current, component))
 		for _, entry := range entries {
 			if entry.Name() == component {
 				name = entry.Name()
 				break
 			}
-			if strings.EqualFold(entry.Name(), component) {
-				name = entry.Name()
+			if candidateErr == nil {
+				entryInfo, err := os.Lstat(filepath.Join(current, entry.Name()))
+				if err == nil && os.SameFile(candidateInfo, entryInfo) {
+					name = entry.Name()
+					break
+				}
 			}
 		}
 		current = filepath.Join(current, name)
@@ -555,6 +563,7 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 		return []string{"."}, true, nil
 	}
 	paths := make([]string, 0, len(values))
+	pathspec := false
 	for _, value := range values {
 		if strings.TrimSpace(value) == "" {
 			return nil, true, errors.New("git paths must not contain blank elements")
@@ -567,9 +576,12 @@ func gitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, 
 			return nil, true, errors.New("git path escapes the working directory")
 		}
 		if strings.ContainsAny(value, `:*?[\`) {
-			return []string{"."}, true, nil
+			pathspec = true
 		}
 		paths = append(paths, filepath.Join(workingDirectory, value))
+	}
+	if pathspec {
+		return []string{"."}, true, nil
 	}
 	if len(paths) == 0 {
 		return []string{"."}, true, nil
