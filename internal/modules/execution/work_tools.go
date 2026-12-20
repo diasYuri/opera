@@ -158,7 +158,11 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 						if c.Extra == nil {
 							c.Extra = make(map[string]json.RawMessage)
 						}
-						c.Extra["attempt"], err = json.Marshal(c.attempt)
+						attempt := c.attempt
+						if hasAssignment {
+							attempt = assignment.Attempt
+						}
+						c.Extra["attempt"], err = json.Marshal(attempt)
 						if err != nil {
 							return tools.ToolResponse{}, err
 						}
@@ -274,7 +278,7 @@ func markArchivedChild(child *Child, assignment SupervisionAssignment, revision 
 	child.nodeID = assignment.NodeID
 	child.Extra = make(map[string]json.RawMessage)
 	for key, value := range map[string]any{
-		"attempt": child.attempt, "plan_revision": revision, "node_id": assignment.NodeID,
+		"attempt": assignment.Attempt, "plan_revision": revision, "node_id": assignment.NodeID,
 		"run_state": assignment.RunState, "delivery_state": assignment.DeliveryState,
 		"archived": true, "assignment_owner": assignment.AssignmentOwner, "review_decision": assignment.ReviewDecision,
 		"current_node_id": assignment.CurrentNodeID, "current_attempt": assignment.CurrentAttempt,

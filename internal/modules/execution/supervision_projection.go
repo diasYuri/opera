@@ -210,9 +210,6 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		state = "blocked_dependency"
 	}
 	attempt := node.Attempt
-	if hasChild && child.attempt > attempt {
-		attempt = child.attempt
-	}
 	if hasChild && attempt == 0 {
 		attempt = 1
 	}
@@ -340,9 +337,6 @@ func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, c
 			assignment.DeliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
 			assignment.Evidence = childEvidenceForState(child, assignment.DeliveryState)
 		}
-		if child.attempt > assignment.Attempt {
-			assignment.Attempt = child.attempt
-		}
 		if assignment.Attempt == 0 {
 			assignment.Attempt = 1
 		}
@@ -385,9 +379,6 @@ func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior
 		assignment.CurrentOwner = current.Owner
 	}
 	if hasChild {
-		if child.attempt > assignment.Attempt {
-			assignment.Attempt = child.attempt
-		}
 		if assignment.Attempt == 0 {
 			assignment.Attempt = 1
 		}
