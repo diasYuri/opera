@@ -221,7 +221,7 @@ func TestConcurrentRetryAcceptsMatchingBlockedApprovalReservation(t *testing.T) 
 	childID := childIDForAdmission("root", delegationAdmissionKey("repair", 2))
 	child := Child{
 		ID: childID, ParentID: "root", Name: candidate.Objective, TaskID: candidate.TaskID, Status: ChildWaitingApproval,
-		DeliveryState: "blocked", attempt: 1,
+		DeliveryState: "blocked", attempt: 3,
 		Request: ChildRequest{ParentID: "root", Name: candidate.Objective, Prompt: brief},
 	}
 	if err := memory.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
@@ -262,7 +262,7 @@ func TestConcurrentRetryAcceptsMatchingBlockedApprovalReservation(t *testing.T) 
 	case <-ctx.Done():
 		t.Fatalf("second identical retry did not complete: %v", ctx.Err())
 	}
-	if node, found := delegationNodeByID(second, "repair"); !found || node.State != "blocked_approval" || node.ChildID != childID {
+	if node, found := delegationNodeByID(second, "repair"); !found || node.State != "blocked_approval" || node.ChildID != childID || node.Attempt != 2 {
 		t.Fatalf("second retry did not observe the admitted approval-blocked child: %+v", node)
 	}
 	select {
@@ -279,6 +279,51 @@ func TestConcurrentRetryAcceptsMatchingBlockedApprovalReservation(t *testing.T) 
 	}
 	if node, found := delegationNodeByID(first, "repair"); !found || node.State != "blocked_approval" || node.ChildID != childID || node.Attempt != 2 {
 		t.Fatalf("first retry did not return the same admitted attempt: %+v", node)
+	}
+}
+
+func TestQueuedChildReconciliationKeepsLogicalAssignmentAttempt(t *testing.T) {
+	ctx := context.Background()
+	work, store, _ := takeoverFixture(t, "blocked", "failed", nil)
+	work.MaxConcurrent = 1
+	node := DelegationNode{
+		ID: "repair", TaskID: "task-repair", Objective: "Repair the finding", Deliverable: "A verified repair",
+		Owner: "child", State: "queued", Attempt: 2, CorrectionContext: "Continue the correction after lease reclaim.",
+	}
+	childID := childIDForAdmission("root", delegationAdmissionKey(node.ID, node.Attempt))
+	node.ChildID = childID
+	plan := DelegationPlan{
+		ParentID: "root", RootID: "root", Revision: 5, Decision: "delegate", Reason: "reconcile the queued corrected attempt",
+		Nodes: []DelegationNode{node},
+	}
+	brief, err := delegationBrief(plan, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := Child{
+		ID: childID, ParentID: "root", Name: node.Objective, TaskID: node.TaskID, Status: ChildQueued,
+		DeliveryState: "in_progress", attempt: 3, skillPrompt: delegationSkillPrompt(node),
+		Request: ChildRequest{ParentID: "root", Name: node.Objective, Prompt: brief},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.Service.activeMu.Lock()
+	work.Service.active = map[string]activeOperation{"root": {ctx: ctx}}
+	work.Service.activeMu.Unlock()
+	work.mu.Lock()
+	work.jobs[childID] = &childJob{done: make(chan struct{})}
+	work.mu.Unlock()
+
+	refreshed, err := work.ScheduleDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Nodes[0].Attempt != 2 || refreshed.Nodes[0].ChildID != childID {
+		t.Fatalf("queued child reconciliation changed logical assignment identity: %+v", refreshed.Nodes[0])
 	}
 }
 

@@ -69,9 +69,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 				for i := range current.Nodes {
 					if current.Nodes[i].ID == node.ID {
 						current.Nodes[i].ChildID = child.ID
-						if child.attempt > current.Nodes[i].Attempt {
-							current.Nodes[i].Attempt = child.attempt
-						} else if current.Nodes[i].Attempt == 0 {
+						if current.Nodes[i].Attempt == 0 {
 							current.Nodes[i].Attempt = 1
 						}
 					}
@@ -151,9 +149,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 			for i := range current.Nodes {
 				if current.Nodes[i].ID == id && current.Nodes[i].State == "queued" && current.Nodes[i].ChildID == node.ChildID {
 					current.Nodes[i].ChildID = child.ID
-					if child.attempt > current.Nodes[i].Attempt {
-						current.Nodes[i].Attempt = child.attempt
-					} else if current.Nodes[i].Attempt == 0 {
+					if current.Nodes[i].Attempt == 0 {
 						current.Nodes[i].Attempt = 1
 					}
 				}
@@ -732,6 +728,9 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 			latestAttempt, attemptErr := w.currentDelegationAttempt(ctx, parent, current.Nodes[i])
 			if attemptErr != nil {
 				return attemptErr
+			}
+			if latestAttempt == 0 && attempt != 0 {
+				latestAttempt = 1
 			}
 			if latestAttempt != currentAttempt {
 				return ErrDelegationPlanConflict

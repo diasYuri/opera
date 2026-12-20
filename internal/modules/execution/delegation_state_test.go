@@ -219,6 +219,29 @@ func TestLegacyReplacementFallbackRequiresUniqueArchivedAndCurrentTask(t *testin
 	}
 }
 
+func TestReviewNormalizesUnnumberedParentAttemptDuringCAS(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := DelegationPlan{
+		ParentID: "root", Revision: 1, Decision: "delegate", Reason: "review unnumbered parent work",
+		Nodes: []DelegationNode{{
+			ID: "parent-work", Objective: "Finish the parent-owned task", Deliverable: "Record completion evidence",
+			Owner: "parent", State: "running", Attempt: 0,
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 2, 1)
+	reviewed, err := work.ReviewDelegationNode(ctx, "root", "parent-work", "accept", "The parent completed the requested work.", 1)
+	if err != nil {
+		t.Fatalf("default attempt-1 review failed for unnumbered parent assignment: %v", err)
+	}
+	if node := reviewed.Nodes[0]; node.State != "accepted" || node.Attempt != 0 || node.Evidence == "" {
+		t.Fatalf("review did not preserve the unnumbered logical assignment: %+v", node)
+	}
+}
+
 func TestInvalidDelegationTaskReferenceWritesNoPlan(t *testing.T) {
 	store := newDelegationMemoryRecords()
 	work := NewWork(store, 2, 1)
