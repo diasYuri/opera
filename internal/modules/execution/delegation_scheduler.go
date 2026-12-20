@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxDelegationBriefBytes    = 32 * 1024
-	maxDelegationEvidenceBytes = 12 * 1024
+	maxDelegationBriefBytes          = 32 * 1024
+	maxDelegationEvidenceBytes       = 12 * 1024
+	legacyDelegationTruncationMarker = "… [truncated]"
 )
 
 func (w *Work) delegationModeForRun(runID string) delegationAccess {
@@ -274,12 +275,25 @@ func delegationAssignmentMatches(prompt string, node DelegationNode) bool {
 		}
 		cursor = next
 	}
-	for _, label := range []string{"Declared read scope", "Declared write scope", "Declared scope"} {
-		if strings.HasPrefix(prompt[cursor:], label+": ") {
+	return !delegationHasUnexpectedScopeDeclaration(prompt, cursor)
+}
+
+func delegationHasUnexpectedScopeDeclaration(prompt string, from int) bool {
+	for _, rawLine := range strings.Split(prompt[from:], "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if delegationSectionHeaderLine(line) {
 			return false
 		}
+		for _, label := range []string{"Declared read scope", "Declared write scope", "Declared scope"} {
+			if strings.HasPrefix(line, label+": ") {
+				return true
+			}
+		}
 	}
-	return true
+	return false
 }
 
 func delegationPromptFieldEnd(prompt string, from int, label, value string, legacyLimit int, allowLeadingText bool) (int, bool) {
@@ -327,6 +341,15 @@ func delegationHasSectionHeader(prompt string, start, end int) bool {
 	return false
 }
 
+func delegationSectionHeaderLine(line string) bool {
+	for _, label := range []string{"Available tools:", "Authority:", "Evidence handling:", "Accepted dependency evidence ", "Delivery:"} {
+		if strings.HasPrefix(line, label) {
+			return true
+		}
+	}
+	return false
+}
+
 func delegationPromptFieldCandidates(label, value string, legacyLimit int) []string {
 	expected := strings.TrimSpace(value)
 	candidates := []string{expected}
@@ -344,14 +367,27 @@ func delegationPromptFieldCandidates(label, value string, legacyLimit int) []str
 			if len(candidate) <= legacyLimit {
 				continue
 			}
-			clipped := candidate[:legacyLimit]
-			for len(clipped) > 0 && !utf8.ValidString(clipped) {
-				clipped = clipped[:len(clipped)-1]
+			candidates = append(candidates, truncateDelegationField(candidate, legacyLimit))
+			if legacyLimit > len(legacyDelegationTruncationMarker) {
+				markedPrefix := truncateDelegationField(candidate, legacyLimit-len(legacyDelegationTruncationMarker))
+				candidates = append(candidates, markedPrefix+legacyDelegationTruncationMarker)
 			}
-			candidates = append(candidates, clipped)
 		}
 	}
 	return candidates
+}
+
+func truncateDelegationField(value string, limit int) string {
+	if limit < 0 {
+		return ""
+	}
+	if len(value) <= limit {
+		return value
+	}
+	for limit > 0 && !utf8.ValidString(value[:limit]) {
+		limit--
+	}
+	return value[:limit]
 }
 
 func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent string, child Child, node DelegationNode, prompt string) error {

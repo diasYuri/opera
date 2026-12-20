@@ -76,6 +76,30 @@ func TestQueuedIdentityAcceptsLegacyClippedLongAssignmentFields(t *testing.T) {
 	}
 }
 
+func TestQueuedIdentityAcceptsLegacyMarkedClippedAssignmentFields(t *testing.T) {
+	marker := "… [truncated]"
+	legacyMarkedClip := func(value string, limit int) string {
+		return value[:limit-len(marker)] + marker
+	}
+	objective := strings.Repeat("o", 4096)
+	deliverable := strings.Repeat("d", 4096)
+	readScope := []string{"src/" + strings.Repeat("a", 600), "src/" + strings.Repeat("b", 600)}
+	node := DelegationNode{ID: "review", Objective: objective, Deliverable: deliverable, Owner: "child", ReadScope: readScope}
+	prompt := "Objective: " + legacyMarkedClip(objective, 2048) + "\n" +
+		"Acceptance criteria: " + legacyMarkedClip(deliverable, 2048) + "\n" +
+		"Declared read scope: " + legacyMarkedClip(strings.Join(readScope, ", "), 1024) + "\n"
+	child := queuedIdentityFixture(node, "child-review", prompt)
+	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err != nil {
+		t.Fatalf("unchanged assignment with historical truncation markers was rejected: %v", err)
+	}
+	markedObjective := legacyMarkedClip(objective, 2048)
+	alteredPrompt := strings.Replace(prompt, "Objective: "+markedObjective, "Objective: X"+markedObjective[1:], 1)
+	alteredChild := queuedIdentityFixture(node, "child-review", alteredPrompt)
+	if err := validateQueuedDelegationIdentity(alteredChild, "parent", node, alteredChild.ID); err == nil {
+		t.Fatal("queued child accepted an altered prefix before the historical truncation marker")
+	}
+}
+
 func TestQueuedIdentityAcceptsMultilineAssignmentFieldsWithSectionLabels(t *testing.T) {
 	node := DelegationNode{
 		ID: "review", Objective: "Inspect parser\nDelivery: report findings",
@@ -101,6 +125,15 @@ func TestQueuedIdentityRejectsRemovedWriteScopeWithMatchingReadScope(t *testing.
 	child := queuedIdentityFixture(node, "child-review", "Objective: Inspect parser\nAcceptance criteria: Confirm behavior\nDeclared read scope: internal/parser\nDeclared write scope: internal/parser\n")
 	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err == nil {
 		t.Fatal("queued child retained a removed write scope")
+	}
+}
+
+func TestQueuedIdentityRejectsRemovedWriteScopeAfterBlankLine(t *testing.T) {
+	node := DelegationNode{ID: "review", Objective: "Inspect parser", Deliverable: "Confirm behavior", Owner: "child", ReadScope: []string{"internal/parser"}}
+	prompt := "Objective: Inspect parser\nAcceptance criteria: Confirm behavior\nDeclared read scope: internal/parser\n\nDeclared write scope: internal/parser\nAvailable tools: read_file\n"
+	child := queuedIdentityFixture(node, "child-review", prompt)
+	if err := validateQueuedDelegationIdentity(child, "parent", node, child.ID); err == nil {
+		t.Fatal("queued child retained a removed write scope after a blank line")
 	}
 }
 
