@@ -105,7 +105,7 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 				if current.Nodes[i].ID == id {
 					if current.Nodes[i].State != "" && current.Nodes[i].State != "pending" {
 						expectedChildID := childIDForAdmission(parent, delegationAdmissionKey(id, current.Nodes[i].Attempt))
-						if current.Nodes[i].ChildID != expectedChildID || current.Nodes[i].State != "queued" && current.Nodes[i].State != "running" && current.Nodes[i].State != "review" && current.Nodes[i].State != "accepted" {
+						if current.Nodes[i].ChildID != expectedChildID || !committedDelegationState(current.Nodes[i].State) {
 							return ErrDelegationPlanConflict
 						}
 						if current.Nodes[i].State != "queued" {
@@ -607,10 +607,7 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 			node.DeliveryState = deliveryState
 			changed = true
 		}
-		if child.attempt > node.Attempt {
-			node.Attempt = child.attempt
-			changed = true
-		} else if node.Attempt == 0 {
+		if node.Attempt == 0 {
 			node.Attempt = 1
 			changed = true
 		}
@@ -668,7 +665,10 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		}
 		return DelegationPlan{}, errors.New("delegation node does not belong to this parent")
 	}
-	currentAttempt := node.Attempt
+	currentAttempt, err := w.currentDelegationAttempt(ctx, parent, node)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
 	if currentAttempt == 0 && attempt != 0 {
 		currentAttempt = 1
 	}
@@ -727,6 +727,13 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 				continue
 			}
 			if current.Nodes[i].Attempt != node.Attempt || current.Nodes[i].ChildID != node.ChildID || current.Nodes[i].State != node.State {
+				return ErrDelegationPlanConflict
+			}
+			latestAttempt, attemptErr := w.currentDelegationAttempt(ctx, parent, current.Nodes[i])
+			if attemptErr != nil {
+				return attemptErr
+			}
+			if latestAttempt != currentAttempt {
 				return ErrDelegationPlanConflict
 			}
 			if decision == "accept" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -467,21 +468,36 @@ func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.
 	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
 		t.Fatalf("pre-retry pending approval resume result=%+v err=%v", result, err)
 	}
+	writePath := filepath.Join(cfg.Paths.Workspace, "retry-generation.txt")
+	if contents, readErr := os.ReadFile(writePath); readErr != nil || string(contents) != "legacy ok" {
+		t.Fatalf("approved pre-retry write contents=%q err=%v", contents, readErr)
+	}
+	snapshot, err := resumed.Service.Store.Load(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range snapshot.Agent.Transcript {
+		if message.ToolResult != nil && strings.Contains(fmt.Sprint(message.ToolResult.Content), "runtime view changed while tool approval was pending") {
+			t.Fatalf("approved pre-retry write was rejected by a changed runtime view: %#v", message.ToolResult.Content)
+		}
+	}
 	requests := resumeProvider.Requests()
 	if len(requests) == 0 {
 		t.Fatal("resumed provider received no request")
 	}
-	hasTakeover, hasRetry := false, false
+	hasTakeover, hasRetry, hasClose := false, false, false
 	for _, tool := range requests[0].Context.Tools {
 		switch tool.Name {
 		case "subagent_takeover":
 			hasTakeover = true
 		case "subagent_retry":
 			hasRetry = true
+		case "subagent_close":
+			hasClose = true
 		}
 	}
-	if !hasTakeover || hasRetry {
-		t.Fatalf("resumed pre-retry checkpoint tools takeover=%v retry=%v", hasTakeover, hasRetry)
+	if !hasTakeover || hasRetry || hasClose {
+		t.Fatalf("resumed pre-retry checkpoint tools takeover=%v retry=%v close=%v", hasTakeover, hasRetry, hasClose)
 	}
 }
 

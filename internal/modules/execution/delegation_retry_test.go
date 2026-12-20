@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/diasYuri/y/pkg/agent"
 )
@@ -194,6 +195,157 @@ func TestConcurrentRetryKeepsOneCurrentAttemptAndFencesLateReview(t *testing.T) 
 	if _, err := work.ReviewDelegationNode(ctx, "root", "repair", "accept", "stale evidence", 1); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("current attempt %d", 2)) {
 		t.Fatalf("stale review did not identify the current attempt: %v", err)
 	}
+}
+
+func TestConcurrentRetryAcceptsMatchingBlockedApprovalReservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	work, memory, plan := takeoverFixture(t, "rejected", "completed", nil)
+	barrier := &delegationRetryReservationBarrierRecords{
+		delegationMemoryRecords: memory,
+		reserved:                make(chan struct{}),
+		release:                 make(chan struct{}, 1),
+	}
+	work.Store = barrier
+	work.MaxConcurrent = 1
+	correction := "Wait for approval and retain the same admitted child."
+	candidate := plan.Nodes[0]
+	candidate.Attempt = 2
+	candidate.State = "pending"
+	candidate.CorrectionContext = correction
+	candidate.ChildID = ""
+	brief, err := delegationBrief(DelegationPlan{Decision: "delegate", Nodes: []DelegationNode{candidate}}, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := childIDForAdmission("root", delegationAdmissionKey("repair", 2))
+	child := Child{
+		ID: childID, ParentID: "root", Name: candidate.Objective, TaskID: candidate.TaskID, Status: ChildWaitingApproval,
+		DeliveryState: "blocked", attempt: 1,
+		Request: ChildRequest{ParentID: "root", Name: candidate.Objective, Prompt: brief},
+	}
+	if err := memory.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.Service.activeMu.Lock()
+	work.Service.active = map[string]activeOperation{"root": {ctx: ctx}}
+	work.Service.activeMu.Unlock()
+
+	results := make(chan DelegationPlan, 2)
+	errorsFound := make(chan error, 2)
+	go func() {
+		result, retryErr := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, correction)
+		if retryErr != nil {
+			errorsFound <- retryErr
+			return
+		}
+		results <- result
+	}()
+	select {
+	case <-barrier.reserved:
+	case <-ctx.Done():
+		t.Fatalf("first retry did not reach reservation CAS: %v", ctx.Err())
+	}
+	go func() {
+		result, retryErr := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, correction)
+		if retryErr != nil {
+			errorsFound <- retryErr
+			return
+		}
+		results <- result
+	}()
+	var second DelegationPlan
+	select {
+	case second = <-results:
+	case retryErr := <-errorsFound:
+		t.Fatalf("second identical retry failed before releasing first reservation: %v", retryErr)
+	case <-ctx.Done():
+		t.Fatalf("second identical retry did not complete: %v", ctx.Err())
+	}
+	if node, found := delegationNodeByID(second, "repair"); !found || node.State != "blocked_approval" || node.ChildID != childID {
+		t.Fatalf("second retry did not observe the admitted approval-blocked child: %+v", node)
+	}
+	select {
+	case barrier.release <- struct{}{}:
+	default:
+	}
+	var first DelegationPlan
+	select {
+	case first = <-results:
+	case retryErr := <-errorsFound:
+		t.Fatalf("first identical retry conflicted after the matching child was admitted: %v", retryErr)
+	case <-ctx.Done():
+		t.Fatalf("first identical retry did not complete: %v", ctx.Err())
+	}
+	if node, found := delegationNodeByID(first, "repair"); !found || node.State != "blocked_approval" || node.ChildID != childID || node.Attempt != 2 {
+		t.Fatalf("first retry did not return the same admitted attempt: %+v", node)
+	}
+}
+
+func TestRetryReplayKeepsLogicalAttemptAfterChildLeaseReclaim(t *testing.T) {
+	ctx := context.Background()
+	work, store, _ := takeoverFixture(t, "rejected", "completed", nil)
+	work.MaxConcurrent = 0
+	correction := "Continue the correction with the same run identity."
+	first, err := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, correction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := childIDForAdmission("root", delegationAdmissionKey("repair", 2))
+	current := first.Nodes[0]
+	current.State = "running"
+	current.ChildID = childID
+	first.Nodes[0] = current
+	if err := store.Put(ctx, delegationPlanKind, "root", first); err != nil {
+		t.Fatal(err)
+	}
+	child := Child{ID: childID, ParentID: "root", Status: ChildRunning, DeliveryState: "in_progress", attempt: 3}
+	if err := store.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := work.refreshDelegationChildren(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.Nodes[0].Attempt != 2 || refreshed.Nodes[0].ChildID != childID {
+		t.Fatalf("child lease reclaim changed logical assignment identity: %+v", refreshed.Nodes[0])
+	}
+	replayed, err := work.RetryDelegationNode(ctx, "root", "repair", 4, 1, correction)
+	if err != nil || replayed.Nodes[0].Attempt != 2 || replayed.Nodes[0].ChildID != childID {
+		t.Fatalf("original retry did not replay after child lease reclaim: plan=%+v err=%v", replayed, err)
+	}
+}
+
+type delegationRetryReservationBarrierRecords struct {
+	*delegationMemoryRecords
+	mu       sync.Mutex
+	paused   bool
+	reserved chan struct{}
+	release  chan struct{}
+}
+
+func (s *delegationRetryReservationBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	plan, isPlan := value.(DelegationPlan)
+	if bucket == delegationPlanKind && key == "root" && isPlan {
+		node, found := delegationNodeByID(plan, "repair")
+		if found && node.Attempt == 2 && node.State == "queued" {
+			s.mu.Lock()
+			pause := !s.paused
+			if pause {
+				s.paused = true
+			}
+			s.mu.Unlock()
+			if pause {
+				close(s.reserved)
+				select {
+				case <-s.release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+	}
+	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
 }
 
 func TestRetryBlocksUnresolvedAndUncertainEffects(t *testing.T) {

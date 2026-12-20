@@ -140,8 +140,8 @@ func TestSubagentIntegrationRecoveryBoardReviewAndDependentOnce(t *testing.T) {
 			t.Fatalf("delegation node %q was not accepted with evidence: %+v", id, node)
 		}
 	}
-	if a, _ := findDelegationNode(plan, "a"); a.Attempt != 2 {
-		t.Fatalf("A attempt=%d after supervisor recovery, want 2", a.Attempt)
+	if a, _ := findDelegationNode(plan, "a"); a.Attempt != 1 {
+		t.Fatalf("A logical assignment attempt=%d after supervisor recovery, want 1", a.Attempt)
 	}
 	if b, _ := findDelegationNode(plan, "b"); b.Attempt != 1 {
 		t.Fatalf("B attempt=%d, want one execution without retry", b.Attempt)
