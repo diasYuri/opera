@@ -42,6 +42,7 @@ func Schema() []Field {
 		{Key: "limits.output_bytes", Kind: "int", Default: 1048576, Min: 1024, Max: 67108864},
 		{Key: "limits.attachment_bytes", Kind: "int", Default: 10485760, Min: 1024, Max: 104857600},
 		{Key: "limits.process_timeout", Kind: "duration", Default: "2m"},
+		{Key: "limits.stream_idle_timeout", Kind: "duration", Default: "2m"},
 		{Key: "limits.shutdown_timeout", Kind: "duration", Default: "10s"},
 	}
 	return append(fields, searchOptionFields()...)

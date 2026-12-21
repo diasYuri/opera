@@ -163,7 +163,12 @@ only. The `thinking` setting controls the model's reasoning level.
 | `limits.output_bytes` | 1048576 | 1024–67108864; per-tool stdout/stderr/result budget |
 | `limits.attachment_bytes` | 10485760 | 1024–104857600; per-attachment size, also subject to provider limits |
 | `limits.process_timeout` | `2m` | Positive Go duration, at most 24 hours |
+| `limits.stream_idle_timeout` | `2m` | Maximum wait for the next provider event in an agent run. Positive Go duration, at most 24 hours |
 | `limits.shutdown_timeout` | `10s` | Positive Go duration, at most 24 hours; separate cleanup context |
+
+The stream idle limit starts when the provider opens the stream. Each normalized
+event renews the wait for the next event. A silent stream stops with a recoverable
+checkpoint. The provider's request deadline and user cancellation still apply.
 
 In interactive chat, `user_question` waits for your answer until you cancel or the run ends. The process timeout still applies to other tools and to questions without an interactive chat. Resuming an aborted question records the missing answer as a failure. Other uncertain effects still require reconciliation.
 

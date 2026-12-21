@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
+	provideradapter "github.com/diasYuri/opera/internal/adapters/providers"
 	contextdata "github.com/diasYuri/opera/internal/modules/context"
 	"github.com/diasYuri/opera/internal/modules/execution"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
@@ -50,6 +51,10 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 			return err
 		}
 		timeout, err := time.ParseDuration(cfg.String("limits.process_timeout"))
+		if err != nil {
+			return err
+		}
+		idleTimeout, err := time.ParseDuration(cfg.String("limits.stream_idle_timeout"))
 		if err != nil {
 			return err
 		}
@@ -137,7 +142,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 		if opts.Credential != nil && !opts.Management {
 			options = append(options, agent.WithRunnerCredentialResolver(CredentialResolver{Lookup: opts.Credential}))
 		}
-		runner := agent.NewAgentRunner(provider, registry, options...)
+		runner := agent.NewAgentRunner(provideradapter.WithStreamIdleTimeout(providerAdapter, idleTimeout), registry, options...)
 		if err := scope.Track(runner.Close); err != nil {
 			return errors.Join(err, runner.Close(context.WithoutCancel(ctx)))
 		}
