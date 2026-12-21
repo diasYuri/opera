@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"github.com/diasYuri/opera/internal/modules/records"
 )
@@ -45,7 +46,7 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	if s.preClose(metadata.ToolGeneration) {
 		return delegationPreClose
 	}
-	if metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration) {
+	if metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration) {
 		return delegationRestricted
 	}
 	return delegationPlanned
@@ -123,6 +124,37 @@ func (w *Work) SubmitDelegationPlan(ctx context.Context, parent string, proposed
 		return DelegationPlan{}, err
 	}
 	plan.RootID, plan.ParentID = root, parent
+	if w.Service.Store != nil {
+		metadata, err := w.Service.Metadata(ctx, parent)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, fs.ErrNotExist) {
+			return DelegationPlan{}, err
+		}
+		if metadata.WorkContract != "" {
+			completion, err := w.Service.workCompletion(ctx, parent, metadata)
+			if err != nil {
+				return DelegationPlan{}, err
+			}
+			for i := range plan.Nodes {
+				if plan.Nodes[i].Owner == "child" {
+					plan.Nodes[i].DeliveryContractVersion = observedDeliveryVersion
+				}
+				if criterion := workCriterionByID(completion, plan.Nodes[i].TaskID); criterion != nil {
+					if plan.Nodes[i].Optional {
+						return DelegationPlan{}, fmt.Errorf("work criterion %q is required", criterion.ID)
+					}
+					plan.Nodes[i].WorkCriterion = criterion.Objective
+					if plan.Nodes[i].WorkCriterion == "" {
+						plan.Nodes[i].WorkCriterion = criterion.ID
+					}
+				}
+			}
+		}
+		if metadata.WorkContract == auditContractV1 {
+			if err := w.validateAuditPlan(ctx, plan); err != nil {
+				return DelegationPlan{}, err
+			}
+		}
+	}
 	if err := w.validateDelegationTaskIDs(ctx, parent, plan); err != nil {
 		return DelegationPlan{}, err
 	}
@@ -147,8 +179,26 @@ func (w *Work) SubmitDelegationPlan(ctx context.Context, parent string, proposed
 func (w *Work) validateDelegationTaskIDs(ctx context.Context, parent string, plan DelegationPlan) error {
 	required := make(map[string]bool)
 	for _, node := range plan.Nodes {
-		if node.TaskID != "" {
+		if node.TaskID != "" && (node.WorkCriterion == "" || node.TaskID == independentReviewCriterion) {
 			required[node.TaskID] = true
+		}
+	}
+	if required[independentReviewCriterion] && w.Service != nil && w.Service.Store != nil {
+		metadata, err := w.Service.Metadata(ctx, parent)
+		if err != nil {
+			return err
+		}
+		review, err := w.requiresWorkReview(ctx, parent, metadata)
+		if err != nil {
+			return err
+		}
+		if review {
+			for _, node := range plan.Nodes {
+				if node.TaskID == independentReviewCriterion && (node.Owner != "child" || node.Optional || len(node.WriteScope) > 0 || len(node.ReadScope) == 0) {
+					return errors.New("independent review requires a mandatory child assignment with explicit read scope and no write scope")
+				}
+			}
+			delete(required, independentReviewCriterion)
 		}
 	}
 	if len(required) == 0 {
@@ -205,6 +255,7 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 			return DelegationPlan{}, ErrDelegationPlanConflict
 		}
 		candidate := cloneDelegationPlanForEvents(proposed)
+		candidate.RequireCompleteDelivery = current.Revision == 0 || current.RequireCompleteDelivery
 		if current.Revision > 0 {
 			if current.Workspace != candidate.Workspace || current.RootID != candidate.RootID || current.ParentID != candidate.ParentID {
 				return DelegationPlan{}, errors.New("delegation plan identity is immutable")

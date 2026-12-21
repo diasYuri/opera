@@ -140,6 +140,9 @@ func effectPathIdentities(workspace, relative string) []effectPathIdentity {
 }
 
 func isWorkspaceControlTool(name string) bool {
+	if name == auditReadTool {
+		return false
+	}
 	return strings.HasPrefix(name, "subagent_") || strings.HasPrefix(name, "task_") ||
 		strings.HasPrefix(name, "memory.") || strings.HasPrefix(name, "skill_") || name == "user_question"
 }

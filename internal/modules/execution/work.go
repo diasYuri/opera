@@ -155,12 +155,19 @@ func (w *Work) spawnIdempotentWithDeliveryContract(ctx context.Context, parent, 
 	if taskID == "" && len(tasks.Tasks) > 0 {
 		taskID = tasks.Tasks[0].ID
 	}
-	if taskID != "" {
+	if taskID != "" && !(taskID == independentReviewCriterion && deliveryContractVersion == observedDeliveryVersion) {
 		found := false
 		for _, task := range tasks.Tasks {
 			if task.ID == taskID {
 				found = true
 			}
+		}
+		if !found && metadata.WorkContract != "" && deliveryContractVersion == observedDeliveryVersion {
+			completion, err := w.Service.workCompletion(ctx, parent, metadata)
+			if err != nil {
+				return Child{}, err
+			}
+			found = workCriterionByID(completion, taskID) != nil
 		}
 		if !found {
 			return Child{}, errors.New("task does not belong to parent")
@@ -200,6 +207,9 @@ func (w *Work) spawnIdempotentWithDeliveryContract(ctx context.Context, parent, 
 		m.Worker = false
 		m.Origin = ""
 		m.OriginVersion = 0
+		if err := w.setChildWorkContract(ctx, parent, taskID, deliveryContractVersion, metadata, &m); err != nil {
+			return child, err
+		}
 		if err := w.Service.saveMetadata(ctx, child.ID, m); err != nil {
 			return child, err
 		}
@@ -720,7 +730,7 @@ func (w *Work) AgentOption() agent.Option {
 			if err := w.acquire(ctx, request.Options.RunID); err != nil {
 				return nil, err
 			}
-			return nil, nil
+			return nil, w.checkWorkToolProgress(ctx, request.Options.RunID)
 		},
 			BeforeComplete: func(ctx context.Context, _ agent.RunResult) (agent.CompletionDecision, error) {
 				id := a.Snapshot().RunID
@@ -731,6 +741,9 @@ func (w *Work) AgentOption() agent.Option {
 					}
 				} else if err := w.WaitChildren(ctx, id); err != nil {
 					return agent.CompletionAllow, err
+				}
+				if decision, err := w.beforeWorkComplete(ctx, a, id); err != nil || decision == agent.CompletionContinue {
+					return decision, err
 				}
 				snap, err := w.Tasks(ctx, id)
 				if err != nil {
@@ -781,7 +794,7 @@ func (w *Work) Charge(ctx context.Context, id string, tokens int64) error {
 		}
 	}
 	if w.MaxBudget > 0 && used+tokens > w.MaxBudget {
-		return errors.New("shared worker token budget exhausted; increase limits.worker_tokens explicitly")
+		return errWorkerBudget
 	}
 	used += tokens
 	if err := w.Store.Put(ctx, "budgets", root, used); err != nil {
@@ -814,6 +827,10 @@ func (w *Work) acquire(ctx context.Context, id string) error {
 }
 
 func (w *Work) EnsurePlan(ctx context.Context, id, prompt string) error {
+	return w.ensureInitialTask(ctx, id, taskmanager.Task{Name: "Complete the requested coding task", Description: prompt})
+}
+
+func (w *Work) ensureInitialTask(ctx context.Context, id string, task taskmanager.Task) error {
 	w.taskMu.Lock()
 	defer w.taskMu.Unlock()
 	snap, err := w.Tasks(ctx, id)
@@ -824,7 +841,7 @@ func (w *Work) EnsurePlan(ctx context.Context, id, prompt string) error {
 		return nil
 	}
 	manager := taskmanager.New()
-	if _, err := manager.Create(taskmanager.Task{Name: "Complete the requested coding task", Description: prompt}); err != nil {
+	if _, err := manager.Create(task); err != nil {
 		return err
 	}
 	return w.Store.Put(ctx, "tasks", id, manager.Snapshot())

@@ -38,7 +38,7 @@ func IsGitReadTool(name string) bool {
 }
 
 func mutation(name string) bool {
-	if IsGitReadTool(name) {
+	if IsGitReadTool(name) || IsWorkContractTool(name) {
 		return false
 	}
 	switch name {

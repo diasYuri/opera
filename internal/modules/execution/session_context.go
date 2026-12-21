@@ -11,6 +11,7 @@ import (
 
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
+	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/tools"
@@ -235,7 +236,16 @@ func (o contextObservation) measureHydrated(
 
 // PrepareContext uses the same observation for both the live request and the
 // completed checkpoint. Media is resolved after selecting the covered prefix.
-func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamRequest, hydrate func(context.Context, []ai.Message) ([]ai.Message, error)) error {
+func (s *Service) PrepareContext(ctx context.Context, request *providers.StreamRequest, hydrate func(context.Context, []ai.Message) ([]ai.Message, error)) (err error) {
+	defer func() {
+		var limit contextWindowLimit
+		if errors.Is(err, errWorkerBudget) || errors.As(err, &limit) {
+			metadata, metadataErr := s.Metadata(ctx, request.Options.RunID)
+			if metadataErr == nil && metadata.WorkContract != "" {
+				err = fmt.Errorf("%w: %w: %w", errWorkIncomplete, err, agent.ErrRetry)
+			}
+		}
+	}()
 	raw := request.Context.Messages
 	if s.ContextArchive == nil && s.SessionMemory == nil {
 		messages, err := hydrate(ctx, raw)
@@ -846,8 +856,14 @@ func (s *Service) prepareLegacyContext(ctx context.Context, request *providers.S
 	}
 }
 
+type contextWindowLimit summarizer.Window
+
+func (window contextWindowLimit) Error() string {
+	return fmt.Sprintf("estimated input uses %d tokens with %d available in the context window", window.InputTokens, window.InputLimit)
+}
+
 func contextWindowError(window summarizer.Window) error {
-	return fmt.Errorf("estimated input uses %d tokens with %d available in the context window", window.InputTokens, window.InputLimit)
+	return contextWindowLimit(window)
 }
 
 func (s *Service) reserveContext(ctx context.Context, request *providers.StreamRequest, window summarizer.Window) error {

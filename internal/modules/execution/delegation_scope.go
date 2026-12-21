@@ -220,7 +220,7 @@ func isWorkspaceScopeTool(name string) bool {
 		return true
 	}
 	switch name {
-	case "read_file", "write_file", "edit", "patch", "list_directory", "list_files", "search", "search_text", "search_ast", "outline", "find_files",
+	case "read_file", auditReadTool, "write_file", "edit", "patch", "list_directory", "list_files", "search", "search_text", "search_ast", "outline", "find_files",
 		"definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition":
 		return true
 	default:

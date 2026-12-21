@@ -37,20 +37,22 @@ func (mode delegationAccess) planned() bool {
 // is persisted separately from child run records so acceptance remains an
 // explicit scheduling decision owned by the parent.
 type DelegationPlan struct {
-	Workspace       string           `json:"workspace"`
-	RootID          string           `json:"root_id"`
-	ParentID        string           `json:"parent_id"`
-	Revision        uint64           `json:"revision"`
-	Decision        string           `json:"decision"`
-	Reason          string           `json:"reason,omitempty"`
-	Nodes           []DelegationNode `json:"nodes,omitempty"`
-	RejectedHistory []DelegationNode `json:"rejected_history,omitempty"`
-	LifecycleEvents json.RawMessage  `json:"lifecycle_events,omitempty"`
+	Workspace               string           `json:"workspace"`
+	RootID                  string           `json:"root_id"`
+	ParentID                string           `json:"parent_id"`
+	Revision                uint64           `json:"revision"`
+	Decision                string           `json:"decision"`
+	RequireCompleteDelivery bool             `json:"require_complete_delivery,omitempty"`
+	Reason                  string           `json:"reason,omitempty"`
+	Nodes                   []DelegationNode `json:"nodes,omitempty"`
+	RejectedHistory         []DelegationNode `json:"rejected_history,omitempty"`
+	LifecycleEvents         json.RawMessage  `json:"lifecycle_events,omitempty"`
 }
 
 type DelegationNode struct {
 	ID                      string                `json:"id"`
 	TaskID                  string                `json:"task_id,omitempty"`
+	WorkCriterion           string                `json:"work_criterion,omitempty"`
 	Objective               string                `json:"objective"`
 	Deliverable             string                `json:"deliverable"`
 	Owner                   string                `json:"owner"` // "parent" or "child".
@@ -212,6 +214,7 @@ func normalizeDelegationPlan(plan DelegationPlan, workspace string) (DelegationP
 		copyPlan.Nodes[i].ReadScope = normalizeScopes(workspace, plan.Nodes[i].ReadScope)
 		copyPlan.Nodes[i].WriteScope = normalizeScopes(workspace, plan.Nodes[i].WriteScope)
 		copyPlan.Nodes[i].State = "pending"
+		copyPlan.Nodes[i].WorkCriterion = ""
 		copyPlan.Nodes[i].DeliveryState = ""
 		copyPlan.Nodes[i].DeliveryContractVersion = 0
 		if copyPlan.Nodes[i].Owner == "child" {

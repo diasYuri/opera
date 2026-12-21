@@ -11,12 +11,14 @@ import (
 
 func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *testing.T) {
 	tests := []struct {
-		name           string
-		structured     string
-		storedState    string
-		wantDelivery   string
-		wantDiagnostic string
-		acceptable     bool
+		name            string
+		structured      string
+		storedState     string
+		wantDelivery    string
+		wantDiagnostic  string
+		acceptable      bool
+		requireComplete bool
+		optional        bool
 	}{
 		{
 			name:         "zero findings with evidence",
@@ -35,6 +37,20 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			structured:   `{"status":"partial","summary":"One area remains unchecked","findings":["Unicode path not checked"],"evidence":["Ran parser unit tests"]}`,
 			wantDelivery: "partial",
 			acceptable:   true,
+		},
+		{
+			name:            "partial required delivery under the new plan policy",
+			structured:      `{"status":"partial","summary":"One area remains unchecked","findings":[],"evidence":["Read parser.go"]}`,
+			wantDelivery:    "partial",
+			requireComplete: true,
+		},
+		{
+			name:            "partial optional delivery under the new plan policy",
+			structured:      `{"status":"partial","summary":"One area remains unchecked","findings":[],"evidence":["Read parser.go"]}`,
+			wantDelivery:    "partial",
+			requireComplete: true,
+			optional:        true,
+			acceptable:      true,
 		},
 		{
 			name:         "invalid contract",
@@ -85,8 +101,8 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			}
 			plan := DelegationPlan{
 				Workspace: "/workspace", RootID: "root", ParentID: "root", Revision: 1,
-				Decision: "delegate", Reason: "review the structured result",
-				Nodes: []DelegationNode{{ID: "review", Objective: "Inspect parser", Deliverable: "Report findings", Owner: "child", State: "review", DeliveryState: test.storedState, ChildID: child.ID, Attempt: 1}},
+				Decision: "delegate", Reason: "review the structured result", RequireCompleteDelivery: test.requireComplete,
+				Nodes: []DelegationNode{{ID: "review", Objective: "Inspect parser", Deliverable: "Report findings", Owner: "child", State: "review", DeliveryState: test.storedState, ChildID: child.ID, Attempt: 1, Optional: test.optional}},
 			}
 			if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
 				t.Fatal(err)
@@ -126,6 +142,31 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 				}
 			}
 		})
+	}
+}
+
+func TestDelegationPlanRevisionsPreserveRequiredDeliveryPolicy(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	proposed := DelegationPlan{Workspace: "/workspace", RootID: "root", ParentID: "root", Decision: "local", Reason: "Inspect locally"}
+	first, err := work.reviseDelegationPlan(ctx, proposed)
+	if err != nil || !first.RequireCompleteDelivery {
+		t.Fatalf("new plan = %+v, %v", first, err)
+	}
+	revised, err := work.reviseDelegationPlan(ctx, proposed)
+	if err != nil || !revised.RequireCompleteDelivery {
+		t.Fatalf("revised new plan = %+v, %v", revised, err)
+	}
+	proposed.ParentID, proposed.RootID = "legacy", "legacy"
+	legacy := proposed
+	legacy.Revision = 1
+	if err := store.Put(ctx, delegationPlanKind, legacy.ParentID, legacy); err != nil {
+		t.Fatal(err)
+	}
+	revised, err = work.reviseDelegationPlan(ctx, proposed)
+	if err != nil || revised.RequireCompleteDelivery {
+		t.Fatalf("revised legacy plan = %+v, %v", revised, err)
 	}
 }
 

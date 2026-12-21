@@ -26,7 +26,10 @@ func (w *Work) Register(registry *tools.Registry) error {
 	if err := w.RegisterBoard(registry); err != nil {
 		return fmt.Errorf("register subagent board: %w", err)
 	}
-	return nil
+	if err := w.registerWorkCriteria(registry); err != nil {
+		return err
+	}
+	return w.registerAuditTools(registry)
 }
 
 func (w *Work) registerTaskTools(registry *tools.Registry) error {
@@ -52,7 +55,7 @@ func (w *Work) registerTaskTools(registry *tools.Registry) error {
 				if err := json.Unmarshal(req.Arguments, &input); err != nil {
 					return tools.ToolResponse{}, err
 				}
-				if err := w.checkTaskReview(ctx, req.RunID, input.ID); err != nil {
+				if err := w.checkTaskReview(ctx, req.RunID, strings.TrimSpace(input.ID)); err != nil {
 					return tools.ToolResponse{}, err
 				}
 			}
@@ -71,6 +74,15 @@ func (w *Work) registerTaskTools(registry *tools.Registry) error {
 			}
 			_, handler, _ := r.Get(name)
 			result, err := handler.Handle(ctx, req)
+			if err == nil && !result.IsError && name == "task_complete" && manager.AllComplete() {
+				work, workErr := w.workCompletion(ctx, req.RunID)
+				if workErr != nil {
+					return tools.ToolResponse{}, workErr
+				}
+				if remaining, _ := pendingWork(work); len(remaining) != 0 {
+					return tools.ToolResponse{}, fmt.Errorf("required work criteria remain open: %s", strings.Join(remaining, " "))
+				}
+			}
 			if err == nil {
 				err = w.Store.Put(ctx, "tasks", req.RunID, manager.Snapshot())
 			}

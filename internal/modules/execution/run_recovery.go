@@ -51,7 +51,8 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if err != nil {
 			return agent.Snapshot{}, metadata, false, err
 		}
-		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
+		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) &&
+			metadata.ToolGeneration != s.toolGeneration() &&
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
 			!s.preTakeover(metadata.ToolGeneration) &&
@@ -136,6 +137,34 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		return agent.Snapshot{}, Metadata{}, false, err
 	}
 	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, SkillPrompt: request.skillPrompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
+	if s.Work != nil && request.ParentID == "" && !request.Management {
+		metadata.WorkContract = auditContract(request.Prompt)
+		if metadata.WorkContract == "" {
+			metadata.WorkContract = substantialWorkContract(request.Prompt)
+		}
+		if metadata.WorkContract == "" {
+			metadata.WorkContract = investigationContract(request.Prompt)
+		}
+		if writableWorkContract(metadata.WorkContract) && (!mode.Tools.AllowMutations || !profile.Tools.AllowMutations) {
+			metadata.WorkContract = ""
+		}
+		metadata.IndependentReview = metadata.WorkContract == auditContractV1 || writableWorkContract(metadata.WorkContract) && requiresIndependentWorkReview(request.Prompt)
+		metadata.ToolGeneration = s.toolGenerationFor(metadata.WorkContract)
+	}
+	if request.newRun && request.ParentID != "" {
+		admission, err := s.Metadata(ctx, id)
+		if err != nil {
+			return agent.Snapshot{}, Metadata{}, false, err
+		}
+		if admission.ParentID != request.ParentID {
+			return agent.Snapshot{}, Metadata{}, false, errors.New("child execution parent does not match its admission")
+		}
+		metadata.WorkContract = admission.WorkContract
+		metadata.AuditRoot = admission.AuditRoot
+		metadata.InvestigationRoot = admission.InvestigationRoot
+		metadata.WorkReviewMark = admission.WorkReviewMark
+		metadata.ToolGeneration = s.toolGenerationFor(metadata.WorkContract)
+	}
 	if metadata.SessionID == "" {
 		metadata.SessionID = id
 	}

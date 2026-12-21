@@ -100,8 +100,14 @@ type Result struct {
 	Checkpoint       uint64          `json:"checkpoint"`
 	Text             string          `json:"text,omitempty"`
 	Approval         *Approval       `json:"approval,omitempty"`
+	Completion       *WorkCompletion `json:"completion,omitempty"`
 }
 type Metadata struct {
+	WorkContract      string             `json:"work_contract,omitempty"`
+	AuditRoot         string             `json:"audit_root,omitempty"`
+	InvestigationRoot string             `json:"investigation_root,omitempty"`
+	IndependentReview bool               `json:"independent_review,omitempty"`
+	WorkReviewMark    string             `json:"work_review_mark,omitempty"`
 	ResponseFormat    *ai.ResponseFormat `json:"response_format,omitempty"`
 	Management        bool               `json:"management,omitempty"`
 	TaskID            string             `json:"task_id,omitempty"`

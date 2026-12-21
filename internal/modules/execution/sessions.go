@@ -102,6 +102,7 @@ func (s *Service) Sessions(ctx context.Context, offset, limit int) ([]SessionEnt
 }
 
 type Inspection struct {
+	Completion       *WorkCompletion            `json:"completion,omitempty"`
 	Decisions        []policy.AuditEvent        `json:"decisions"`
 	Usage            accounting.Summary         `json:"usage"`
 	ArchivedOutputs  []records.Document         `json:"archived_outputs"`
@@ -157,6 +158,12 @@ func (s *Service) Inspect(ctx context.Context, id string) (Inspection, error) {
 		return out, err
 	}
 	out.Metadata = m
+	if m.WorkContract != "" {
+		out.Completion, err = s.workCompletion(ctx, id, m)
+		if err != nil {
+			return out, err
+		}
+	}
 	decisions, err := s.Records.List(ctx, "decisions")
 	if err != nil {
 		return out, err

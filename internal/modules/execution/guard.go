@@ -358,6 +358,15 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 	if hasProfile && !profile.Tools.AllowTaskManagement && isTaskTool(request.Name) {
 		return tools.ToolResponse{}, fmt.Errorf("task management is disabled in agent profile %s", profile.Name)
 	}
+	if isMutatingTool(request.Name) && g.Work != nil && g.Work.Service != nil && g.Work.Service.Store != nil {
+		if root, err := g.Work.auditOwner(ctx, request.RunID); err == nil && root != "" {
+			return tools.ToolResponse{}, fmt.Errorf("audit executions do not authorize workspace mutations")
+		}
+		if metadata, err := g.Work.Service.Metadata(ctx, request.RunID); err == nil &&
+			(metadata.WorkContract == investigationContractV1 || metadata.InvestigationRoot != "") {
+			return tools.ToolResponse{}, fmt.Errorf("investigation executions do not authorize workspace mutations")
+		}
+	}
 	// Board effects are confined to the authorized tree record, not the
 	// workspace path scopes used to serialize child file effects.
 	if !isBoardTool(request.Name) {
@@ -394,7 +403,35 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 			}
 		}
 	}
-	return next(ctx, request)
+	var metadata Metadata
+	var artifact workArtifacts
+	if g.Work != nil && g.Work.Service != nil && g.Work.Service.Store != nil {
+		switch request.Name {
+		case "write_file", "edit", "patch", "bash", "read_file":
+			metadata, _ = g.Work.Service.Metadata(ctx, request.RunID)
+		}
+	}
+	if request.Name == "bash" && writableWorkContract(metadata.WorkContract) {
+		artifact, err = g.Work.Service.captureWorkArtifacts(ctx, request.RunID)
+		if err != nil {
+			return tools.ToolResponse{}, err
+		}
+	}
+	response, err := next(ctx, request)
+	if err == nil && !response.IsError && metadata.WorkContract != "" {
+		if request.Name == "bash" && writableWorkContract(metadata.WorkContract) {
+			after, artifactErr := g.Work.Service.refreshWorkArtifacts(ctx, request.RunID)
+			if artifactErr != nil {
+				return response, artifactErr
+			}
+			response = workCheckArtifacts(response, artifact, after)
+		} else if request.Name == "read_file" && metadata.WorkContract == investigationContractV1 {
+			response = investigationReadResponse(g.Workspace, request, response)
+		} else if request.Name != "bash" && request.Name != "read_file" {
+			response = g.Work.Service.workEditResponse(ctx, request, response)
+		}
+	}
+	return response, err
 }
 
 func allowsTool(access ToolAccess, tool string) bool {
@@ -408,7 +445,9 @@ func isDelegationTool(name string) bool {
 	return strings.HasPrefix(name, "subagent_") && !isBoardTool(name)
 }
 
-func isTaskTool(name string) bool { return strings.HasPrefix(name, "task_") }
+func isTaskTool(name string) bool {
+	return strings.HasPrefix(name, "task_") && name != auditReadTool && name != auditInventoryTool
+}
 
 func contains(values []string, value string) bool {
 	for _, candidate := range values {

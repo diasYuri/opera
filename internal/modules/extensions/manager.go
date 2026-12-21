@@ -68,6 +68,7 @@ type Manager struct {
 	PreRetryView        func(context.Context, string, string) bool
 	PreCloseView        func(context.Context, string, string) bool
 	PreGitReadView      func(context.Context, string, string) bool
+	WorkContractView    func(context.Context, string, string) bool
 	LegacyContextView   func(context.Context, string, string) bool
 	IsChildRun          func(context.Context, string) bool
 	Host                *extensionhost.Host
@@ -328,7 +329,19 @@ func (m *Manager) Digest() string {
 func (m *Manager) ToolGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.toolGenerationLocked(withoutWorkContractTools(m.Registry.List()))
+}
+
+func (m *Manager) WorkToolGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.toolGenerationLocked(m.Registry.List())
+}
+
+func withoutWorkContractTools(descriptors []tools.ToolDescriptor) []tools.ToolDescriptor {
+	return slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
+		return execution.IsWorkContractTool(tool.Name)
+	})
 }
 
 // PreContextReadGeneration recognizes checkpoints created when session_context_note
@@ -336,37 +349,37 @@ func (m *Manager) ToolGeneration() string {
 func (m *Manager) PreContextReadGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preContextReadLocked(m.Registry.List())
+	return m.preContextReadLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) PreTakeoverGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preTakeoverLocked(m.Registry.List())
+	return m.preTakeoverLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) PreCloseGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preCloseLocked(m.Registry.List())
+	return m.preCloseLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) PreOptionalPlanGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preOptionalPlanLocked(m.Registry.List())
+	return m.preOptionalPlanLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) PreRetryGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preRetryLocked(m.Registry.List())
+	return m.preRetryLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) PreGitReadGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preGitReadLocked(m.Registry.List())
+	return m.preGitReadLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) preGitReadLocked(descriptors []tools.ToolDescriptor) string {
@@ -442,7 +455,7 @@ func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) strin
 func (m *Manager) PreDelegationGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.preDelegationLocked(m.Registry.List())
+	return m.preDelegationLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) preDelegationLocked(descriptors []tools.ToolDescriptor) string {
@@ -469,14 +482,14 @@ func (m *Manager) preDelegationLocked(descriptors []tools.ToolDescriptor) string
 func (m *Manager) LegacyToolGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.legacyToolGenerationLocked(m.Registry.List())
+	return m.legacyToolGenerationLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 // WithoutContextGeneration covers installations that omit only the session context pack.
 func (m *Manager) WithoutContextGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.withoutContextLocked(m.Registry.List())
+	return m.withoutContextLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
 func (m *Manager) withoutContextLocked(descriptors []tools.ToolDescriptor) string {
@@ -660,6 +673,15 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	runtimeTools := view.Tools()
 	descriptors := runtimeTools.List()
 
+	m.mu.Lock()
+	fullGeneration := m.toolGenerationLocked(descriptors)
+	workView := m.WorkContractView
+	m.mu.Unlock()
+	baseDescriptors := withoutWorkContractTools(descriptors)
+	if len(baseDescriptors) != len(descriptors) && (identity.RunID == "" || workView == nil || !workView(ctx, identity.RunID, fullGeneration)) {
+		descriptors = baseDescriptors
+		runtimeTools = historicalRuntimeTools{ToolRegistry: runtimeTools, descriptors: descriptors}
+	}
 	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
 	preGitRead := m.preGitReadLocked(descriptors)

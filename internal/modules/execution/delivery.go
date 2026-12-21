@@ -2,10 +2,58 @@ package execution
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/diasYuri/y/pkg/agent"
 )
+
+const observedDeliveryVersion = 2
+
+func (w *Work) checkObservedDelivery(ctx context.Context, runID string, node DelegationNode) error {
+	child, err := w.child(ctx, runID)
+	if err != nil {
+		return err
+	}
+	delivery, diagnostic := validateStructuredDelivery(child.Outcome)
+	if diagnostic != "" {
+		return fmt.Errorf("assignment %q has no valid delivery: %s", node.ID, diagnostic)
+	}
+	operations, err := w.Service.Store.Operations(ctx, runID)
+	if err != nil {
+		return err
+	}
+	observations := workObservations(runID, operations)
+	counts := operationCallCounts(operations)
+	var edited bool
+	for _, id := range delivery.Evidence {
+		index := slices.IndexFunc(observations, func(o WorkObservation) bool { return id != "" && (o.Operation == id || o.ToolCall == id) })
+		if index < 0 {
+			return fmt.Errorf("assignment %q referenced an operation without successful evidence in the current attempt; reject and request a correction", node.ID)
+		}
+		if IsWorkspaceMutation(observations[index].Tool) {
+			current := slices.ContainsFunc(operations, func(op agent.OperationRecord) bool {
+				return op.RunID == runID && workRefMatches(op, counts, id) && w.Service.isCurrentWorkEdit(ctx, op)
+			})
+			if !current {
+				return fmt.Errorf("assignment %q cited an edit whose artifact version is no longer current", node.ID)
+			}
+			edited = true
+		}
+	}
+	if len(node.WriteScope) > 0 && !edited {
+		return fmt.Errorf("assignment %q did not cite an observed edit from the current attempt", node.ID)
+	}
+	metadata, err := w.Service.Metadata(ctx, runID)
+	if err != nil {
+		return err
+	}
+	return w.checkAuditDelivery(ctx, metadata.AuditRoot, node, operations)
+}
 
 type structuredDelivery struct {
 	Status   string   `json:"status"`

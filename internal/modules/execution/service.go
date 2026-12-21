@@ -24,10 +24,13 @@ const HarnessVersion = "opera-f1-y1.3.1"
 const UnlimitedMaxTurns = math.MaxInt32
 
 type Service struct {
+	AuditInventory                   func(context.Context, string) ([]AuditFile, error)
+	AuditRead                        func(context.Context, string, string, int64, int) (AuditChunk, error)
 	ReadApprovalFile                 ApprovalFileReader
 	ResponseFormat                   *ai.ResponseFormat
 	controlMu                        sync.Mutex
 	ToolGenerationSource             func() string
+	WorkToolGenerationSource         func() string
 	LegacyToolGenerationSource       func() string
 	WithoutContextGenerationSource   func() string
 	PreDelegationGenerationSource    func() string
@@ -265,11 +268,11 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
 			isPreRead := s.preContextRead(metadata.ToolGeneration)
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !s.preGitRead(metadata.ToolGeneration) && !isPreRead)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !s.preGitRead(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
 			s.Guard.SetLegacyContextRead(id, isPreRead)
 			defer s.Guard.SetLegacyContextRead(id, false)
-			s.Guard.SetLegacyGitRead(id, metadata.ToolGeneration != "" && s.toolGeneration() != "" && metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration))
+			s.Guard.SetLegacyGitRead(id, metadata.ToolGeneration != "" && s.toolGeneration() != "" && metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.withoutContext(metadata.ToolGeneration))
 			defer s.Guard.SetLegacyGitRead(id, false)
 		}
 		s.Guard.SetProfile(id, profile)
@@ -336,11 +339,29 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 	if request.InteractiveQuestions {
 		ctx = context.WithValue(ctx, questionRunKey{}, id)
 	}
+	if metadata.WorkContract != "" {
+		if metadata.ParentID == "" && request.ID != "" && !request.newRun && state.Version > 0 && request.Prompt != "" && request.Prompt != metadata.InitialPrompt {
+			if err := s.Work.recordWorkInstruction(ctx, id, state.Version, request.Prompt); err != nil {
+				return Result{ID: id, ExitCode: 1}, executionInfrastructureError("record resumed work instruction", err)
+			}
+		}
+		ctx = withWorkProgressFloor(ctx, ops)
+	}
 	response, runErr := strategy.Run(ctx, s.Runner, run)
 	return s.finalizeRun(ctx, result, metadata, state.Version, response, runErr, observation, streamError)
 }
 
 func (s *Service) buildRunRequest(ctx context.Context, id string, request Request, metadata Metadata, state agent.Snapshot, initial bool, mode RuntimeMode, profile AgentProfile, paths []string, delegationMode delegationAccess, resolution *policy.ApprovalResolution) (agent.RunRequest, int, error) {
+	if metadata.WorkContract == investigationContractV1 && s.Work != nil && mode.Tools.AllowTaskManagement && profile.Tools.AllowTaskManagement {
+		if err := s.Work.ensureInvestigationTask(ctx, id, metadata.InitialPrompt); err != nil {
+			return agent.RunRequest{}, 1, err
+		}
+	}
+	if metadata.WorkContract == auditContractV1 {
+		if err := s.refreshAudit(ctx, id); err != nil {
+			return agent.RunRequest{}, 1, err
+		}
+	}
 	if metadata.Worker && s.Work != nil {
 		if err := s.Work.EnsurePlan(ctx, id, metadata.InitialPrompt); err != nil {
 			return agent.RunRequest{}, 1, err
@@ -366,6 +387,20 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		DelegationMode: delegationMode,
 		Worker:         metadata.Worker && s.Work != nil, Child: metadata.ParentID != "", Task: request.Prompt,
 	})
+	if metadata.WorkContract == correctionContractV1 {
+		builtPrompt.SystemPrompt += "\n\n" + correctionContractGuidance
+	} else if metadata.WorkContract == implementationContractV1 {
+		builtPrompt.SystemPrompt += "\n\nThis run requires verified implementation. Use task_criteria to inspect the obligations, implement them using authorized workspace editing tools, and run the relevant integration check directly after the final edit."
+	} else if metadata.WorkContract == diagnosisContractV1 {
+		builtPrompt.SystemPrompt += "\n\nThis run requires a verified diagnosis. Observe the reported behavior and trace the relevant implementation to explain its cause. State any competing explanation the observed evidence does not resolve."
+	} else if metadata.WorkContract == investigationContractV1 {
+		builtPrompt.SystemPrompt += "\n\n" + investigationGuidance
+	} else if metadata.WorkContract == auditContractV1 {
+		builtPrompt.SystemPrompt += "\n\nThis run requires coverage of the Git inventory. List it with task_audit_inventory, partition independent files with explicit disjoint scopes, and read each assigned file through task_audit_read until every byte is covered. Declare locally observed findings with task_audit_findings and their source operation IDs. List any remaining gaps instead of declaring that a sample covers the repository."
+	}
+	if metadata.IndependentReview {
+		builtPrompt.SystemPrompt += "\n\nIndependent review is mandatory. Assign a read-only child with task_id independent_review to review the current integrated result. Solve its objections and obtain a new verified delivery when the integrated result changes."
+	}
 	if s.SessionMemory != nil {
 		owner, err := s.contextOwner(ctx, metadata)
 		if err != nil {
@@ -488,6 +523,9 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 		result.ExitCode = 4
 	} else if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 		result.ExitCode = 130
+	} else if errors.Is(runErr, errWorkIncomplete) {
+		result.State = "recoverable"
+		result.ExitCode = 1
 	} else if runErr != nil {
 		result.ExitCode = 1
 	} else {
@@ -495,6 +533,13 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 	}
 	cleanupCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
+	if metadata.WorkContract != "" {
+		completion, err := s.workCompletion(cleanupCtx, id, metadata)
+		if err != nil {
+			return Result{ID: id, ExitCode: 1}, executionInfrastructureError("inspect work completion", err)
+		}
+		result.Completion = completion
+	}
 	if err := s.saveMetadata(cleanupCtx, id, metadata); err != nil {
 		return Result{ID: id, ExitCode: 1}, executionInfrastructureError("persist final execution metadata", err)
 	}
@@ -550,6 +595,13 @@ func (s *Service) currentContextPaths() []string {
 		return s.ContextPathSource.Current()
 	}
 	return append([]string(nil), s.ContextPaths...)
+}
+
+func (s *Service) toolGenerationFor(contract string) string {
+	if contract != "" && s.WorkToolGenerationSource != nil {
+		return s.WorkToolGenerationSource()
+	}
+	return s.toolGeneration()
 }
 
 func (s *Service) toolGeneration() string {

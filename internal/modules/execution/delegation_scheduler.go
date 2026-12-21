@@ -420,6 +420,11 @@ func (w *Work) prepareQueuedDelegationMetadata(ctx context.Context, parent strin
 		return err
 	}
 	metadata.ParentID = parent
+	if errors.Is(err, os.ErrNotExist) {
+		if err := w.setChildWorkContract(ctx, parent, node.TaskID, node.DeliveryContractVersion, parentMetadata, &metadata); err != nil {
+			return err
+		}
+	}
 	metadata.TaskID = node.TaskID
 	metadata.InitialPrompt = prompt
 	metadata.SkillPrompt = delegationSkillPrompt(node)
@@ -441,6 +446,11 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 	}
 	if err := appendDelegationBriefSection(&brief, "Acceptance criteria", node.Deliverable); err != nil {
 		return "", err
+	}
+	if node.WorkCriterion != "" {
+		if err := appendDelegationBriefSection(&brief, "Required work criterion "+node.TaskID, node.WorkCriterion); err != nil {
+			return "", err
+		}
 	}
 	if node.CorrectionContext != "" {
 		if err := appendDelegationBriefSection(&brief, "Requested correction", node.CorrectionContext); err != nil {
@@ -496,6 +506,16 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 	}
 	if err := appendDelegationBriefSection(&brief, "Structured delivery contract", `Return one JSON object using only status ("ready_for_review", "partial", or "blocked"), summary (a non-empty string), findings (an array of strings), and evidence (an array of strings). Use [] for no findings. For ready_for_review or partial, include at least one evidence string. Put paths, checks, and blockers in summary or evidence. Example: {"status":"blocked","summary":"Could not read the requested diff.","findings":[],"evidence":["The diff tool reported an access restriction."]}`); err != nil {
 		return "", err
+	}
+	if node.DeliveryContractVersion == observedDeliveryVersion {
+		if err := appendDelegationBriefSection(&brief, "Observed evidence", "For a ready_for_review delivery, call task_criteria with action list and place the observed operation IDs from this attempt in evidence. Put prose and limitations in summary or findings. In an audit assignment, read the entire assigned partition using task_audit_inventory and task_audit_read. Prefix high-severity findings with [P0] or [P1]. A missing required observation means partial or blocked."); err != nil {
+			return "", err
+		}
+	}
+	if node.TaskID == independentReviewCriterion {
+		if err := appendDelegationBriefSection(&brief, "Independent review", "Verify the current integrated result, including serious findings, applicable decisions, and evidence. In an audit, list the findings with task_audit_findings and classify each high-severity finding using an observed source or contract read. Return blocked or partial with the concrete objection if changes are still required. A ready_for_review delivery affirms that the integrated result meets the review criteria."); err != nil {
+			return "", err
+		}
 	}
 	if brief.Len() > maxDelegationBriefBytes {
 		return "", fmt.Errorf("delegation brief exceeds %d bytes", maxDelegationBriefBytes)
@@ -707,8 +727,47 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	if decision == "accept" && node.Owner == "child" && !deliveryReviewable(deliveryState) {
 		return DelegationPlan{}, fmt.Errorf("delivery type %q cannot be accepted; reject or replan the assignment", deliveryState)
 	}
+	if decision == "accept" && plan.RequireCompleteDelivery && !node.Optional && deliveryState == "partial" {
+		return DelegationPlan{}, fmt.Errorf("required assignment %q has a partial delivery; reject it and resolve the remaining work before acceptance", node.ID)
+	}
+	if decision == "accept" && node.Owner == "child" && node.DeliveryContractVersion == observedDeliveryVersion && deliveryState == "ready_for_review" {
+		parentMetadata, err := w.Service.Metadata(ctx, parent)
+		if err != nil {
+			return DelegationPlan{}, err
+		}
+		if parentMetadata.WorkContract == auditContractV1 {
+			if err := w.Service.refreshAudit(ctx, parent); err != nil {
+				return DelegationPlan{}, err
+			}
+		}
+		if err := w.checkObservedDelivery(ctx, node.ChildID, node); err != nil {
+			return DelegationPlan{}, err
+		}
+		if node.TaskID == independentReviewCriterion {
+			if err := w.checkReviewVersion(ctx, parent, node.ChildID, parentMetadata); err != nil {
+				return DelegationPlan{}, err
+			}
+		}
+	}
 	if node.Owner == "parent" && node.State != "running" {
 		return DelegationPlan{}, errors.New("parent-owned node is not awaiting acceptance")
+	}
+	if decision == "accept" && node.Owner == "parent" && w.Service != nil && w.Service.Store != nil {
+		completion, err := w.workCompletion(ctx, parent)
+		if err != nil {
+			return DelegationPlan{}, err
+		}
+		if completion != nil && completion.Contract == auditContractV1 {
+			ops, err := w.Service.Store.Operations(ctx, parent)
+			if err != nil {
+				return DelegationPlan{}, err
+			}
+			if err := w.checkAuditDelivery(ctx, parent, node, ops); err != nil {
+				return DelegationPlan{}, err
+			}
+		} else if criterion := workCriterionByID(completion, node.TaskID); criterion != nil && criterion.Remaining != "" {
+			return DelegationPlan{}, fmt.Errorf("work criterion %q remains open: %s", criterion.ID, criterion.Remaining)
+		}
 	}
 	if decision == "reject" && node.Owner == "child" && node.State != "review" && node.State != "blocked" {
 		return DelegationPlan{}, errors.New("child assignment must settle before it can be rejected")
@@ -961,7 +1020,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		}
 	}
 	var needsReview, pending bool
-	var rejected, failed, blockedRequired, blockedOptional, parentWork []string
+	var rejected, failed, blockedRequired, blockedOptional, parentWork, partialRequired []string
 	allAccepted := true
 	for _, node := range plan.Nodes {
 		switch node.State {
@@ -969,6 +1028,9 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		case "review":
 			needsReview = true
 			allAccepted = false
+			if plan.RequireCompleteDelivery && !node.Optional && node.DeliveryState == "partial" {
+				partialRequired = append(partialRequired, node.ID)
+			}
 		case "queued", "running":
 			if node.Owner == "parent" {
 				parentWork = append(parentWork, fmt.Sprintf("%q (attempt %d)", node.ID, delegationAttempt(node.Attempt)))
@@ -1028,6 +1090,9 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	}
 	blockedHint := ""
 	var blockedGuidance []string
+	if len(partialRequired) > 0 {
+		blockedGuidance = append(blockedGuidance, fmt.Sprintf("Required assignments %s returned partial deliveries. Reject them with the remaining scope and resolve it before completion.", strings.Join(partialRequired, ", ")))
+	}
 	if len(blockedRequired) > 0 {
 		blockedGuidance = append(blockedGuidance, fmt.Sprintf("Required assignments %s are blocked because a prerequisite was abandoned. Revise the plan to resolve them.", strings.Join(blockedRequired, ", ")))
 	}
@@ -1063,7 +1128,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("rejected assignments %s still require supervision and recovery", strings.Join(rejected, ", "))
+				return agent.CompletionAllow, w.pendingDelegatedWork(ctx, runID, fmt.Sprintf("rejected assignments %s still require supervision and recovery", strings.Join(rejected, ", ")))
 			}
 		}
 	}
@@ -1088,7 +1153,7 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		snapshot := a.Snapshot()
 		for _, m := range append(snapshot.Transcript, snapshot.PendingSteering...) {
 			if m.Role == ai.RoleUser && len(m.Content) == 1 && m.Content[0].Text == text {
-				return agent.CompletionAllow, fmt.Errorf("failed child assignments %s still require supervision and recovery", strings.Join(failed, ", "))
+				return agent.CompletionAllow, w.pendingDelegatedWork(ctx, runID, fmt.Sprintf("failed child assignments %s still require supervision and recovery", strings.Join(failed, ", ")))
 			}
 		}
 	}
@@ -1103,14 +1168,20 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 		} else {
 			text = parentGuidance
 		}
-		if !w.hasActiveDelegationProgress(ctx, runID) {
-			diagnostic, err := w.recordDelegationNoProgress(ctx, runID, delegationCompletionKind, delegationCompletionKind, delegationCompletionThreshold, "continue_parent_work", delegationCompletionMark(plan))
-			if err != nil {
-				return agent.CompletionAllow, childSupervisionError("record delegation completion progress", err)
-			}
-			if diagnostic != nil {
-				return agent.CompletionAllow, fmt.Errorf("%w: parent-owned assignments %s still require verified work after %d completion attempts; resume to continue them: %w", errDelegationCompletionStalled, work, diagnostic.Count, agent.ErrRetry)
-			}
+	}
+	if (len(parentWork) > 0 || len(partialRequired) > 0) && !w.hasActiveDelegationProgress(ctx, runID) {
+		action := "continue_parent_work"
+		remaining := "parent-owned assignments " + strings.Join(parentWork, ", ")
+		if len(parentWork) == 0 {
+			action = "reject_or_replan"
+			remaining = "required partial deliveries " + strings.Join(partialRequired, ", ")
+		}
+		diagnostic, err := w.recordDelegationNoProgress(ctx, runID, delegationCompletionKind, delegationCompletionKind, delegationCompletionThreshold, action, delegationCompletionMark(plan))
+		if err != nil {
+			return agent.CompletionAllow, childSupervisionError("record delegation completion progress", err)
+		}
+		if diagnostic != nil {
+			return agent.CompletionAllow, fmt.Errorf("%w: %s still require verified work after %d completion attempts; resume to continue them: %w", errDelegationCompletionStalled, remaining, diagnostic.Count, agent.ErrRetry)
 		}
 	}
 	a.Steer(summarizer.TagMessageDetails(

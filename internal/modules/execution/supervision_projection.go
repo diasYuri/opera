@@ -103,6 +103,9 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 				usedChildren[child.ID] = true
 			}
 			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
+			if plan.RequireCompleteDelivery && !node.Optional && assignment.DeliveryState == "partial" && assignment.NextAction == "inspect_evidence_and_review" {
+				assignment.NextAction = "reject_or_replan"
+			}
 			if takeoverAssignmentEligible(node) {
 				readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, child, hasChild)
 				if readinessErr != nil {

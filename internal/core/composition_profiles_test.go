@@ -73,7 +73,17 @@ func TestDefaultCompositionContracts(t *testing.T) {
 			if got := r.Extensions.PreContextReadGeneration(); got != "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a" {
 				t.Errorf("pre-context-read tool generation = %s", got)
 			}
-			currentTools := r.Extensions.Registry.List()
+			view, err := r.Extensions.AcquireRuntimeView(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			currentTools := view.Tools().List()
+			if err := view.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if slices.ContainsFunc(currentTools, func(tool tools.ToolDescriptor) bool { return execution.IsWorkContractTool(tool.Name) }) {
+				t.Fatal("ordinary runtime view exposes work contract tools")
+			}
 			for _, historical := range []struct {
 				name           string
 				removed        map[string]bool
