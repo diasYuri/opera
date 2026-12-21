@@ -103,40 +103,12 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 				usedChildren[child.ID] = true
 			}
 			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
-			if assignment.NextAction == "takeover_preferred_or_change_retry_strategy" {
+			if takeoverAssignmentEligible(node) {
 				readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, child, hasChild)
 				if readinessErr != nil {
 					return view, fmt.Errorf("check takeover eligibility for delegation node %q: %w", node.ID, readinessErr)
 				}
-				switch readiness {
-				case takeoverChildIneligible:
-					assignment.Reason = "takeover_unavailable"
-					assignment.NextAction = "review_or_replan"
-				case takeoverChildMissing:
-					assignment.Reason = "child_record_missing"
-					assignment.NextAction = "review_or_replan"
-				case takeoverChildActive:
-					switch child.Status {
-					case ChildQueued:
-						assignment.Reason = "child_queued"
-						assignment.NextAction = "wait_for_child_start"
-					case ChildRunning:
-						assignment.Reason = "child_running"
-						assignment.NextAction = "monitor_child"
-					case ChildWaitingApproval:
-						assignment.Reason = "approval_required"
-						assignment.NextAction = "resolve_child_approval"
-					case ChildInterrupted:
-						assignment.Reason = "execution_interrupted"
-						assignment.NextAction = "resume_parent_explicitly"
-					default:
-						assignment.Reason = "child_not_settled"
-						assignment.NextAction = "review_or_replan"
-					}
-				case takeoverChildEffectUncertain:
-					assignment.Reason = "uncertain_effect"
-					assignment.NextAction = "reconcile_uncertain_effect"
-				}
+				applyTakeoverReadiness(&assignment, child, readiness)
 			}
 			activeAssignments = append(activeAssignments, assignment)
 			byNode[node.ID] = assignment
@@ -179,6 +151,38 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 		view.NoProgress.AvailableActions = preferredNoProgressActions(noProgressActionsForAssignments(view.Assignments), view.NoProgress.NextAction)
 	}
 	return view, nil
+}
+
+func applyTakeoverReadiness(assignment *SupervisionAssignment, child Child, readiness takeoverChildReadiness) {
+	switch readiness {
+	case takeoverChildIneligible:
+		assignment.Reason = "takeover_unavailable"
+		assignment.NextAction = "review_or_replan"
+	case takeoverChildMissing:
+		assignment.Reason = "child_record_missing"
+		assignment.NextAction = "review_or_replan"
+	case takeoverChildActive:
+		switch child.Status {
+		case ChildQueued:
+			assignment.Reason = "child_queued"
+			assignment.NextAction = "wait_for_child_start"
+		case ChildRunning:
+			assignment.Reason = "child_running"
+			assignment.NextAction = "monitor_child"
+		case ChildWaitingApproval:
+			assignment.Reason = "approval_required"
+			assignment.NextAction = "resolve_child_approval"
+		case ChildInterrupted:
+			assignment.Reason = "execution_interrupted"
+			assignment.NextAction = "resume_parent_explicitly"
+		default:
+			assignment.Reason = "child_not_settled"
+			assignment.NextAction = "review_or_replan"
+		}
+	case takeoverChildEffectUncertain:
+		assignment.Reason = "uncertain_effect"
+		assignment.NextAction = "reconcile_uncertain_effect"
+	}
 }
 
 func safePlanDecision(decision string) string {
@@ -323,9 +327,13 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 	if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
 		assignment.Reason = "repeated_invalid_delivery"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
-	} else if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+	} else if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && rejectedDeliveryCount(node) >= 2 {
 		assignment.Reason = "repeated_rejection"
 		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
+	}
+	if takeoverEligible && node.State == "blocked" && assignment.NextAction == "review_or_replan" {
+		assignment.Reason = "takeover_available"
+		assignment.NextAction = "takeover_or_replan"
 	}
 	if node.Owner == "parent" && state == "running" {
 		assignment.Reason = "parent_work_active"

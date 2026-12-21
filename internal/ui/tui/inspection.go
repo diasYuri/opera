@@ -273,6 +273,8 @@ func compactSupervisionAction(action string) string {
 		return "inspect history/current"
 	case "request_correction_retry_or_takeover":
 		return "retry or take over"
+	case "takeover_or_replan":
+		return "take over/replan"
 	case "takeover_preferred_or_change_retry_strategy":
 		return "take over preferred"
 	case "inspect_current_supervision_and_change_strategy":

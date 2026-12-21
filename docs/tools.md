@@ -94,15 +94,17 @@ Read-only inspections such as `subagent_list` do not advance the progress mark.
 Equivalent scope paths such as `internal`, `./internal` and `internal/` share a
 normalized plan signature. Replaying an archived rejection counts as an
 idempotent review of that attempt, and stale-review errors are tracked per node.
-After two invalid deliveries for one assignment, the assignment projection
-prefers `subagent_takeover` only while that assignment is child-owned and
-blocked or rejected, any recorded child exists and has settled, and it has no
-pending durable operation or in-doubt effect. A parent-owned rejection must be
+For a blocked child-owned assignment whose child has settled and has no pending
+durable operation or in-doubt effect, the projection reports
+`takeover_or_replan`. After two invalid deliveries or two rejected deliveries,
+it reports `takeover_preferred_or_change_retry_strategy` under the same
+eligibility conditions. Rejected assignments ready for correction report
+`request_correction_retry_or_takeover`. A parent-owned rejection must be
 replanned with a fresh assignment ID because takeover accepts only child-owned
-assignments. Completion guidance uses the same ownership, settlement and effect
-checks before recommending takeover. A running child remains available to
-monitor, a missing child record remains available to inspect or replan, and
-pending effects keep their reconciliation action. Replanning while a child is
+assignments. Completion guidance uses these projected actions and the same
+readiness decision. A running child remains available to monitor, a missing
+child record remains available to inspect or replan, and pending effects keep
+their reconciliation action. Replanning while a child is
 queued, running or waiting for approval does not trigger the equivalent-plan
 threshold. Verified completed parent work or an observable assignment/checkpoint
 change resets the equivalent-plan count; failed parent operations do not. Stale
