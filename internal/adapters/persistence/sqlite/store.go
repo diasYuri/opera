@@ -25,6 +25,7 @@ type Store struct {
 	path      string
 	readOnly  bool
 	empty     bool
+	tempDir   string
 }
 type Document = records.Document
 
@@ -119,10 +120,17 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 	return tx.Commit()
 }
 func (s *Store) Close() error {
-	if s.db == nil {
-		return nil
+	var closeErr error
+	if s.db != nil {
+		closeErr = s.db.Close()
 	}
-	return s.db.Close()
+	if s.tempDir != "" {
+		if err := os.RemoveAll(s.tempDir); closeErr == nil {
+			closeErr = err
+		}
+		s.tempDir = ""
+	}
+	return closeErr
 }
 
 // TryChildProcessLock supplies execution with an OS lock tied to the durable
@@ -194,4 +202,51 @@ func (s *Store) CAS(ctx context.Context, bucket, key string, version uint64, val
 		return records.ErrConflict
 	}
 	return err
+}
+
+func (s *Store) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	if len(writes) == 0 {
+		return nil
+	}
+	type encodedWrite struct {
+		bucket  string
+		key     string
+		version uint64
+		raw     []byte
+	}
+	encoded := make([]encodedWrite, 0, len(writes))
+	for _, write := range writes {
+		raw, err := json.Marshal(write.Value)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, encodedWrite{bucket: write.Bucket, key: write.Key, version: write.Version, raw: raw})
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, write := range encoded {
+		var res sql.Result
+		if write.version == 0 {
+			res, err = tx.ExecContext(ctx, "INSERT INTO opera_documents(workspace,bucket,key,data,version) VALUES(?,?,?,?,1) ON CONFLICT(workspace,bucket,key) DO NOTHING", s.Workspace, write.bucket, write.key, write.raw)
+		} else {
+			res, err = tx.ExecContext(ctx, "UPDATE opera_documents SET data=?,version=version+1 WHERE workspace=? AND bucket=? AND key=? AND version=?", write.raw, s.Workspace, write.bucket, write.key, write.version)
+		}
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return records.ErrConflict
+		}
+	}
+	return tx.Commit()
 }

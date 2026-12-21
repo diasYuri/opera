@@ -90,12 +90,9 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 		plan.Revision++
 		events := appendDelegationPlanDelta(before, &plan)
 		plan.LifecycleEvents = nil
-		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
+		if err := commitDelegationPlanWithEvents(ctx, w, store, doc.Version, before, plan, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
-			return DelegationPlan{}, err
-		}
-		if err := persistPlanDelegationEvents(ctx, w, before, plan, events); err != nil {
 			return DelegationPlan{}, err
 		}
 		return plan, nil

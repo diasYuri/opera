@@ -355,7 +355,7 @@ type delegationReviewBarrierRecords struct {
 	release chan struct{}
 }
 
-func (s *delegationReviewBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+func (s *delegationReviewBarrierRecords) waitBarrier(ctx context.Context, bucket, key string) error {
 	if bucket == delegationPlanKind && key == "root" {
 		s.mu.Lock()
 		s.arrived++
@@ -370,7 +370,23 @@ func (s *delegationReviewBarrierRecords) CAS(ctx context.Context, bucket, key st
 			return ctx.Err()
 		}
 	}
+	return nil
+}
+
+func (s *delegationReviewBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if err := s.waitBarrier(ctx, bucket, key); err != nil {
+		return err
+	}
 	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
+}
+
+func (s *delegationReviewBarrierRecords) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	for _, write := range writes {
+		if err := s.waitBarrier(ctx, write.Bucket, write.Key); err != nil {
+			return err
+		}
+	}
+	return s.delegationMemoryRecords.CASBatch(ctx, writes)
 }
 
 func TestAdHocSpawnRejectsIdempotencyKeyPayloadReuse(t *testing.T) {
@@ -455,6 +471,37 @@ func (s *delegationMemoryRecords) CAS(_ context.Context, bucket, key string, ver
 		return records.ErrConflict
 	}
 	s.docs[storageKey] = records.Document{Key: key, Version: version + 1, Data: raw}
+	return nil
+}
+
+func (s *delegationMemoryRecords) CASBatch(_ context.Context, writes []records.CASWrite) error {
+	type encodedWrite struct {
+		bucket  string
+		key     string
+		version uint64
+		raw     []byte
+	}
+	encoded := make([]encodedWrite, 0, len(writes))
+	for _, write := range writes {
+		raw, err := json.Marshal(write.Value)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, encodedWrite{bucket: write.Bucket, key: write.Key, version: write.Version, raw: raw})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, write := range encoded {
+		storageKey := write.bucket + "\x00" + write.key
+		current, exists := s.docs[storageKey]
+		if !exists && write.version != 0 || exists && current.Version != write.version {
+			return records.ErrConflict
+		}
+	}
+	for _, write := range encoded {
+		storageKey := write.bucket + "\x00" + write.key
+		s.docs[storageKey] = records.Document{Key: write.key, Version: write.version + 1, Data: write.raw}
+	}
 	return nil
 }
 

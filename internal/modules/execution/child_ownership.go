@@ -21,6 +21,11 @@ type versionedRecords interface {
 	CAS(context.Context, string, string, uint64, any) error
 }
 
+type batchVersionedRecords interface {
+	versionedRecords
+	CASBatch(context.Context, []records.CASWrite) error
+}
+
 func (w *Work) casChild(ctx context.Context, child Child, version uint64) error {
 	store, ok := w.Store.(versionedRecords)
 	if !ok {

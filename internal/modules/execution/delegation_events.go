@@ -734,10 +734,7 @@ func (w *Work) recordDelegationLifecycleBestEffort(ctx context.Context, parent, 
 	_ = w.recordDelegationLifecycleEvent(ctx, parent, nodeID, runID, eventType, code, attempt, count, threshold)
 }
 
-func persistPlanDelegationEvents(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
-	if err := work.ensureDelegationEventTrail(ctx, before); err != nil {
-		return err
-	}
+func delegationEventIdentity(before, after DelegationPlan) DelegationPlan {
 	identity := after
 	known := make(map[string]bool, len(after.Nodes)+len(after.RejectedHistory))
 	for _, node := range after.Nodes {
@@ -758,9 +755,107 @@ func persistPlanDelegationEvents(ctx context.Context, work *Work, before, after 
 			known[node.ID] = true
 		}
 	}
-	safe := sanitizeDelegationLifecycleEvents(identity, events)
+	return identity
+}
+
+func persistPlanDelegationEvents(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
+	if err := work.ensureDelegationEventTrail(ctx, before); err != nil {
+		return err
+	}
+	safe := sanitizeDelegationLifecycleEvents(delegationEventIdentity(before, after), events)
 	if len(safe) > 0 {
 		return work.appendDelegationLifecycleEvents(ctx, after.ParentID, safe)
 	}
 	return nil
+}
+
+func commitDelegationPlanWithEvents(ctx context.Context, work *Work, store versionedRecords, planVersion uint64, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
+	batch, ok := store.(batchVersionedRecords)
+	if !ok {
+		if err := store.CAS(ctx, delegationPlanKind, after.ParentID, planVersion, after); err != nil {
+			return err
+		}
+		return persistPlanDelegationEvents(ctx, work, before, after, events)
+	}
+	trailWrite, hasTrail, err := prepareDelegationEventTrailWrite(ctx, work, before, after, events)
+	if err != nil {
+		return err
+	}
+	writes := make([]records.CASWrite, 0, 2)
+	writes = append(writes, records.CASWrite{Bucket: delegationPlanKind, Key: after.ParentID, Version: planVersion, Value: after})
+	if hasTrail {
+		writes = append(writes, trailWrite)
+	}
+	return batch.CASBatch(ctx, writes)
+}
+
+func prepareDelegationEventTrailWrite(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) (records.CASWrite, bool, error) {
+	safe := sanitizeDelegationLifecycleEvents(delegationEventIdentity(before, after), events)
+	doc, err := work.Store.Get(ctx, delegationEventTrailKind, after.ParentID)
+	version := uint64(0)
+	var trail delegationEventTrail
+	initialized := false
+	if err == nil {
+		version = doc.Version
+		unmarshalErr := json.Unmarshal(doc.Data, &trail)
+		if unmarshalErr == nil && len(trail.Events) > 0 {
+			initialized = true
+		} else if unmarshalErr != nil && len(safe) == 0 {
+			return records.CASWrite{}, false, nil
+		} else if unmarshalErr != nil {
+			trail = delegationEventTrail{}
+			initialized = true
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return records.CASWrite{}, false, delegationPersistenceError("load delegation event trail", err)
+	}
+	rows := make([]json.RawMessage, 0, len(trail.Events)+len(safe))
+	dirty := false
+	if !initialized {
+		legacy, malformed := decodeLegacyDelegationEvents(before)
+		if len(before.LifecycleEvents) == 0 {
+			legacy = deriveDelegationLifecycleEvents(before)
+		}
+		legacy = append(legacy, malformed...)
+		legacy = sanitizeDelegationLifecycleEvents(before, legacy)
+		if len(legacy) > 0 {
+			trail.NextSequence = maxLegacyDelegationEventSequence(before.LifecycleEvents)
+			for _, event := range legacy {
+				if event.Sequence == 0 {
+					trail.NextSequence++
+					event.Sequence = trail.NextSequence
+				} else if event.Sequence > trail.NextSequence {
+					trail.NextSequence = event.Sequence
+				}
+				event.PlanID = after.ParentID
+				encoded, marshalErr := json.Marshal(event)
+				if marshalErr != nil {
+					return records.CASWrite{}, false, marshalErr
+				}
+				rows = append(rows, encoded)
+			}
+			dirty = true
+		}
+	} else {
+		rows = append(rows, trail.Events...)
+	}
+	for _, event := range safe {
+		trail.NextSequence++
+		event.Sequence = trail.NextSequence
+		event.PlanID = after.ParentID
+		encoded, marshalErr := json.Marshal(event)
+		if marshalErr != nil {
+			return records.CASWrite{}, false, marshalErr
+		}
+		rows = append(rows, encoded)
+		dirty = true
+	}
+	if !dirty {
+		return records.CASWrite{}, false, nil
+	}
+	if len(rows) > delegationEventRetention {
+		rows = append([]json.RawMessage(nil), rows[len(rows)-delegationEventRetention:]...)
+	}
+	trail.Events = rows
+	return records.CASWrite{Bucket: delegationEventTrailKind, Key: after.ParentID, Version: version, Value: trail}, true, nil
 }

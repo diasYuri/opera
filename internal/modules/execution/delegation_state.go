@@ -215,12 +215,9 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 		proposed.Revision = current.Revision + 1
 		events := appendDelegationPlanDelta(current, &proposed)
 		proposed.LifecycleEvents = nil
-		if err := store.CAS(ctx, delegationPlanKind, proposed.ParentID, version, proposed); errors.Is(err, records.ErrConflict) {
+		if err := commitDelegationPlanWithEvents(ctx, w, store, version, current, proposed, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
-			return DelegationPlan{}, err
-		}
-		if err := persistPlanDelegationEvents(ctx, w, current, proposed, events); err != nil {
 			return DelegationPlan{}, err
 		}
 		return proposed, nil
@@ -365,13 +362,10 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 		}
 		events := appendDelegationPlanDelta(before, &plan)
 		plan.LifecycleEvents = nil
-		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
+		if err := commitDelegationPlanWithEvents(ctx, w, store, doc.Version, before, plan, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, delegationPersistenceError("save delegation plan", err)
-		}
-		if err := persistPlanDelegationEvents(ctx, w, before, plan, events); err != nil {
-			return DelegationPlan{}, err
 		}
 		return plan, nil
 	}

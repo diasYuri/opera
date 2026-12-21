@@ -66,7 +66,7 @@ Flags (accepted before or after a command):
   --response-schema <path>   Bounded portable JSON Schema for model content
   --event-type <type>        Filter sessions events/decisions/delegation-events
   --tool <name>              Filter inspected operations/events
-  --operation-id <id>        Filter operation/tool-call or delegation plan/node/run ID
+  --operation-id <id>        Filter operation/tool-call or delegation plan/node/run ID; select archived output
   --after <cursor>           Event sequence or operation offset
   --limit <count>            Inspection page size (1..1000)
   --store <store>            keyring (default) or file (unencrypted, user-only)

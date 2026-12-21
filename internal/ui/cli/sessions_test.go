@@ -44,7 +44,7 @@ func TestHelpListsDelegationEventsInspection(t *testing.T) {
 	if code := f.app.Run([]string{"--help"}); code != 0 {
 		t.Fatalf("help returned %d: %s", code, f.err.String())
 	}
-	for _, want := range []string{"delegation-events <run-id>", "Filter sessions events/decisions/delegation-events", "Filter operation/tool-call or delegation plan/node/run ID"} {
+	for _, want := range []string{"delegation-events <run-id>", "Filter sessions events/decisions/delegation-events", "Filter operation/tool-call or delegation plan/node/run ID; select archived output"} {
 		if !strings.Contains(f.out.String(), want) {
 			t.Fatalf("help omitted %q: %s", want, f.out.String())
 		}

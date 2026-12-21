@@ -243,6 +243,122 @@ func TestReadOnlyInspectionReadsExistingWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestInspectionReadsWALWithoutCreatingSHMSidecar(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wal-no-shm.db")
+	initial, err := Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.Put(ctx, "notes", "k1", map[string]string{"v": "base"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	initialExec, err := ysqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initialExec.PutMetadata(ctx, "run:initial", []byte(`{"workspace":"workspace"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := initialExec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	walConnection, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = walConnection.Close() }()
+	var journal string
+	if err := walConnection.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if journal != "wal" {
+		t.Fatalf("journal mode = %q, want wal", journal)
+	}
+	active, err := Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := active.Put(ctx, "notes", "k2", map[string]string{"v": "wal"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	activeExec, err := ysqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMeta := []byte(`{"workspace":"workspace","wal":true}`)
+	if err := activeExec.PutMetadata(ctx, "run:latest", wantMeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := activeExec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + "-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	walInfo, err := os.Stat(path + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("test did not retain a non-empty WAL file: info=%v err=%v", walInfo, err)
+	}
+	storeRO, err := OpenReadOnly(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempDir := storeRO.tempDir
+	if tempDir == "" {
+		_ = storeRO.Close()
+		t.Fatal("expected isolated copy directory for non-empty WAL without -shm")
+	}
+	doc, err := storeRO.Get(ctx, "notes", "k2")
+	if err != nil {
+		_ = storeRO.Close()
+		t.Fatal(err)
+	}
+	if string(doc.Data) != `{"v":"wal"}` {
+		_ = storeRO.Close()
+		t.Fatalf("OpenReadOnly missed WAL row: %s", doc.Data)
+	}
+	if err := storeRO.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + "-shm"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenReadOnly created -shm sidecar: err=%v", err)
+	}
+	if _, err := os.Stat(tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenReadOnly.Close did not remove temp dir %s: err=%v", tempDir, err)
+	}
+	execRO, err := OpenExecutionReadOnly(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execTempDir := execRO.tempDir
+	gotMeta, err := execRO.GetMetadata(ctx, "run:latest")
+	if err != nil {
+		_ = execRO.Close()
+		t.Fatal(err)
+	}
+	if string(gotMeta) != string(wantMeta) {
+		_ = execRO.Close()
+		t.Fatalf("OpenExecutionReadOnly missed WAL metadata: got %s want %s", gotMeta, wantMeta)
+	}
+	if err := execRO.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + "-shm"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenExecutionReadOnly created -shm sidecar: err=%v", err)
+	}
+	if _, err := os.Stat(execTempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenExecutionReadOnly.Close did not remove temp dir %s: err=%v", execTempDir, err)
+	}
+}
+
 func TestCorruptDatabaseFailsBeforeUse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "broken.db")
 	if err := os.WriteFile(path, []byte("not sqlite"), 0600); err != nil {

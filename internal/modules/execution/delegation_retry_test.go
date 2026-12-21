@@ -628,7 +628,7 @@ func (s *delegationDispatchLookupBarrierRecords) Get(ctx context.Context, bucket
 	return s.delegationMemoryRecords.Get(ctx, bucket, key)
 }
 
-func (s *delegationQueuedReconcileBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+func (s *delegationQueuedReconcileBarrierRecords) waitBarrier(ctx context.Context, bucket, key string, value any) error {
 	plan, isPlan := value.(DelegationPlan)
 	if bucket == delegationPlanKind && key == "root" && isPlan {
 		node, found := delegationNodeByID(plan, "repair")
@@ -648,11 +648,27 @@ func (s *delegationQueuedReconcileBarrierRecords) CAS(ctx context.Context, bucke
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func (s *delegationQueuedReconcileBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if err := s.waitBarrier(ctx, bucket, key, value); err != nil {
+		return err
 	}
 	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
 }
 
-func (s *delegationRetryReservationBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+func (s *delegationQueuedReconcileBarrierRecords) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	for _, write := range writes {
+		if err := s.waitBarrier(ctx, write.Bucket, write.Key, write.Value); err != nil {
+			return err
+		}
+	}
+	return s.delegationMemoryRecords.CASBatch(ctx, writes)
+}
+
+func (s *delegationRetryReservationBarrierRecords) waitBarrier(ctx context.Context, bucket, key string, value any) error {
 	plan, isPlan := value.(DelegationPlan)
 	if bucket == delegationPlanKind && key == "root" && isPlan {
 		node, found := delegationNodeByID(plan, "repair")
@@ -673,7 +689,23 @@ func (s *delegationRetryReservationBarrierRecords) CAS(ctx context.Context, buck
 			}
 		}
 	}
+	return nil
+}
+
+func (s *delegationRetryReservationBarrierRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if err := s.waitBarrier(ctx, bucket, key, value); err != nil {
+		return err
+	}
 	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
+}
+
+func (s *delegationRetryReservationBarrierRecords) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	for _, write := range writes {
+		if err := s.waitBarrier(ctx, write.Bucket, write.Key, write.Value); err != nil {
+			return err
+		}
+	}
+	return s.delegationMemoryRecords.CASBatch(ctx, writes)
 }
 
 func TestRetryBlocksUnresolvedAndUncertainEffects(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,17 +26,18 @@ func OpenReadOnly(ctx context.Context, path, workspace string) (*Store, error) {
 		}
 		return nil, err
 	}
-	db, err := openInspectionDatabase(ctx, absolute)
+	db, tempDir, err := openInspectionDatabase(ctx, absolute)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	return &Store{db: db, Workspace: workspace, path: path, readOnly: true}, nil
+	return &Store{db: db, Workspace: workspace, path: path, readOnly: true, tempDir: tempDir}, nil
 }
 
 type ReadOnlyExecutionStore struct {
-	db    *sql.DB
-	empty bool
+	db      *sql.DB
+	empty   bool
+	tempDir string
 }
 
 func OpenExecutionReadOnly(ctx context.Context, path string) (*ReadOnlyExecutionStore, error) {
@@ -46,12 +48,12 @@ func OpenExecutionReadOnly(ctx context.Context, path string) (*ReadOnlyExecution
 		}
 		return nil, err
 	}
-	db, err := openInspectionDatabase(ctx, absolute)
+	db, tempDir, err := openInspectionDatabase(ctx, absolute)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	return &ReadOnlyExecutionStore{db: db}, nil
+	return &ReadOnlyExecutionStore{db: db, tempDir: tempDir}, nil
 }
 
 func inspectionDatabasePath(path string) (string, error) {
@@ -72,8 +74,12 @@ func inspectionDatabasePath(path string) (string, error) {
 	return path, nil
 }
 
-func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, error) {
-	uriPath := filepath.ToSlash(path)
+func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, string, error) {
+	openPath, immutable, tempDir, err := inspectionOpenTarget(path)
+	if err != nil {
+		return nil, "", err
+	}
+	uriPath := filepath.ToSlash(openPath)
 	if !strings.HasPrefix(uriPath, "/") {
 		uriPath = "/" + uriPath
 	}
@@ -81,43 +87,105 @@ func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	query := u.Query()
 	query.Set("mode", "ro")
 	query.Add("_pragma", "busy_timeout(5000)")
-	immutable, err := immutableInspectionDatabase(path)
-	if err != nil {
-		return nil, err
-	}
 	if immutable {
 		query.Set("immutable", "1")
 	}
 	u.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, err
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		return nil, "", err
 	}
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, err
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		return nil, "", err
 	}
-	return db, nil
+	return db, tempDir, nil
 }
 
-func immutableInspectionDatabase(path string) (bool, error) {
-	for _, suffix := range []string{"-wal", "-shm"} {
-		_, err := os.Stat(path + suffix)
-		if err == nil {
-			return false, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
+func inspectionOpenTarget(path string) (string, bool, string, error) {
+	shmErr := checkInspectionSidecar(path + "-shm")
+	if shmErr == nil {
+		return path, false, "", nil
 	}
-	return true, nil
+	if !errors.Is(shmErr, os.ErrNotExist) {
+		return "", false, "", shmErr
+	}
+	walInfo, walErr := os.Lstat(path + "-wal")
+	if walErr != nil {
+		if errors.Is(walErr, os.ErrNotExist) {
+			return path, true, "", nil
+		}
+		return "", false, "", walErr
+	}
+	if walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular() {
+		return "", false, "", errors.New("inspection wal must be a regular file")
+	}
+	if walInfo.Size() == 0 {
+		return path, true, "", nil
+	}
+	tempDir, err := os.MkdirTemp("", "opera-inspect-*")
+	if err != nil {
+		return "", false, "", err
+	}
+	copied := filepath.Join(tempDir, filepath.Base(path))
+	if err := copyInspectionFile(path, copied); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return "", false, "", err
+	}
+	if err := copyInspectionFile(path+"-wal", copied+"-wal"); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return "", false, "", err
+	}
+	return copied, false, tempDir, nil
+}
+
+func checkInspectionSidecar(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("inspection sidecar must be a regular file")
+	}
+	return nil
+}
+
+func copyInspectionFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 func (s *ReadOnlyExecutionStore) Close() error {
-	if s.db == nil {
-		return nil
+	var closeErr error
+	if s.db != nil {
+		closeErr = s.db.Close()
 	}
-	return s.db.Close()
+	if s.tempDir != "" {
+		if err := os.RemoveAll(s.tempDir); closeErr == nil {
+			closeErr = err
+		}
+		s.tempDir = ""
+	}
+	return closeErr
 }
 
 func (s *ReadOnlyExecutionStore) CheckReadiness(ctx context.Context) error {

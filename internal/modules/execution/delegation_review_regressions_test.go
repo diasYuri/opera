@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/tools"
 )
 
@@ -34,13 +35,95 @@ func TestPlanTransitionReturnsLifecycleAppendFailure(t *testing.T) {
 	}); !errors.Is(err, store.failErr) {
 		t.Fatalf("accepted transition hid lifecycle append failure: %v", err)
 	}
+	unchanged, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Nodes[0].State != "review" {
+		t.Fatalf("plan committed despite lifecycle append failure: %+v", unchanged.Nodes[0])
+	}
+	store.failTrail = false
+	if _, err := work.updateDelegationPlan(ctx, "root", func(current *DelegationPlan) error {
+		current.Nodes[0].State = "accepted"
+		current.Nodes[0].Evidence = "verified"
+		return nil
+	}); err != nil {
+		t.Fatalf("retry after trail recovery failed: %v", err)
+	}
 	committed, err := work.GetDelegationPlan(ctx, "root")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if committed.Nodes[0].State != "accepted" {
-		t.Fatalf("test did not reach a committed accepted transition: %+v", committed.Nodes[0])
+		t.Fatalf("retry did not commit accepted transition: %+v", committed.Nodes[0])
 	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "assignment_accepted" && event.NodeID == "node" {
+			return
+		}
+	}
+	t.Fatalf("accepted retry did not record assignment_accepted: %+v", events)
+}
+
+func TestSQLitePlanTransitionFailureRollsBackPlanAndRetryRecordsEvent(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/records.db"
+	store, err := sqlite.Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{{ID: "node", Owner: "child", State: "review", Attempt: 1}}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	if err := work.ensureDelegationEventTrail(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	faultDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = faultDB.Close() }()
+	if _, err := faultDB.ExecContext(ctx, "CREATE TRIGGER fail_trail_update BEFORE UPDATE ON opera_documents WHEN NEW.bucket = 'delegation_lifecycle_events' BEGIN SELECT RAISE(ABORT, 'injected trail failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	update := func(current *DelegationPlan) error {
+		current.Nodes[0].State = "accepted"
+		current.Nodes[0].Evidence = "verified"
+		return nil
+	}
+	if _, err := work.updateDelegationPlan(ctx, "root", update); err == nil {
+		t.Fatal("expected injected SQLite trail failure")
+	}
+	unchanged, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Nodes[0].State != "review" {
+		t.Fatalf("SQLite plan committed despite trail failure: %+v", unchanged.Nodes[0])
+	}
+	if _, err := faultDB.ExecContext(ctx, "DROP TRIGGER fail_trail_update"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.updateDelegationPlan(ctx, "root", update); err != nil {
+		t.Fatalf("SQLite retry failed after trigger removal: %v", err)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "assignment_accepted" && event.NodeID == "node" {
+			return
+		}
+	}
+	t.Fatalf("SQLite retry did not record assignment_accepted: %+v", events)
 }
 
 func TestLegacyEventInitializationPreservesReportedCursor(t *testing.T) {
@@ -162,6 +245,17 @@ func (s *failingLifecycleRecords) CAS(ctx context.Context, bucket, key string, v
 		return s.failErr
 	}
 	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
+}
+
+func (s *failingLifecycleRecords) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	if s.failTrail {
+		for _, write := range writes {
+			if write.Bucket == delegationEventTrailKind {
+				return s.failErr
+			}
+		}
+	}
+	return s.delegationMemoryRecords.CASBatch(ctx, writes)
 }
 
 type cancelOnWaitStartStore struct {
