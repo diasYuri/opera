@@ -102,6 +102,47 @@ deliveries remain in history and include the current node and attempt when a
 replacement exists. Repeating the same review is idempotent; a different review
 against an archived node points back to its history and current attempt.
 
+New plans require complete deliveries for required assignments. A completed
+child with a partial delivery remains available for review. Reject the delivery
+and resolve the remaining work before accepting the assignment and releasing
+its dependents. Existing plans retain the acceptance rules they were created
+with. See [ADR 017](adr/017-audit-coverage.md).
+
+### Deep work
+
+When an execution activates a work contract, its result and
+`opera sessions inspect <run-id>` include a `completion` record with criteria,
+observed operation IDs and remaining work. `task_criteria` lists the current
+revision, decomposes an open criterion into required slices and records
+observed evidence. Numbered or bulleted outcomes in a substantial change
+become required criteria. A subsequent prompt supplied on resume appears in
+the durable instruction history.
+
+Checks are tied to observed operations and the current contents of edited
+files. `task_criteria` can record why an original check failed or was
+unavailable and compare an observed alternative. A Go test with caching
+disabled can demonstrate the same behavior as its original invocation.
+Compilation alone leaves native test behavior unverified. An execution
+that stalls or exhausts its budget keeps its open criteria and can continue
+with `opera resume <run-id>`.
+
+Repository lookup requests can activate a read-only investigation contract.
+The root tracks the investigation with `task_list` and checks the workspace
+Git status and local diffs. Delegated searches should vary hypotheses and
+sources rather than repeating keyword variants. To confirm a target, the root
+reads its identifying line and records the observed operation and exact
+source fragment in `task_criteria`. A keyword miss or failed read leaves the
+investigation incomplete and resumable.
+
+For an audit contract, `task_audit_inventory` lists inventoried Git paths and
+`task_audit_read` returns a page of file content with the next byte offset.
+Evidence of coverage follows the content version. The audit gate rechecks
+the inventory before completion and records added, changed and removed
+paths. Revised files need fresh coverage, and assignments in new audit plans
+require bounded, read-only scopes. `task_audit_findings` lets the independent
+reviewer classify serious claims against observed source or contract reads.
+A change to the integrated result invalidates the earlier review.
+
 For a rejected delivery, `subagent_retry` accepts the current plan revision and
 attempt with a correction context capped at 4096 bytes. It archives the rejected
 run and starts a distinct child run under the same assignment and scopes. The

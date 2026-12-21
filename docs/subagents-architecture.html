@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opera — Arquitetura de subagentes</title>
+<style>
+:root {
+  --background: #0b1020; --foreground: #edf2ff; --muted: #a6b2cb;
+  --card: #121a2c; --popover: #182239; --secondary: #202d47;
+  --border: #2c3b58; --ring: #70d6c6; --primary: #7aa2ff;
+  --accent: #6ee7d8; --accent-surface: #123a3c; --accent-foreground: #b9fff4;
+  --destructive: #ff7884; --destructive-surface: #421f2c;
+  --warning: #ffc66d; --warning-surface: #3b2d19;
+  --success: #72d7a5; --info: #7cc7ff; --code-background: #0d1422;
+  --chart-1: #78a6ff; --chart-2: #6ee7d8; --chart-3: #d2a8ff;
+  --radius: 14px; --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--foreground); font: 15px/1.55 var(--font-sans); }
+button, input { font: inherit; }
+a { color: var(--info); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+main { max-width: 1240px; margin: 0 auto; }
+header.hero { padding: 26px 0 18px; }
+.eyebrow { color: var(--accent); font: 700 12px/1.2 var(--font-mono); letter-spacing: .12em; text-transform: uppercase; }
+h1 { font-size: clamp(30px,5vw,54px); line-height: 1.04; letter-spacing: -.035em; margin: 12px 0; }
+h2 { font-size: clamp(22px,3vw,30px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -.02em; }
+h3 { margin: 0 0 8px; font-size: 17px; }
+p { margin: 8px 0; color: var(--muted); }
+strong { color: var(--foreground); }
+code, .mono { font-family: var(--font-mono); }
+code { color: #d4e2ff; background: var(--code-background); border: 1px solid var(--border); padding: 1px 5px; border-radius: 6px; font-size: .9em; }
+.lede { max-width: 850px; font-size: 17px; }
+.hero-row { display:flex; align-items:flex-end; justify-content:space-between; gap:18px; flex-wrap:wrap; }
+.badge { display:inline-flex; align-items:center; gap:8px; padding:7px 11px; color:var(--accent-foreground); background:var(--accent-surface); border:1px solid #285857; border-radius:999px; font:600 12px var(--font-mono); }
+.dot { width:8px; height:8px; background:var(--success); border-radius:50%; box-shadow:0 0 0 4px #72d7a522; }
+.controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:18px; }
+.search { color:var(--foreground); background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px 12px; min-width:min(320px,100%); outline:none; }
+.search:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
+.nav { display:flex; gap:7px; overflow:auto; padding:9px 0 12px; position:sticky; top:0; z-index:5; background:color-mix(in srgb,var(--background) 92%,transparent); backdrop-filter:blur(10px); }
+.nav button { color:var(--muted); background:var(--card); border:1px solid var(--border); border-radius:999px; padding:8px 12px; white-space:nowrap; cursor:pointer; }
+.nav button:hover, .nav button.active { color:var(--foreground); border-color:var(--primary); background:var(--secondary); }
+section { margin:22px 0 30px; scroll-margin-top:76px; }
+.panel { background:var(--card); border:1px solid var(--border); border-radius:var(--radius); padding:18px; }
+.panel + .panel { margin-top:12px; }
+.kicker { font:700 11px var(--font-mono); letter-spacing:.08em; color:var(--muted); text-transform:uppercase; }
+.grid { display:grid; gap:12px; }
+.grid.two { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.grid.three { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.arch-layout { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(260px,.8fr); gap:14px; align-items:stretch; }
+.stack { display:grid; gap:9px; }
+.node { width:100%; text-align:left; color:var(--foreground); cursor:pointer; background:var(--popover); border:1px solid var(--border); border-radius:12px; padding:12px 14px; transition:border-color .15s,transform .15s; }
+.node:hover { border-color:var(--primary); transform:translateY(-1px); }
+.node.active { border-color:var(--accent); box-shadow:inset 3px 0 var(--accent); }
+.node strong { display:block; font-size:15px; }
+.node small { color:var(--muted); display:block; margin-top:3px; }
+.arrow { color:var(--accent); font:700 19px var(--font-mono); text-align:center; line-height:1; }
+.branch { display:grid; grid-template-columns:1fr auto 1fr; gap:9px; align-items:center; }
+.side-label { color:var(--muted); text-align:center; font-size:12px; }
+.detail { min-height:100%; background:var(--popover); border:1px solid var(--border); border-radius:12px; padding:16px; }
+.detail p { color:var(--foreground); }
+.detail .source { color:var(--muted); font:12px/1.5 var(--font-mono); margin-top:15px; padding-top:12px; border-top:1px solid var(--border); }
+.flow { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+.step { position:relative; background:var(--popover); border:1px solid var(--border); border-radius:12px; padding:13px; min-height:140px; cursor:pointer; }
+.step:hover, .step.active { border-color:var(--primary); }
+.step .num { font:700 11px var(--font-mono); color:var(--accent); }
+.step p { font-size:13px; }
+.step-detail { margin-top:12px; }
+.pill-row { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
+.pill { display:inline-flex; background:var(--secondary); border:1px solid var(--border); color:var(--foreground); border-radius:999px; padding:4px 9px; font:12px var(--font-mono); }
+.pill.good { border-color:#2c6857; color:#a5f1ce; background:#143329; }
+.pill.warn { border-color:#78582a; color:#ffd994; background:var(--warning-surface); }
+.pill.bad { border-color:#703443; color:#ffb2ba; background:var(--destructive-surface); }
+.state-columns { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.state-track { padding:14px; border-radius:12px; background:var(--popover); border:1px solid var(--border); }
+.state-track .track { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:10px; }
+.state { display:inline-flex; border:1px solid var(--border); background:var(--secondary); border-radius:8px; padding:5px 8px; font:12px var(--font-mono); }
+.arrow-inline { color:var(--accent); }
+.table-wrap { overflow:auto; }
+table { width:100%; min-width:650px; border-collapse:collapse; }
+th,td { text-align:left; vertical-align:top; border-bottom:1px solid var(--border); padding:10px 9px; }
+th { color:var(--muted); font:700 11px var(--font-mono); text-transform:uppercase; letter-spacing:.06em; }
+td { color:var(--foreground); }
+.card { background:var(--popover); border:1px solid var(--border); border-radius:12px; padding:14px; }
+.card p { font-size:14px; }
+.card h3 { display:flex; gap:8px; align-items:center; }
+.icon { display:inline-grid; place-items:center; flex:0 0 26px; height:26px; border-radius:8px; color:var(--accent); background:var(--accent-surface); font:700 13px var(--font-mono); }
+.callout { background:var(--warning-surface); border:1px solid #78582a; border-radius:12px; padding:14px 16px; color:#ffe0ad; }
+.callout p { color:#ffe0ad; }
+.callout strong { color:#fff2d8; }
+.source-map { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.source-item { background:var(--popover); border:1px solid var(--border); border-radius:9px; padding:9px 11px; }
+.source-item code { display:block; overflow-wrap:anywhere; }
+.source-item span { display:block; color:var(--muted); font-size:13px; margin-top:4px; }
+details { background:var(--popover); border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+details + details { margin-top:8px; }
+summary { cursor:pointer; font-weight:650; }
+details p { padding:0 2px 2px; }
+.empty { display:none; color:var(--muted); padding:14px; }
+.hidden-filter { display:none !important; }
+footer { border-top:1px solid var(--border); color:var(--muted); padding:18px 0 26px; font-size:13px; }
+@media(max-width:800px) {
+  .arch-layout { grid-template-columns:1fr; }
+  .grid.three, .state-columns { grid-template-columns:1fr; }
+  .flow { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .source-map { grid-template-columns:1fr; }
+}
+@media(max-width:520px) {
+  header.hero { padding-top:18px; }
+  .grid.two, .flow { grid-template-columns:1fr; }
+  .panel { padding:14px; }
+  .search { width:100%; }
+}
+</style>
+</head>
+<body>
+<main>
+<header class="hero">
+  <div class="hero-row">
+    <div>
+      <div class="eyebrow">Opera · Arquitetura de execução</div>
+      <h1>Subagentes, ponta a ponta</h1>
+      <p class="lede">Mapa interativo do caminho que vai do plano do agente principal até a execução, revisão, recuperação e inspeção de cada filho.</p>
+    </div>
+    <div class="badge"><span class="dot"></span> Código atual · execução local</div>
+  </div>
+  <div class="controls">
+    <input class="search" id="search" type="search" placeholder="Filtrar: retry, escopo, entrega, persistência…" aria-label="Filtrar arquitetura">
+    <span class="pill">Selecione os blocos para ver detalhes</span>
+  </div>
+</header>
+
+<nav class="nav" aria-label="Seções da arquitetura">
+  <button class="active" data-target="mapa">Mapa</button>
+  <button data-target="ciclo">Ciclo</button>
+  <button data-target="estados">Estados e IDs</button>
+  <button data-target="seguranca">Autoridade</button>
+  <button data-target="recuperacao">Recuperação</button>
+  <button data-target="durabilidade">Durabilidade</button>
+  <button data-target="fontes">Código</button>
+</nav>
+
+<section id="mapa">
+  <div class="panel">
+    <div class="kicker">01 · Composição e ownership</div>
+    <h2>Quem faz o quê</h2>
+    <p>O runtime Y mantém o loop do agente e os checkpoints. O Opera compõe esse runtime; o módulo <code>execution</code> mantém as regras de delegação e supervisão.</p>
+    <div class="arch-layout">
+      <div class="stack" aria-label="Camadas da arquitetura">
+        <button class="node active" data-title="Agente principal e filhos" data-detail="O modelo recebe ferramentas e instruções para propor trabalho. Um filho é um novo run do mesmo produto, com ID, checkpoint e metadados próprios. O filho usa o provider selecionado na composição do Opera; a delegação não cria um segundo loop de agente." data-source="Y: agent loop · Opera: execution.Service.Execute">
+          <strong>Modelo · pai e filhos</strong><small>Planeja, executa a fatia delegada, devolve resultado e evidência.</small>
+        </button>
+        <div class="arrow">↓</div>
+        <button class="node" data-title="Runtime Y" data-detail="Y executa turns, stream de eventos, chamadas de ferramenta e checkpoints. O Opera instala hooks de runtime; não reimplementa o loop. Cada filho passa pelo AgentRunner/Service do mesmo grafo." data-source="internal/core/component_runner.go · public SDK Y">
+          <strong>Runtime Y · AgentRunner</strong><small>Turns, tools, checkpoint, eventos e retomada do run.</small>
+        </button>
+        <div class="arrow">↓</div>
+        <button class="node" data-title="Composition root" data-detail="O core cria a composição: provider, registry de ferramentas, execution.Service, Work, stores e hooks. O ToolPack work registra os comandos de tarefa e subagentes; o pack git fornece leitura Git limitada por escopo." data-source="internal/core/open.go · component_application.go · component_tools.go · toolpacks.go">
+          <strong>internal/core · composição Y</strong><small>Monta o grafo, injeta dependências e fecha recursos.</small>
+        </button>
+        <div class="arrow">↓</div>
+        <button class="node" data-title="Execution.Service e Work" data-detail="Service controla runs, políticas, aprovações e retomada. Work implementa tarefas e a árvore local de filhos: valida DAG, agenda, espera, revisa, transfere, retenta e gera a projeção de supervisão." data-source="internal/modules/execution/service.go · work.go · delegation_scheduler.go">
+          <strong>internal/modules/execution · Service + Work</strong><small>Um dono para plano, estado, admissão, recuperação e conclusão.</small>
+        </button>
+        <div class="arrow"></div>
+        <div class="branch">
+          <button class="node" data-title="Persistência e checkpoints" data-detail="O store durável recebe metadados e resultados de filhos, planos e tentativas, decisões, trilha de eventos e diagnósticos de repetição. Y persiste estado, transcript, operações e eventos do run. Atualizações que concorrem usam CAS/versionamento; a retomada reconcilia a árvore." data-source="internal/modules/records · adapters/persistence/sqlite · runner stores">
+            <strong>Records + SQLite</strong><small>Estado durável, CAS, auditoria e checkpoints Y.</small>
+          </button>
+          <span class="arrow">↔</span>
+          <button class="node" data-title="Superfícies de observação" data-detail="O modelo consulta subagent_list/wait. A CLI oferece sessions supervision e delegation-events. A TUI mostra /agents. Todas leem projeções do mesmo estado; inspeção não deve iniciar provider nem trabalho." data-source="internal/modules/execution/supervision_projection.go · internal/ui/cli · internal/ui/tui">
+            <strong>Modelo · CLI · TUI</strong><small>Uma projeção canônica, interfaces diferentes.</small>
+          </button>
+        </div>
+      </div>
+      <aside class="detail" id="architecture-detail" aria-live="polite">
+        <div class="kicker">Bloco selecionado</div>
+        <h3 id="detail-title">Agente principal e filhos</h3>
+        <p id="detail-text">O modelo recebe ferramentas e instruções para propor trabalho. Um filho é um novo run do mesmo produto, com ID, checkpoint e metadados próprios.</p>
+        <div class="source" id="detail-source">Y: agent loop · Opera: execution.Service.Execute</div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<section id="ciclo">
+  <div class="panel">
+    <div class="kicker">02 · Caminho normal</div>
+    <h2>Da solicitação à síntese</h2>
+    <p>Selecione uma etapa. O plano pode misturar atribuições de filhos e trabalho local do pai.</p>
+    <div class="flow" id="steps">
+      <button class="step active" data-step-title="1 · Decidir" data-step="O pai chama subagent_plan. A decisão local encerra a delegação; delegate exige um DAG completo com IDs, objetivo, entregável, dependências e escopos." data-step-code="delegation_tools.go · delegation_state.go">
+        <span class="num">01 / DECISÃO</span><h3>Local ou delegado</h3><p>Plano local ou grafo de tarefas verificáveis.</p>
+      </button>
+      <button class="step" data-step-title="2 · Validar" data-step="Antes de iniciar filhos, o host verifica tamanho e IDs, objetivos, dependências, ciclos, limites de profundidade, caminhos dentro do workspace e conflitos entre escopos." data-step-code="delegation_plan.go · delegation_scope.go">
+        <span class="num">02 / ADMISSÃO</span><h3>Validar o DAG</h3><p>Dependências e autoridade são checadas pelo host.</p>
+      </button>
+      <button class="step" data-step-title="3 · Agendar" data-step="O scheduler seleciona nós pendentes de owner child cujas dependências foram aceitas e cujos escopos não conflitam com trabalho ativo. Ele registra identidade/tentativa antes do dispatch." data-step-code="delegation_scheduler.go · child_ownership.go">
+        <span class="num">03 / FILA</span><h3>Escolher nós prontos</h3><p>Concorrência limitada por slots e escopos.</p>
+      </button>
+      <button class="step" data-step-title="4 · Executar filho" data-step="Work cria um run filho com ParentID, tentativa e brief sintetizado. Ele passa por Service.Execute e pelo AgentRunner normal; guard, policy, approvals e tool registry continuam ativos." data-step-code="work.go · delegation_scheduler.go · component_runner.go">
+        <span class="num">04 / RUN</span><h3>Executar em contexto próprio</h3><p>Mesmo runtime; identidade e checkpoint próprios.</p>
+      </button>
+      <button class="step" data-step-title="5 · Esperar sem deadlock" data-step="Quando o pai precisa aguardar filhos, Work libera seu slot antes da espera e readquire depois. Isso deixa espaço para execução aninhada e evita bloquear a capacidade do worker." data-step-code="work.go · Wait · waitChildWithEvents">
+        <span class="num">05 / ESPERA</span><h3>Esperar por eventos</h3><p>Slots são cedidos enquanto a execução está parada.</p>
+      </button>
+      <button class="step" data-step-title="6 · Classificar entrega" data-step="O término do run e a entrega são avaliados separadamente. A entrega estruturada atual tem status, summary, findings e evidence. A resposta pode ser partial, blocked, invalid ou refused mesmo com run concluído." data-step-code="delivery.go · supervision_projection.go">
+        <span class="num">06 / ENTREGA</span><h3>Separar run de resultado</h3><p>Concluído não significa aceito.</p>
+      </button>
+      <button class="step" data-step-title="7 · Revisar e liberar" data-step="O pai inspeciona a tentativa atual e decide accept ou reject com evidence. Aceite é explícito e libera dependentes. Rejeição registra motivo e mantém o resultado no histórico." data-step-code="delegation_scheduler.go · ReviewDelegationNode">
+        <span class="num">07 / REVISÃO</span><h3>Aceite do pai</h3><p>Evidência e attempt atual são obrigatórios.</p>
+      </button>
+      <button class="step" data-step-title="8 · Completar ou recuperar" data-step="O hook de conclusão bloqueia síntese prematura: filhos pendentes, entregas a revisar, bloqueios e trabalho local do pai precisam de ação. Repetição sem progresso termina recuperável para permitir resume." data-step-code="work.go · beforeDelegationComplete · delegation_progress.go">
+        <span class="num">08 / FECHAMENTO</span><h3>Sintetizar o aceito</h3><p>Itens rejeitados ficam fora da evidência final.</p>
+      </button>
+    </div>
+    <div class="detail step-detail" aria-live="polite">
+      <div class="kicker">Etapa selecionada</div>
+      <h3 id="step-title">1 · Decidir</h3>
+      <p id="step-text">O pai chama subagent_plan. A decisão local encerra a delegação; delegate exige um DAG completo com IDs, objetivo, entregável, dependências e escopos.</p>
+      <div class="source" id="step-source">delegation_tools.go · delegation_state.go</div>
+    </div>
+  </div>
+</section>
+
+<section id="estados">
+  <div class="panel">
+    <div class="kicker">03 · Estado e identidade</div>
+    <h2>Três trilhas que não devem ser confundidas</h2>
+    <div class="state-columns searchable">
+      <div class="state-track">
+        <h3>Atribuição do plano</h3><p>Decisão durável do pai sobre uma fatia de trabalho.</p>
+        <div class="track"><span class="state">pending</span><span class="arrow-inline">→</span><span class="state">queued</span><span class="arrow-inline">→</span><span class="state">running</span><span class="arrow-inline">→</span><span class="state">review</span><span class="arrow-inline">→</span><span class="state">accepted</span></div>
+        <div class="track"><span class="state">rejected</span><span class="arrow-inline">→</span><span class="state">retry / takeover / replan</span></div>
+        <div class="track"><span class="state">blocked</span><span class="arrow-inline">·</span><span class="state">blocked_approval</span><span class="arrow-inline">·</span><span class="state">abandoned*</span></div>
+      </div>
+      <div class="state-track">
+        <h3>Run do filho</h3><p>Lifecycle técnico e retomada do run de Y.</p>
+        <div class="track"><span class="state">queued</span><span class="arrow-inline">→</span><span class="state">running</span></div>
+        <div class="track"><span class="state">completed</span><span class="arrow-inline">·</span><span class="state">failed</span><span class="arrow-inline">·</span><span class="state">canceled</span></div>
+        <div class="track"><span class="state">interrupted</span><span class="arrow-inline">·</span><span class="state">waiting_approval</span></div>
+      </div>
+      <div class="state-track">
+        <h3>Entrega</h3><p>Significado do resultado para revisão do pai.</p>
+        <div class="track"><span class="state">ready_for_review</span><span class="arrow-inline">·</span><span class="state">partial</span></div>
+        <div class="track"><span class="state">blocked</span><span class="arrow-inline">·</span><span class="state">invalid</span><span class="arrow-inline">·</span><span class="state">refused</span></div>
+        <div class="track"><span class="state">failure</span><span class="arrow-inline">·</span><span class="state">canceled</span><span class="arrow-inline">·</span><span class="state">in_progress</span></div>
+      </div>
+    </div>
+    <div class="callout" style="margin-top:13px"><strong>Regra de leitura:</strong> run <code>completed</code> pode continuar em atribuição <code>review</code>, entrega <code>invalid</code> ou depois ser <code>rejected</code>. Só <code>subagent_review accept</code> registra aceite e libera dependentes.</div>
+    <h3 style="margin-top:20px">Identidades</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Identidade</th><th>O que nomeia</th><th>O que não significa</th></tr></thead>
+        <tbody>
+          <tr><td><code>task_id</code></td><td>Item durável do board de tarefas relacionado ao trabalho.</td><td>Não é o run e não prova aceite.</td></tr>
+          <tr><td><code>node_id</code></td><td>Atribuição lógica dentro do plano.</td><td>Não é a tentativa; pode ter histórico e substituição.</td></tr>
+          <tr><td><code>revision</code></td><td>Versão do plano sobre a qual uma ação foi decidida.</td><td>Não é a versão do código nem o checkpoint do filho.</td></tr>
+          <tr><td><code>attempt</code></td><td>Tentativa vigente daquela atribuição.</td><td>Não é um novo plano; ações obsoletas falham com referência atual.</td></tr>
+          <tr><td><code>child run_id</code></td><td>Execução isolada do filho e seu checkpoint.</td><td>Não substitui o node_id; filho pode retomar no mesmo run.</td></tr>
+          <tr><td><code>tool call id</code></td><td>Correlação entre início e conclusão de ferramenta no run.</td><td>Não é a identidade da atribuição.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="seguranca">
+  <div class="panel">
+    <div class="kicker">04 · Autoridade e concorrência</div>
+    <h2>O prompt orienta; o host autoriza</h2>
+    <div class="grid three searchable">
+      <article class="card"><h3><span class="icon">A</span> Plano limita área</h3><p><code>read_scope</code> e <code>write_scope</code> são relativos ao workspace. Validação rejeita caminhos externos, ciclos e sobreposição de escrita incompatível.</p></article>
+      <article class="card"><h3><span class="icon">G</span> Guard aplica de novo</h3><p>Ferramentas proibidas são filtradas do schema enviado ao modelo e verificadas de novo no middleware. Uma tentativa manual não amplia a autoridade.</p></article>
+      <article class="card"><h3><span class="icon">P</span> Política e approval</h3><p>Profile, RuntimeMode, policy e aprovação continuam valendo. Aprovação pertence ao run e à operação exatos; não migra para outro filho ou tentativa.</p></article>
+      <article class="card"><h3><span class="icon">R</span> Git de leitura</h3><p>Filhos restritos podem usar Git read-only com caminhos filtrados. Consultas amplas exigem scope que cubra o workspace; Git mutável não entra no pack padrão.</p></article>
+      <article class="card"><h3><span class="icon">B</span> Bash restrito</h3><p><code>bash</code> não tem escopo de caminho. Em atribuição restrita, some do schema e é rejeitado pelo Guard. Não usar shell como atalho para ultrapassar escopo.</p></article>
+      <article class="card"><h3><span class="icon">C</span> Contexto explícito</h3><p>Filhos têm identidade/contexto de run separados. Leitura do arquivo de contexto da raiz precisa de <code>ContextReadRootGrant</code> explícita; não há herança automática de aprovações.</p></article>
+    </div>
+    <div class="panel" style="margin-top:12px;background:var(--popover)">
+      <h3>Como o scheduler paraleliza</h3>
+      <p>Nós child só iniciam quando suas dependências estão <code>accepted</code>. O scheduler aplica slots de concorrência, limite de profundidade, fila e conflitos de escopo. Escritas usam a fila compartilhada; o pai cede slot ao esperar e o readquire depois.</p>
+      <div class="pill-row"><span class="pill good">filhos independentes → paralelo</span><span class="pill warn">dependência → espera aceite</span><span class="pill bad">escopo conflitante → não inicia junto</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="recuperacao">
+  <div class="panel">
+    <div class="kicker">05 · Recuperação</div>
+    <h2>Uma falha vira decisão de supervisão</h2>
+    <div class="grid two searchable">
+      <article class="card"><h3>Entrega boa</h3><p>Inspecionar evidência e aceitar com node, revision e attempt atuais. Dependentes ficam elegíveis ao aceite.</p><div class="pill-row"><span class="pill good">subagent_review accept</span></div></article>
+      <article class="card"><h3>Entrega rejeitada</h3><p>Registrar razão. Usar retry para correção vinculada à mesma atribuição, takeover para o pai continuar, ou novo plano quando a tarefa mudou.</p><div class="pill-row"><span class="pill warn">retry</span><span class="pill">takeover</span><span class="pill">replan</span></div></article>
+      <article class="card"><h3>Falha definitiva do filho</h3><p>O filho falho fica como resultado assentado para inspeção. A conclusão do pai recebe instrução para consultar estado e recuperar; erro de persistência/supervisor continua sendo erro real.</p><div class="pill-row"><span class="pill">subagent_list / wait</span><span class="pill">takeover / replan</span></div></article>
+      <article class="card"><h3>Approval ou efeito incerto</h3><p>Não disparar retry às cegas. Aprovação segue no run original; efeito <code>in_doubt</code> requer reconciliação antes de retomar ou substituir.</p><div class="pill-row"><span class="pill warn">retomar com approval exato</span><span class="pill bad">reconcile antes do retry</span></div></article>
+      <article class="card"><h3>Atribuição opcional</h3><p><code>subagent_close</code> registra abandono com motivo. Não é aceite nem cancelamento do run; dependentes que precisam desse nó continuam bloqueados.</p></article>
+      <article class="card"><h3>Modelo repetindo</h3><p>Erros e ciclos equivalentes têm contadores duráveis. A projeção oferece próxima ação. Repetir conclusão com trabalho local pendente para após três tentativas e deixa um checkpoint recuperável.</p></article>
+    </div>
+    <div class="callout" style="margin-top:12px"><strong>Streams sem eventos:</strong> cada próxima leitura de provider tem limite ocioso. Se expirar sem cancelamento explícito, a falha é temporária e permite retomar do checkpoint; cancelamento do usuário mantém sua causa.</div>
+  </div>
+</section>
+
+<section id="durabilidade">
+  <div class="panel">
+    <div class="kicker">06 · Estado durável e interfaces</div>
+    <h2>Supervisão reconstruída a partir do estado</h2>
+    <div class="grid two searchable">
+      <article class="card"><h3>Registros principais</h3><p><code>children</code> guarda posse/estado e o último resultado do filho. <code>delegation_plans</code> guarda DAG, revisão, tentativas, aceites, rejeições e arquivo. Metadados/checkpoints/transcript/operations pertencem aos stores do runner Y.</p></article>
+      <article class="card"><h3>Trilha e progresso</h3><p><code>delegation_lifecycle_events</code> é uma trilha sanitizada e limitada, separada do plano mutável. Registros de progresso usam assinatura/mark com hash para detectar repetição sem guardar conteúdo do modelo.</p></article>
+      <article class="card"><h3>Resume e compactação</h3><p>Ao retomar, a árvore é reconciliada com os registros. A projeção de supervisão é reconstruída dos dados duráveis; não depende de manter todo o texto anterior no prompt.</p></article>
+      <article class="card"><h3>Mensagem entre membros</h3><p><code>subagent_post</code>/<code>subagent_read</code> compartilham achados na árvore. Mensagens não mudam o plano, não aceitam entregas e não autorizam efeitos.</p></article>
+    </div>
+    <h3 style="margin-top:20px">Onde aparece</h3>
+    <div class="grid three">
+      <div class="card"><h3>Modelo</h3><p><code>subagent_list</code>, <code>subagent_wait</code> e ferramentas de decisão recebem a projeção atual e ações válidas.</p></div>
+      <div class="card"><h3>CLI</h3><p><code>sessions supervision &lt;run&gt;</code> e <code>sessions delegation-events &lt;run&gt;</code> inspecionam sem lançar filho ou provider.</p></div>
+      <div class="card"><h3>TUI</h3><p><code>/agents</code> apresenta supervisão. Calls e resultados são correlacionados por run e call ID, inclusive quando o resultado chega atrasado.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="fontes">
+  <div class="panel">
+    <div class="kicker">07 · Mapa de leitura</div>
+    <h2>Fontes no repositório</h2>
+    <p>Comece pelo contrato e siga para o owner da regra. Esses arquivos compõem o caminho de execução e recuperação descrito acima.</p>
+    <div class="source-map">
+      <div class="source-item"><code>internal/core/open.go</code><span>Abre o runtime e compõe o Harness Y.</span></div>
+      <div class="source-item"><code>internal/core/component_runner.go</code><span>Runner, hooks, filtros de tools, stores e timeout de stream.</span></div>
+      <div class="source-item"><code>internal/core/component_tools.go</code><span>Registry, policy, Guard e tool packs.</span></div>
+      <div class="source-item"><code>internal/core/toolpacks.go</code><span>Montagem dos packs work, filesystem, shell e Git.</span></div>
+      <div class="source-item"><code>internal/modules/execution/work.go</code><span>Workers, slots, wait, recovery e completion hook.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_tools.go</code><span>Descritores e contratos de ferramentas de plano e revisão.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_plan.go</code><span>Tipos, normalização, DAG, escopo e seleção de nós prontos.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_scheduler.go</code><span>Brief, dispatch, refresh, review e bloqueio de conclusão.</span></div>
+      <div class="source-item"><code>internal/modules/execution/child_ownership.go</code><span>Claims, CAS, idempotência e posse de processo.</span></div>
+      <div class="source-item"><code>internal/modules/execution/children_resume.go</code><span>Retomada da árvore, approval e recuperação de filhos.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delivery.go</code><span>Classifica run e entrega; valida o contrato estruturado.</span></div>
+      <div class="source-item"><code>internal/modules/execution/supervision_projection.go</code><span>Estado seguro para cada atribuição e next_action.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_scope.go · guard.go</code><span>Escopos de ferramenta aplicados antes e durante a execução.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_retry.go · delegation_takeover.go</code><span>Nova tentativa e transferência do ownership ao pai.</span></div>
+      <div class="source-item"><code>internal/modules/execution/delegation_events.go · delegation_progress.go</code><span>Trilha operacional sanitizada e detecção de no-progress.</span></div>
+      <div class="source-item"><code>internal/modules/execution/board_tools.go</code><span>Mensagens entre membros da árvore sem efeito sobre estado.</span></div>
+      <div class="source-item"><code>docs/adr/016-delegation.md · docs/tools.md</code><span>Decisões duradouras e contratos de operação das tools.</span></div>
+      <div class="source-item"><code>.scratch/subagents-v2/spec.md</code><span>Especificação consolidada, cenários e decisões de implementação.</span></div>
+    </div>
+    <details style="margin-top:12px"><summary>O que não faz parte desta arquitetura</summary><p>Não existe execução remota/distribuída nem um segundo loop de agentes no Opera. Delegação é uma árvore local de runs no mesmo runtime/composição. O filho continua sujeito aos limites de profundidade, escopos, política, approvals, budget e ciclo de vida do processo.</p></details>
+  </div>
+</section>
+
+<footer>
+  Mapa gerado a partir dos contratos e do código em <code>internal/core</code> e <code>internal/modules/execution</code>. O documento é autocontido: não baixa bibliotecas nem envia dados.
+</footer>
+<div class="empty" id="empty">Nenhum bloco corresponde ao filtro atual.</div>
+</main>
+<script>
+(function() {
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('.node'));
+  var detailTitle = document.getElementById('detail-title');
+  var detailText = document.getElementById('detail-text');
+  var detailSource = document.getElementById('detail-source');
+  nodes.forEach(function(node) {
+    node.addEventListener('click', function() {
+      nodes.forEach(function(item) { item.classList.remove('active'); });
+      node.classList.add('active');
+      detailTitle.textContent = node.dataset.title;
+      detailText.textContent = node.dataset.detail;
+      detailSource.textContent = node.dataset.source;
+    });
+  });
+  var steps = Array.prototype.slice.call(document.querySelectorAll('.step'));
+  steps.forEach(function(step) {
+    step.addEventListener('click', function() {
+      steps.forEach(function(item) { item.classList.remove('active'); });
+      step.classList.add('active');
+      document.getElementById('step-title').textContent = step.dataset.stepTitle;
+      document.getElementById('step-text').textContent = step.dataset.step;
+      document.getElementById('step-source').textContent = step.dataset.stepCode;
+    });
+  });
+  var nav = Array.prototype.slice.call(document.querySelectorAll('.nav button'));
+  nav.forEach(function(button) {
+    button.addEventListener('click', function() {
+      var target = document.getElementById(button.dataset.target);
+      if (target) target.scrollIntoView({behavior:'smooth', block:'start'});
+      nav.forEach(function(item) { item.classList.remove('active'); });
+      button.classList.add('active');
+    });
+  });
+  var search = document.getElementById('search');
+  search.addEventListener('input', function() {
+    var query = search.value.trim().toLocaleLowerCase('pt-BR');
+    var cards = Array.prototype.slice.call(document.querySelectorAll('.searchable'));
+    var matched = 0;
+    cards.forEach(function(card) {
+      var hit = !query || card.textContent.toLocaleLowerCase('pt-BR').indexOf(query) !== -1;
+      card.classList.toggle('hidden-filter', !hit);
+      if (hit) matched++;
+    });
+    document.getElementById('empty').style.display = query && matched === 0 ? 'block' : 'none';
+  });
+})();
+</script>
+</body>
+</html>

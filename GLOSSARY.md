@@ -4,6 +4,19 @@ O Opera coordena agentes de código e as ações que o usuário os autoriza a re
 
 ## Linguagem
 
+**Auditoria de cobertura**:
+Revisão de um conjunto explícito de arquivos que registra o que foi examinado e exige verificação independente dos achados de alta gravidade.
+_Evitar_: revisão amostral, varredura
+
+**Entrega parcial**:
+Resultado que contém trabalho aproveitável e deixa parte da atribuição em aberto.
+
+**Critério obrigatório**:
+Condição verificável que representa uma obrigação do pedido do usuário. Pode ser decomposta em condições menores que, em conjunto, preservam a obrigação.
+
+**Conclusão verificada**:
+Resultado em que todos os **Critérios obrigatórios** estão satisfeitos por evidência vigente, incluindo a revisão independente quando exigida.
+
 **Automação de navegador**:
 Interação do agente com páginas web, sem controle sobre outros aplicativos ou a área de trabalho.
 _Evitar_: browser use, controle do computador
