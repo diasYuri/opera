@@ -110,23 +110,20 @@ func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, string, 
 
 func inspectionOpenTarget(path string) (string, bool, string, error) {
 	shmErr := checkInspectionSidecar(path + "-shm")
-	if shmErr == nil {
-		return path, false, "", nil
-	}
-	if !errors.Is(shmErr, os.ErrNotExist) {
+	if shmErr != nil && !errors.Is(shmErr, os.ErrNotExist) {
 		return "", false, "", shmErr
 	}
 	walInfo, walErr := os.Lstat(path + "-wal")
-	if walErr != nil {
-		if errors.Is(walErr, os.ErrNotExist) {
-			return path, true, "", nil
-		}
+	if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
 		return "", false, "", walErr
 	}
-	if walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular() {
+	if walErr == nil && (walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular()) {
 		return "", false, "", errors.New("inspection wal must be a regular file")
 	}
-	if walInfo.Size() == 0 {
+	if shmErr == nil {
+		return path, false, "", nil
+	}
+	if walErr != nil || walInfo.Size() == 0 {
 		return path, true, "", nil
 	}
 	tempDir, err := os.MkdirTemp("", "opera-inspect-*")

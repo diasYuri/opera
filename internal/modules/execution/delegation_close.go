@@ -23,9 +23,9 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 	if reason == "" || len(reason) > 2048 || !validDelegationText(reason) {
 		return DelegationPlan{}, errors.New("delegation close requires a valid reason of at most 2048 bytes")
 	}
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation close requires a versioned record store")
+		return DelegationPlan{}, errors.New("delegation close requires atomic batch CAS")
 	}
 	for range 8 {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)

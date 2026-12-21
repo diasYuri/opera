@@ -25,9 +25,9 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 	if correction == "" || len(correction) > maxDelegationCorrectionBytes || !validDelegationText(correction) {
 		return DelegationPlan{}, fmt.Errorf("delegation correction context must be valid text of at most %d bytes", maxDelegationCorrectionBytes)
 	}
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation retries require a versioned record store")
+		return DelegationPlan{}, errors.New("delegation retries require atomic batch CAS")
 	}
 	var result DelegationPlan
 	for range delegationPlanCASRetries {

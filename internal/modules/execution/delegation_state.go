@@ -185,9 +185,9 @@ func (w *Work) rootID(ctx context.Context, id string) (string, error) {
 }
 
 func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan) (DelegationPlan, error) {
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
+		return DelegationPlan{}, errors.New("delegation plans require atomic batch CAS")
 	}
 	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, proposed.ParentID)
@@ -204,23 +204,24 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 		if proposed.Revision != 0 && proposed.Revision != current.Revision {
 			return DelegationPlan{}, ErrDelegationPlanConflict
 		}
+		candidate := cloneDelegationPlanForEvents(proposed)
 		if current.Revision > 0 {
-			if current.Workspace != proposed.Workspace || current.RootID != proposed.RootID || current.ParentID != proposed.ParentID {
+			if current.Workspace != candidate.Workspace || current.RootID != candidate.RootID || current.ParentID != candidate.ParentID {
 				return DelegationPlan{}, errors.New("delegation plan identity is immutable")
 			}
-			if err := preserveDelegationNodeState(&proposed, current); err != nil {
+			if err := preserveDelegationNodeState(&candidate, current); err != nil {
 				return DelegationPlan{}, err
 			}
 		}
-		proposed.Revision = current.Revision + 1
-		events := appendDelegationPlanDelta(current, &proposed)
-		proposed.LifecycleEvents = nil
-		if err := commitDelegationPlanWithEvents(ctx, w, store, version, current, proposed, events); errors.Is(err, records.ErrConflict) {
+		candidate.Revision = current.Revision + 1
+		events := appendDelegationPlanDelta(current, &candidate)
+		candidate.LifecycleEvents = nil
+		if err := commitDelegationPlanWithEvents(ctx, w, store, version, current, candidate, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
-		return proposed, nil
+		return candidate, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict
 }
@@ -343,9 +344,9 @@ func sameDelegationAssignment(left, right DelegationNode) bool {
 }
 
 func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update func(*DelegationPlan) error) (DelegationPlan, error) {
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
+		return DelegationPlan{}, errors.New("delegation plans require atomic batch CAS")
 	}
 	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)

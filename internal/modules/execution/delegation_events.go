@@ -758,25 +758,7 @@ func delegationEventIdentity(before, after DelegationPlan) DelegationPlan {
 	return identity
 }
 
-func persistPlanDelegationEvents(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
-	if err := work.ensureDelegationEventTrail(ctx, before); err != nil {
-		return err
-	}
-	safe := sanitizeDelegationLifecycleEvents(delegationEventIdentity(before, after), events)
-	if len(safe) > 0 {
-		return work.appendDelegationLifecycleEvents(ctx, after.ParentID, safe)
-	}
-	return nil
-}
-
-func commitDelegationPlanWithEvents(ctx context.Context, work *Work, store versionedRecords, planVersion uint64, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
-	batch, ok := store.(batchVersionedRecords)
-	if !ok {
-		if err := store.CAS(ctx, delegationPlanKind, after.ParentID, planVersion, after); err != nil {
-			return err
-		}
-		return persistPlanDelegationEvents(ctx, work, before, after, events)
-	}
+func commitDelegationPlanWithEvents(ctx context.Context, work *Work, store batchVersionedRecords, planVersion uint64, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
 	trailWrite, hasTrail, err := prepareDelegationEventTrailWrite(ctx, work, before, after, events)
 	if err != nil {
 		return err
@@ -786,7 +768,7 @@ func commitDelegationPlanWithEvents(ctx context.Context, work *Work, store versi
 	if hasTrail {
 		writes = append(writes, trailWrite)
 	}
-	return batch.CASBatch(ctx, writes)
+	return store.CASBatch(ctx, writes)
 }
 
 func prepareDelegationEventTrailWrite(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) (records.CASWrite, bool, error) {

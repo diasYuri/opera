@@ -359,6 +359,33 @@ func TestInspectionReadsWALWithoutCreatingSHMSidecar(t *testing.T) {
 	}
 }
 
+func TestInspectionRejectsWALSidecarSymlinkEvenWithSHM(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shm-with-wal-symlink.db")
+	s, err := Open(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-shm", []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-wal"), path+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	if ro, err := OpenReadOnly(ctx, path, "workspace"); err == nil {
+		_ = ro.Close()
+		t.Fatal("OpenReadOnly accepted symlink -wal when -shm was regular")
+	}
+	if ro, err := OpenExecutionReadOnly(ctx, path); err == nil {
+		_ = ro.Close()
+		t.Fatal("OpenExecutionReadOnly accepted symlink -wal when -shm was regular")
+	}
+}
+
 func TestCorruptDatabaseFailsBeforeUse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "broken.db")
 	if err := os.WriteFile(path, []byte("not sqlite"), 0600); err != nil {

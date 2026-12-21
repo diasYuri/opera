@@ -18,9 +18,9 @@ func (w *Work) TakeoverDelegationNode(ctx context.Context, parent, nodeID string
 	if parent == "" || nodeID == "" {
 		return DelegationPlan{}, errors.New("delegation takeover requires a parent and assignment ID")
 	}
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation takeover requires a versioned record store")
+		return DelegationPlan{}, errors.New("delegation takeover requires atomic batch CAS")
 	}
 	for range 8 {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)

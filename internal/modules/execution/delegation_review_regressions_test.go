@@ -126,6 +126,108 @@ func TestSQLitePlanTransitionFailureRollsBackPlanAndRetryRecordsEvent(t *testing
 	t.Fatalf("SQLite retry did not record assignment_accepted: %+v", events)
 }
 
+type concurrentTrailOnceRecords struct {
+	*delegationMemoryRecords
+	injected bool
+	work     *Work
+}
+
+func (s *concurrentTrailOnceRecords) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	if !s.injected {
+		s.injected = true
+		if err := s.work.recordDelegationLifecycleEvent(ctx, "root", "", "root", "recovery_started", "resume_requested", 0, 0, 0); err != nil {
+			return err
+		}
+	}
+	return s.delegationMemoryRecords.CASBatch(ctx, writes)
+}
+
+func TestReviseDelegationPlanRetriesAfterTrailConflict(t *testing.T) {
+	ctx := context.Background()
+	base := newDelegationMemoryRecords()
+	store := &concurrentTrailOnceRecords{delegationMemoryRecords: base}
+	workspace := t.TempDir()
+	initial := DelegationPlan{
+		Workspace: workspace, RootID: "root", ParentID: "root", Revision: 1, Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "a", Owner: "parent", State: "pending", Attempt: 1}},
+	}
+	if err := base.Put(ctx, delegationPlanKind, "root", initial); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	store.work = work
+	if err := work.ensureDelegationEventTrail(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	proposed := DelegationPlan{
+		Workspace: workspace, RootID: "root", ParentID: "root", Revision: 1, Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "a", Owner: "parent", State: "pending", Attempt: 1}, {ID: "b", Owner: "parent", State: "pending", Attempt: 1}},
+	}
+	revised, err := work.reviseDelegationPlan(ctx, proposed)
+	if err != nil {
+		t.Fatalf("reviseDelegationPlan failed after concurrent trail append: %v", err)
+	}
+	if revised.Revision != 2 || proposed.Revision != 1 {
+		t.Fatalf("unexpected revisions: revised=%d proposed=%d", revised.Revision, proposed.Revision)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRecovery bool
+	for _, event := range events {
+		if event.Type == "recovery_started" {
+			sawRecovery = true
+		}
+	}
+	if !sawRecovery {
+		t.Fatalf("concurrent lifecycle event missing after retry: %+v", events)
+	}
+}
+
+type casOnlyRecords struct {
+	inner *delegationMemoryRecords
+}
+
+func (s *casOnlyRecords) Get(ctx context.Context, bucket, key string) (records.Document, error) {
+	return s.inner.Get(ctx, bucket, key)
+}
+
+func (s *casOnlyRecords) List(ctx context.Context, bucket string) ([]records.Document, error) {
+	return s.inner.List(ctx, bucket)
+}
+
+func (s *casOnlyRecords) Put(ctx context.Context, bucket, key string, value any) error {
+	return s.inner.Put(ctx, bucket, key, value)
+}
+
+func (s *casOnlyRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	return s.inner.CAS(ctx, bucket, key, version, value)
+}
+
+func TestPlanTransitionRequiresAtomicBatchCAS(t *testing.T) {
+	ctx := context.Background()
+	base := newDelegationMemoryRecords()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{{ID: "node", Owner: "child", State: "review", Attempt: 1}}}
+	if err := base.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(&casOnlyRecords{inner: base}, 1, 1)
+	if _, err := work.updateDelegationPlan(ctx, "root", func(current *DelegationPlan) error {
+		current.Nodes[0].State = "accepted"
+		return nil
+	}); err == nil {
+		t.Fatal("expected non-batching store to be rejected")
+	}
+	unchanged, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged.Nodes[0].State != "review" {
+		t.Fatalf("non-batching store committed transition: %+v", unchanged.Nodes[0])
+	}
+}
+
 func TestLegacyEventInitializationPreservesReportedCursor(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()
