@@ -16,7 +16,8 @@ without invoking them. `/tools` inspects the live registry. `tools call <name>
 | Family | Examples | Limits |
 | --- | --- | --- |
 | Filesystem | read_file, write_file, edit, patch, list_directory, search | Canonical workspace checks, bounded results, operation-bound file previews |
-| Process | bash | Tool timeout, cancellation/tree cleanup, conservative mutation policy; use it for Git commands |
+| Process | bash | Tool timeout, cancellation/tree cleanup, conservative mutation policy; use it for mutating Git commands (`commit`, `checkout`, `branch`) and general shell tasks |
+| Git (read-only) | git_status, git_diff, git_log, git_show, git_history, git_blame, git_search_history | `git` pack; read-only inspection allowed in `read-only`/`plan`/reviewer and scoped delegation runs; mutating Git tools are not mounted |
 | Search | search_text, search_ast, outline, find_files | rg fallback; ast-grep optional and never auto-installed |
 | Semantic navigation | definition, references, hover, symbols, callers/callees | Scoped lazy LSP; external server/capabilities required |
 | Tasks/children | task_create/refine/start/complete/list, subagent_spawn/list/wait/cancel/plan/review/post/read | Persisted IDs, process-owned children and shared reservation/write limits |
@@ -48,18 +49,28 @@ or a dependency graph. The scheduler starts independent
 assignments after validating the graph and workspace scopes. A parent reviews
 each delivery with `subagent_review` using `node_id`, `decision`, `evidence` and
 `attempt` (defaults to 1). An acceptance unlocks dependent work. Rejection
-requires a reason. Submit a revised graph with one fresh ID per rejected node,
-the same `task_id` and updated dependencies. Keep other committed nodes intact.
-The parent can take over by setting `owner` to `parent`. Prior results remain
-available for inspection in the session. Use `subagent_list` to inspect the current attempt before reviewing a recovered run.
-For planned delegations, `subagent_list` adds the current `SupervisionSnapshot`
-as a JSON content block. In the ordinary case, its first content block and
-`Details` remain the legacy child array. While a no-progress diagnostic is
-active, that first block and `Details` remain the legacy object containing
-`children` and `no_progress`. The supervision projection includes parent-owned
-current attempts as well as archived child attempts; only non-archived
-assignments are active for review or synthesis. The tool descriptor and legacy
-response shapes remain unchanged.
+requires a reason. Use
+`subagent_retry` with a correction to start another attempt, or
+`subagent_takeover` to continue the assignment locally. Both use its current
+`node_id`, plan `revision` and `attempt`. A revised graph with a fresh ID
+is available when changing the assignment itself. Preserve its `task_id`
+and update dependencies while keeping other committed nodes intact.
+
+In the current generation, planned `subagent_list` responses lead with the
+supervision projection, with current assignments before archived attempts.
+`Details` retains the child array or the `children` and `no_progress` object.
+Earlier generations retain the legacy block order. After a takeover, use
+the parent-owned attempt in this projection to continue locally and submit
+`subagent_review` with verified evidence. Three attempts to finish with
+the same pending parent work stop the run in a recoverable state. Listing
+or waiting for settled children does not reset that count.
+
+Structured child deliveries use exactly four fields. `status` is
+`ready_for_review`, `partial` or `blocked`. `summary` is a non-empty string,
+and `findings` and `evidence` are arrays of strings. Reviewable results
+require an evidence entry. Put checks and blockers in the summary or
+evidence. Supervision exposes a safe `delivery_diagnostic` for invalid
+results without echoing the returned content.
 
 The parent can abandon an unaccepted assignment only when its plan node was
 declared with `optional: true` (`optional` defaults to `false`). Use
@@ -117,9 +128,13 @@ not backfill a missing session index. Delegation event inspection accepts
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`
 covers the directory and its descendants. File patterns such as
-`docs/validation-*.md` match individual `read_file` requests. Use file and search
-tools for narrow scoped reviews. `bash` has no path-level scope and is rejected
-for scoped child assignments.
+`docs/validation-*.md` match individual `read_file` and path-scoped Git read
+requests. Use file, search and read-only Git tools (`git_status`, `git_diff`,
+`git_log`, `git_show`, `git_history`, `git_blame`, `git_search_history`) for
+scoped reviews; repo-wide Git reads (`git_status`, or `git_diff`/`git_log`/
+`git_show`/`git_history`/`git_search_history` without path filters) require
+`read_scope` covering `"."`. `bash` has no path-level scope, is hidden from
+constrained assignment tool schemas, and is rejected for scoped assignments.
 
 `subagent_post` publishes a finding, decision, blocker or question.
 Omit `to` for a tree-wide post or specify a member run ID for private delivery.

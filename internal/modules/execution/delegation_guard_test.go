@@ -396,3 +396,200 @@ func TestUnknownToolsCannotClaimGitReadCapability(t *testing.T) {
 		}
 	}
 }
+
+func TestDelegationScopeGitReadTools(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: workspace}
+	guard := &Guard{Workspace: workspace, Work: work}
+
+	if _, err := work.SubmitDelegationPlan(ctx, "root", DelegationPlan{
+		Decision: "delegate",
+		Reason:   "review and integrate changes",
+		Nodes: []DelegationNode{
+			{ID: "parent-work", Owner: "parent", Objective: "integrate", Deliverable: "diff", ReadScope: []string{"internal/a"}, WriteScope: []string{"internal/a"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fullChild := Child{ID: "child-full", ParentID: "parent-a", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", fullChild.ID, fullChild); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, fullChild.ParentID, DelegationPlan{
+		ParentID: fullChild.ParentID,
+		Nodes:    []DelegationNode{{ID: "review-all", Owner: "child", ChildID: fullChild.ID, State: "running", ReadScope: []string{"."}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	narrowChild := Child{ID: "child-narrow", ParentID: "parent-b", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", narrowChild.ID, narrowChild); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, narrowChild.ParentID, DelegationPlan{
+		ParentID: narrowChild.ParentID,
+		Nodes:    []DelegationNode{{ID: "review-narrow", Owner: "child", ChildID: narrowChild.ID, State: "running", ReadScope: []string{"internal/a", "docs/validation-*.md"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		runID string
+		name  string
+		args  string
+		ok    bool
+	}{
+		{"root", "git_status", `{}`, true},
+		{"root", "git_diff", `{}`, true},
+		{"root", "git_diff", `{"paths":["docs/other.md"]}`, true},
+		{"root", "git_log", `{}`, true},
+		{"root", "git_diff", `{"cwd":"../outside"}`, false},
+
+		{"child-full", "git_status", `{}`, true},
+		{"child-full", "git_diff", `{}`, true},
+		{"child-full", "git_log", `{"max_count":5}`, true},
+		{"child-full", "git_show", `{"commit":"HEAD"}`, true},
+		{"child-full", "git_history", `{"path":"internal/a/x.go"}`, true},
+		{"child-full", "git_blame", `{"path":"internal/a/x.go"}`, true},
+		{"child-full", "git_search_history", `{"query":"foo"}`, true},
+		{"child-full", "git_diff", `{"paths":["../escape.go"]}`, false},
+		{"child-full", "git_diff", `{"paths":[":(top)internal/a/x.go"]}`, false},
+		{"child-full", "git_commit", `{"message":"nope"}`, false},
+		{"child-full", "bash", `{"command":"git status"}`, false},
+
+		{"child-narrow", "git_status", `{}`, false},
+		{"child-narrow", "git_status", `{"cwd":"internal/a"}`, false},
+		{"child-narrow", "git_status", `{"paths":["internal/a"]}`, false},
+		{"child-narrow", "git_diff", `{}`, false},
+		{"child-narrow", "git_diff", `{"cwd":"internal/a"}`, false},
+		{"child-narrow", "git_diff", `{"paths":["internal/a/x.go"]}`, true},
+		{"child-narrow", "git_diff", `{"cwd":"internal","paths":["a/x.go"]}`, true},
+		{"child-narrow", "git_diff", `{"paths":["internal/a/x.go","internal/b/y.go"]}`, false},
+		{"child-narrow", "git_diff", `{"paths":["internal/b/y.go"]}`, false},
+		{"child-narrow", "git_diff", `{"paths":[":(top)internal/a/x.go"]}`, false},
+		{"child-narrow", "git_diff", `{"cwd":"../outside","paths":["a/x.go"]}`, false},
+		{"child-narrow", "git_diff", `{"paths":["docs/validation-05.md"]}`, true},
+		{"child-narrow", "git_diff", `{"paths":["docs/other.md"]}`, false},
+		{"child-narrow", "git_log", `{}`, false},
+		{"child-narrow", "git_log", `{"paths":["internal/a"]}`, true},
+		{"child-narrow", "git_log", `{"paths":["internal/b"]}`, false},
+		{"child-narrow", "git_show", `{"commit":"HEAD"}`, false},
+		{"child-narrow", "git_show", `{"commit":"HEAD","path":"internal/a/x.go"}`, true},
+		{"child-narrow", "git_show", `{"commit":"HEAD","path":"internal/b/x.go"}`, false},
+		{"child-narrow", "git_history", `{}`, false},
+		{"child-narrow", "git_history", `{"path":"internal/a/x.go"}`, true},
+		{"child-narrow", "git_history", `{"path":"internal/b/x.go"}`, false},
+		{"child-narrow", "git_blame", `{"path":"docs/validation-05.md"}`, true},
+		{"child-narrow", "git_blame", `{"path":"docs/other.md"}`, false},
+		{"child-narrow", "git_search_history", `{"query":"foo"}`, false},
+		{"child-narrow", "git_search_history", `{"query":"foo","path":"internal/a"}`, true},
+		{"child-narrow", "git_search_history", `{"query":"foo","path":"internal/b"}`, false},
+	} {
+		err := guard.validateDelegationScope(ctx, tools.ToolRequest{
+			RunID:     tc.runID,
+			Name:      tc.name,
+			Arguments: json.RawMessage(tc.args),
+		})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %s %s allowed=%v, want %v (err=%v)", tc.runID, tc.name, tc.args, err == nil, tc.ok, err)
+		}
+	}
+}
+
+func TestGuardFilterToolsContextHidesDisallowedScopedTools(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	store := newDelegationMemoryRecords()
+	work := NewWork(store, 2, 1)
+	work.Service = &Service{Workspace: workspace}
+	guard := &Guard{Workspace: workspace, Work: work}
+
+	advertised := []ai.Tool{
+		{Name: "read_file"},
+		{Name: "write_file"},
+		{Name: "edit"},
+		{Name: "patch"},
+		{Name: "bash"},
+		{Name: "search_text"},
+		{Name: "git_status"},
+		{Name: "git_diff"},
+		{Name: "git_log"},
+		{Name: "subagent_list"},
+		{Name: "subagent_review"},
+	}
+
+	if got := toolNames(guard.FilterToolsContext(ctx, "unconstrained", advertised)); !strings.Contains(got, "bash") || !strings.Contains(got, "write_file") || !strings.Contains(got, "git_status") {
+		t.Fatalf("unconstrained filtered tools = %q", got)
+	}
+
+	roChild := Child{ID: "child-ro", ParentID: "root-ro", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", roChild.ID, roChild); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, roChild.ParentID, DelegationPlan{
+		ParentID: roChild.ParentID,
+		Nodes:    []DelegationNode{{ID: "review", Owner: "child", ChildID: roChild.ID, State: "running", ReadScope: []string{"."}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	roFiltered := guard.FilterToolsContext(ctx, roChild.ID, advertised)
+	for _, tool := range roFiltered {
+		switch tool.Name {
+		case "bash", "write_file", "edit", "patch":
+			t.Fatalf("read-only child advertised disallowed tool %q: %q", tool.Name, toolNames(roFiltered))
+		}
+	}
+	if got := toolNames(roFiltered); !strings.Contains(got, "read_file") || !strings.Contains(got, "git_status") || !strings.Contains(got, "git_diff") {
+		t.Fatalf("read-only child missing read/git tools: %q", got)
+	}
+
+	rwChild := Child{ID: "child-rw", ParentID: "root-rw", Depth: 1, Status: ChildRunning}
+	if err := store.Put(ctx, "children", rwChild.ID, rwChild); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, delegationPlanKind, rwChild.ParentID, DelegationPlan{
+		ParentID: rwChild.ParentID,
+		Nodes:    []DelegationNode{{ID: "edit", Owner: "child", ChildID: rwChild.ID, State: "running", ReadScope: []string{"internal"}, WriteScope: []string{"internal"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rwFiltered := toolNames(guard.FilterToolsContext(ctx, rwChild.ID, advertised))
+	if strings.Contains(rwFiltered, "bash") {
+		t.Fatalf("write-scoped child advertised bash: %q", rwFiltered)
+	}
+	if !strings.Contains(rwFiltered, "write_file") || !strings.Contains(rwFiltered, "git_diff") {
+		t.Fatalf("write-scoped child missing write/git tools: %q", rwFiltered)
+	}
+
+	if _, err := work.SubmitDelegationPlan(ctx, "parent-ro", DelegationPlan{
+		Decision: "delegate",
+		Reason:   "supervise read-only review",
+		Nodes:    []DelegationNode{{ID: "synth", Owner: "parent", Objective: "synthesize", Deliverable: "report", ReadScope: []string{"."}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parentRO := toolNames(guard.FilterToolsContext(ctx, "parent-ro", advertised))
+	if strings.Contains(parentRO, "bash") || strings.Contains(parentRO, "write_file") {
+		t.Fatalf("read-only parent assignment advertised bash/write_file: %q", parentRO)
+	}
+	if !strings.Contains(parentRO, "git_status") || !strings.Contains(parentRO, "git_diff") || !strings.Contains(parentRO, "subagent_review") {
+		t.Fatalf("read-only parent assignment missing git/delegation tools: %q", parentRO)
+	}
+
+	guard.SetLegacyGitRead("legacy-pre-git", true)
+	legacyTools := toolNames(guard.FilterToolsContext(ctx, "legacy-pre-git", advertised))
+	if strings.Contains(legacyTools, "git_status") || strings.Contains(legacyTools, "git_diff") || strings.Contains(legacyTools, "git_log") {
+		t.Fatalf("legacy pre-git run advertised git tools: %q", legacyTools)
+	}
+	called := false
+	if _, err := guard.Middleware(ctx, tools.ToolRequest{RunID: "legacy-pre-git", Name: "git_status"}, tools.ToolDescriptor{Name: "git_status"}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err == nil || called {
+		t.Fatalf("legacy pre-git run executed git_status: called=%v err=%v", called, err)
+	}
+}

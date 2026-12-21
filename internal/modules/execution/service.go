@@ -36,6 +36,7 @@ type Service struct {
 	PreOptionalPlanGenerationSource  func() string
 	PreRetryGenerationSource         func() string
 	PreCloseGenerationSource         func() string
+	PreGitReadGenerationSource       func() string
 	cursorKeyOnce                    sync.Once
 	cursorKey                        []byte
 	cursorKeyErr                     error
@@ -264,10 +265,12 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
 			isPreRead := s.preContextRead(metadata.ToolGeneration)
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !isPreRead)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !s.preGitRead(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
 			s.Guard.SetLegacyContextRead(id, isPreRead)
 			defer s.Guard.SetLegacyContextRead(id, false)
+			s.Guard.SetLegacyGitRead(id, metadata.ToolGeneration != "" && s.toolGeneration() != "" && metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration))
+			defer s.Guard.SetLegacyGitRead(id, false)
 		}
 		s.Guard.SetProfile(id, profile)
 		defer s.Guard.ClearProfile(id)

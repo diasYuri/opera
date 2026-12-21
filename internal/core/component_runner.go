@@ -65,7 +65,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 					return nil, errors.New("thinking is unsupported by the selected model")
 				}
 				if guard != nil {
-					request.Context.Tools = guard.FilterTools(request.Options.RunID, request.Context.Tools)
+					request.Context.Tools = guard.FilterToolsContext(ctx, request.Options.RunID, request.Context.Tools)
 				}
 				durableLen := -1
 				if a != nil {

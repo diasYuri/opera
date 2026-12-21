@@ -43,7 +43,7 @@ func TestToolPackSelectionAllowsCustomPackAndRejectsInvalidSelection(t *testing.
 	})
 	var registered int
 	custom := ToolPack{ID: "custom", Register: func(context.Context, *tools.Registry, ToolPackContext) error { registered++; return nil }}
-	disabled := []string{"filesystem", "shell", "code-search", "lsp", "skills", "work", "user-question", "web-search"}
+	disabled := []string{"filesystem", "shell", "code-search", "git", "lsp", "skills", "work", "user-question", "web-search"}
 	if err := registerToolPacks(context.Background(), registry, ToolPackContext{}, []ToolPack{custom}, disabled); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestWebSearchToolPackRegistersAuditedCitationTool(t *testing.T) {
 		}
 	})
 	provider := &fakeSearchProvider{}
-	disabled := []string{"filesystem", "shell", "code-search", "lsp", "skills", "work", "user-question"}
+	disabled := []string{"filesystem", "shell", "code-search", "git", "lsp", "skills", "work", "user-question"}
 	if err := registerToolPacks(context.Background(), registry, ToolPackContext{Search: provider}, nil, disabled); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	)
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"session-context", "work"},
+		DisabledToolPacks: []string{"session-context", "git", "work"},
 		ToolPacks:         []ToolPack{noteOnlyPack, preTakeoverWorkPack("legacy-work-no-takeover")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
@@ -353,7 +353,7 @@ func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"takeover.txt","content":"legacy ok"}`))
 	runtime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"work"},
+		DisabledToolPacks: []string{"git", "work"},
 		ToolPacks:         []ToolPack{preTakeoverWorkPack("legacy-work-no-takeover")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
@@ -438,7 +438,7 @@ func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"retry-generation.txt","content":"legacy ok"}`))
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"work"},
+		DisabledToolPacks: []string{"git", "work"},
 		ToolPacks:         []ToolPack{preRetryWorkPack("legacy-work-no-retry")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
@@ -523,7 +523,7 @@ func TestPreCloseCheckpointResumesApprovedWriteAndDelegationTools(t *testing.T) 
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"pre-close-approved.txt","content":"approved"}`))
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"work"},
+		DisabledToolPacks: []string{"git", "work"},
 		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-pre-close", "subagent_close")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
@@ -585,7 +585,7 @@ func TestPreOptionalPlanWithCloseCheckpointResumesApprovedWrite(t *testing.T) {
 	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"pre-optional-close.txt","content":"approved"}`))
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"work"},
+		DisabledToolPacks: []string{"git", "work"},
 		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-pre-optional-close")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
@@ -625,7 +625,7 @@ func TestPreOptionalPlanWithCloseCheckpointResumesApprovedWrite(t *testing.T) {
 	if err != nil || string(data) != "approved" {
 		t.Fatalf("approved write_file did not execute after pre-optional close resume: %q %v", data, err)
 	}
-	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"}, nil)
+	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"}, []string{"git_status", "git_diff"})
 	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
 }
 
@@ -637,9 +637,9 @@ func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
 		present    []string
 		absent     []string
 	}{
-		{name: "pre-close", excluded: []string{"subagent_close"}, generation: "close", present: []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"}, absent: []string{"subagent_close"}},
-		{name: "pre-retry", excluded: []string{"subagent_retry", "subagent_close"}, generation: "retry", present: []string{"subagent_plan", "subagent_review", "subagent_takeover"}, absent: []string{"subagent_retry", "subagent_close"}},
-		{name: "pre-takeover", excluded: []string{"subagent_takeover", "subagent_retry", "subagent_close"}, generation: "takeover", present: []string{"subagent_plan", "subagent_review"}, absent: []string{"subagent_takeover", "subagent_retry", "subagent_close"}},
+		{name: "pre-close", excluded: []string{"subagent_close"}, generation: "close", present: []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"}, absent: []string{"subagent_close", "git_status", "git_diff"}},
+		{name: "pre-retry", excluded: []string{"subagent_retry", "subagent_close"}, generation: "retry", present: []string{"subagent_plan", "subagent_review", "subagent_takeover"}, absent: []string{"subagent_retry", "subagent_close", "git_status", "git_diff"}},
+		{name: "pre-takeover", excluded: []string{"subagent_takeover", "subagent_retry", "subagent_close"}, generation: "takeover", present: []string{"subagent_plan", "subagent_review"}, absent: []string{"subagent_takeover", "subagent_retry", "subagent_close", "git_status", "git_diff"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -647,7 +647,7 @@ func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
 			oldProvider := &blockingCheckpointProvider{FakeProvider: providertest.NewFakeProvider(), entered: make(chan struct{}, 1)}
 			oldRuntime, err := Open(ctx, cfg, Options{
 				Profile:           ProfileHeadless,
-				DisabledToolPacks: []string{"work"},
+				DisabledToolPacks: []string{"git", "work"},
 				ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-"+test.name, test.excluded...)},
 				ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 					return oldProvider, nil

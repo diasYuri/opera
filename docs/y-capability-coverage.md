@@ -153,16 +153,16 @@ persistence, queue and evidence requirements:
 | T05 | tools.RegisterFilesystem → edit | none | yes: coding mutate | tools inspect; agent tool edit | A | harness/tools / F2–F3 | edit descriptor/schema/behavior fixture + policy/queue/cancel assertion | exact replacement and approved diff | verified coding/worker fixtures |
 | T06 | tools.RegisterFilesystem → patch | none | yes: coding mutate | tools inspect; agent tool patch | A | harness/tools / F2–F3 | patch descriptor/schema/behavior fixture + policy/queue/cancel assertion | validated patch and atomic failure | verified coding/worker fixtures |
 | T07 | tools.RegisterShell → bash (Opera renames the public Y descriptor) | none | yes: coding mutate | tools inspect; agent tool bash | A | harness/tools / F2–F3 | bounded command, timeout, cancellation and process-tree cleanup | explicit shell mode; output capped | registered by Opera; SDK descriptor remains run_command |
-| T08 | tools.RegisterGit → git_status | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T09 | tools.RegisterGit → git_diff | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T10 | tools.RegisterGit → git_log | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T11 | tools.RegisterGit → git_branch | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T12 | tools.RegisterGit → git_checkout | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T13 | tools.RegisterGit → git_commit | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T14 | tools.RegisterGit → git_show | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T15 | tools.RegisterGit → git_history | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T16 | tools.RegisterGit → git_blame | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
-| T17 | tools.RegisterGit → git_search_history | none | no: Git tools are not mounted | bash | A | harness/tools / F2–F3 | not registered in the standard Opera tool registry | requires Git executable | public Y capability retained; use bash |
+| T08 | tools.RegisterGit → git_status | none | yes: coding read (`git` pack) | tools inspect; agent tool git_status | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T09 | tools.RegisterGit → git_diff | none | yes: coding read (`git` pack) | tools inspect; agent tool git_diff | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T10 | tools.RegisterGit → git_log | none | yes: coding read (`git` pack) | tools inspect; agent tool git_log | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T11 | tools.RegisterGit → git_branch | none | no: mutating Git tools are not mounted | bash | A | harness/tools / F2–F3 | explicitly excluded from the default Opera `git` pack | requires Git executable | public Y capability retained; use bash |
+| T12 | tools.RegisterGit → git_checkout | none | no: mutating Git tools are not mounted | bash | A | harness/tools / F2–F3 | explicitly excluded from the default Opera `git` pack | requires Git executable | public Y capability retained; use bash |
+| T13 | tools.RegisterGit → git_commit | none | no: mutating Git tools are not mounted | bash | A | harness/tools / F2–F3 | explicitly excluded from the default Opera `git` pack | requires Git executable | public Y capability retained; use bash |
+| T14 | tools.RegisterGit → git_show | none | yes: coding read (`git` pack) | tools inspect; agent tool git_show | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T15 | tools.RegisterGit → git_history | none | yes: coding read (`git` pack) | tools inspect; agent tool git_history | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T16 | tools.RegisterGit → git_blame | none | yes: coding read (`git` pack) | tools inspect; agent tool git_blame | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
+| T17 | tools.RegisterGit → git_search_history | none | yes: coding read (`git` pack) | tools inspect; agent tool git_search_history | A | harness/tools / F2–F3 | `TestGitReadToolPackRegistersOnlyReadToolsAndExecutesUnderReadOnlyAndAsk`, `TestDelegationScopeGitReadTools` | requires Git executable | mounted read-only in default `git` pack; scoped for delegation |
 | T18 | tools.RegisterCodeSearch → search_text | none | yes: coding mutate | tools inspect; agent tool search_text | A | harness/tools / F2–F3 | search_text descriptor/schema/behavior fixture + policy/queue/cancel assertion | external rg process conservatively queued; explicit built-in fallback | implemented; shared F3 policy/store/queue |
 | T19 | tools.RegisterCodeSearch → search_ast | none | yes: coding mutate | tools inspect; agent tool search_ast | A | harness/tools / F2–F3 | search_ast descriptor/schema/behavior fixture + policy/queue/cancel assertion | external ast-grep required; no silent text-equivalence claim | implemented; shared F3 policy/store/queue |
 | T20 | tools.RegisterCodeSearch → outline | none | yes: coding mutate | tools inspect; agent tool outline | A | harness/tools / F2–F3 | outline descriptor/schema/behavior fixture + policy/queue/cancel assertion | external AST tooling; inspect actual parser support | implemented; shared F3 policy/store/queue |
@@ -177,11 +177,15 @@ persistence, queue and evidence requirements:
 | T29 | tools.RegisterLSP → document_symbols | feature_lsp | yes: coding read | tools inspect; agent tool document_symbols | A | harness/tools / F2–F3 | document_symbols descriptor/schema/behavior fixture + policy/queue/cancel assertion | nested symbols | implemented; shared F3 policy/store/queue |
 | T30 | tools.RegisterLSP → workspace_symbols | feature_lsp | yes: coding read | tools inspect; agent tool workspace_symbols | A | harness/tools / F2–F3 | workspace_symbols descriptor/schema/behavior fixture + policy/queue/cancel assertion | language-specific server | implemented; shared F3 policy/store/queue |
 
-The published SDK exposes 30 built-in coding tools. Opera mounts 20: T01–T07 and
-T18–T30, with the shell descriptor exposed as `bash`; T08–T17 remain public Y
-capabilities but are not registered in the standard Opera tool registry. The
-`bash` process tool is conservatively treated as mutating and cannot be used in
-scoped child assignments. F0 `TestPublicToolCatalog` verifies the SDK's 30
+The published SDK exposes 30 built-in coding tools. Opera mounts 27: T01–T10
+and T14–T30, with the shell descriptor exposed as `bash` and the seven
+read-only Git tools (`git_status`, `git_diff`, `git_log`, `git_show`,
+`git_history`, `git_blame`, `git_search_history`) exposed via the default `git`
+pack; mutating Git tools (T11–T13: `git_branch`, `git_checkout`, `git_commit`)
+remain public Y capabilities and are not registered in the standard Opera tool
+registry. The `bash` process tool is conservatively treated as mutating, is
+hidden from constrained delegation tool schemas, and cannot be used in scoped
+delegation assignments. F0 `TestPublicToolCatalog` verifies the SDK's 30
 descriptors without invoking a tool or starting a language server; it does not
 describe the active Opera registry. Extension-provided task/subagent/
 memory/MCP/WASM tools are represented by their registration families and expanded

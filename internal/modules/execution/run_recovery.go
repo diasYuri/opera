@@ -37,6 +37,10 @@ func (s *Service) preRetry(generation string) bool {
 	return generation != "" && s.PreRetryGenerationSource != nil && generation == s.PreRetryGenerationSource()
 }
 
+func (s *Service) preGitRead(generation string) bool {
+	return generation != "" && s.PreGitReadGenerationSource != nil && generation == s.PreGitReadGenerationSource()
+}
+
 func (s *Service) withoutContext(generation string) bool {
 	return generation != "" && s.WithoutContextGenerationSource != nil && generation == s.WithoutContextGenerationSource()
 }
@@ -54,6 +58,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 			!s.preOptionalPlan(metadata.ToolGeneration) &&
 			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preClose(metadata.ToolGeneration) &&
+			!s.preGitRead(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
 			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")

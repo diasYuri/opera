@@ -14,7 +14,33 @@ import (
 	"github.com/diasYuri/y/pkg/policy"
 )
 
+var gitReadToolNames = []string{
+	"git_status",
+	"git_diff",
+	"git_log",
+	"git_show",
+	"git_history",
+	"git_blame",
+	"git_search_history",
+}
+
+func GitReadToolNames() []string {
+	return append([]string(nil), gitReadToolNames...)
+}
+
+func IsGitReadTool(name string) bool {
+	switch name {
+	case "git_status", "git_diff", "git_log", "git_show", "git_history", "git_blame", "git_search_history":
+		return true
+	default:
+		return false
+	}
+}
+
 func mutation(name string) bool {
+	if IsGitReadTool(name) {
+		return false
+	}
 	switch name {
 	case SessionContextNote, "skill_catalog", "skill_load", "skill_resource":
 		return false

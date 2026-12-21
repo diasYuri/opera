@@ -98,6 +98,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.PreOptionalPlanGenerationSource = extensions.PreOptionalPlanGeneration
 		service.PreRetryGenerationSource = extensions.PreRetryGeneration
 		service.PreCloseGenerationSource = extensions.PreCloseGeneration
+		service.PreGitReadGenerationSource = extensions.PreGitReadGeneration
 		if !opts.Management {
 			service.ModelInfo = resolveModelInfo(ctx, opts.ProviderCatalog, visionProvider, cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}

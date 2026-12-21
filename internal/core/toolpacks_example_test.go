@@ -10,7 +10,7 @@ import (
 func Example_customToolPack() {
 	registry := tools.NewRegistry()
 	defer func() { _ = registry.Close(context.Background()) }()
-	disabled := []string{"filesystem", "shell", "code-search", "lsp", "skills", "work", "user-question"}
+	disabled := []string{"filesystem", "shell", "code-search", "git", "lsp", "skills", "work", "user-question"}
 	pack := ToolPack{ID: "greeting", Register: func(_ context.Context, registry *tools.Registry, _ ToolPackContext) error {
 		return registry.Add(tools.ToolDescriptor{Name: "greet", Description: "Return a greeting", InputSchema: []byte(`{"type":"object","properties":{},"additionalProperties":false}`)}, tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
 			return tools.ToolResponse{Content: []tools.ContentBlock{{Type: tools.ContentText, Text: "hello from a replaceable pack"}}}, nil

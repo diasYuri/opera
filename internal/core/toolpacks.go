@@ -38,6 +38,7 @@ func defaultToolPacks() []ToolPack {
 			return tools.RegisterFilesystem(r, tools.FilesystemOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
 		}},
 		{ID: "shell", Register: registerBash},
+		{ID: "git", Register: registerGitRead},
 		{ID: "code-search", Register: func(_ context.Context, r *tools.Registry, c ToolPackContext) error {
 			return tools.RegisterCodeSearch(r, tools.CodeSearchOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: c.Policy, Limits: c.Limits})
 		}},
@@ -67,6 +68,53 @@ func defaultToolPacks() []ToolPack {
 			return err
 		}},
 	}
+}
+
+type gitReadToolNameKey struct{}
+
+func registerGitRead(ctx context.Context, registry *tools.Registry, c ToolPackContext) error {
+	gitRegistry := tools.NewRegistry()
+	policy := c.Policy
+	if policy != nil {
+		policy = tools.PolicyFunc(func(ctx context.Context, request tools.PolicyRequest) (tools.PolicyDecision, error) {
+			if request.ToolName == "git" && request.Capability == string(tools.CapabilityGitRead) && !request.Sensitive {
+				if toolName, ok := ctx.Value(gitReadToolNameKey{}).(string); ok && execution.IsGitReadTool(toolName) {
+					request.ToolName = toolName
+				}
+			}
+			return c.Policy.Decide(ctx, request)
+		})
+	}
+	if err := tools.RegisterGit(gitRegistry, tools.GitOptions{WorkspaceRoot: c.Config.Paths.Workspace, Policy: policy, Limits: c.Limits}); err != nil {
+		return errors.Join(err, gitRegistry.Close(context.WithoutCancel(ctx)))
+	}
+	type gitEntry struct {
+		descriptor tools.ToolDescriptor
+		handler    tools.ToolHandler
+	}
+	names := execution.GitReadToolNames()
+	entries := make([]gitEntry, 0, len(names))
+	for _, name := range names {
+		descriptor, handler, ok := gitRegistry.Get(name)
+		if !ok {
+			return errors.Join(fmt.Errorf("Y git registration omitted %s", name), gitRegistry.Close(context.WithoutCancel(ctx)))
+		}
+		toolName := name
+		inner := handler
+		wrapped := tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
+			return inner.Handle(context.WithValue(ctx, gitReadToolNameKey{}, toolName), req)
+		})
+		entries = append(entries, gitEntry{descriptor: descriptor, handler: wrapped})
+	}
+	if err := registry.AddCloser(gitRegistry.Close); err != nil {
+		return errors.Join(err, gitRegistry.Close(context.WithoutCancel(ctx)))
+	}
+	for _, entry := range entries {
+		if err := registry.Add(entry.descriptor, entry.handler); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func registerBash(ctx context.Context, registry *tools.Registry, c ToolPackContext) error {

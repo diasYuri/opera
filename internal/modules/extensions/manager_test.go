@@ -64,7 +64,9 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 		noop := tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
 			return tools.ToolResponse{}, nil
 		})
-		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"} {
+		names := []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"}
+		names = append(names, execution.GitReadToolNames()...)
+		for _, name := range names {
 			if excludedNames[name] {
 				continue
 			}
@@ -76,6 +78,7 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		manager.PreGitReadView = func(context.Context, string, string) bool { return true }
 		manager.PreTakeoverView = func(context.Context, string, string) bool { return true }
 		manager.PreRetryView = func(context.Context, string, string) bool { return true }
 		manager.PreCloseView = func(context.Context, string, string) bool { return true }
@@ -91,11 +94,13 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 		return manager, registry
 	}
 
+	gitTools := execution.GitReadToolNames()
 	current, _ := makeManager()
-	preClose, preCloseRegistry := makeManager("subagent_close")
-	preRetry, _ := makeManager("subagent_retry", "subagent_close")
-	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close")
-	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close", execution.SessionContextReadToolName)
+	preGitRead, _ := makeManager(gitTools...)
+	preClose, preCloseRegistry := makeManager(append([]string{"subagent_close"}, gitTools...)...)
+	preRetry, _ := makeManager(append([]string{"subagent_retry", "subagent_close"}, gitTools...)...)
+	preTakeover, _ := makeManager(append([]string{"subagent_takeover", "subagent_retry", "subagent_close"}, gitTools...)...)
+	preContextRead, _ := makeManager(append([]string{"subagent_takeover", "subagent_retry", "subagent_close", execution.SessionContextReadToolName}, gitTools...)...)
 	if _, _, ok := preCloseRegistry.Get("subagent_takeover"); !ok {
 		t.Fatal("pre-close composition omitted subagent_takeover")
 	}
@@ -104,6 +109,9 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 	}
 	if _, _, ok := preCloseRegistry.Get("subagent_close"); ok {
 		t.Fatal("pre-close composition registered subagent_close")
+	}
+	if got := current.PreGitReadGeneration(); got != preGitRead.ToolGeneration() {
+		t.Fatalf("pre-git-read generation = %q, genuine pre-git-read composition = %q", got, preGitRead.ToolGeneration())
 	}
 	if got := current.PreCloseGeneration(); got != preClose.ToolGeneration() {
 		t.Fatalf("pre-close generation = %q, genuine pre-close composition = %q", got, preClose.ToolGeneration())

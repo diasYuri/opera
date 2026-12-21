@@ -24,6 +24,7 @@ type Guard struct {
 	profiles          map[string]AgentProfile
 	legacyContext     map[string]bool
 	legacyContextRead map[string]bool
+	legacyGitRead     map[string]bool
 	contextReadGrants map[string]ContextReadRootGrant
 	delegationModes   map[string]delegationAccess
 }
@@ -74,6 +75,19 @@ func (g *Guard) SetLegacyContextRead(run string, legacy bool) {
 		g.legacyContextRead[run] = true
 	} else {
 		delete(g.legacyContextRead, run)
+	}
+}
+
+func (g *Guard) SetLegacyGitRead(run string, legacy bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if legacy {
+		if g.legacyGitRead == nil {
+			g.legacyGitRead = make(map[string]bool)
+		}
+		g.legacyGitRead[run] = true
+	} else {
+		delete(g.legacyGitRead, run)
 	}
 }
 
@@ -172,22 +186,35 @@ func (g *Guard) ClearProfile(id string) {
 	delete(g.profiles, id)
 }
 
-// FilterTools returns the tool schemas advertised to one run after intersecting
-// its RuntimeMode and AgentProfile constraints. Middleware still enforces the
-// same constraints when a tool is invoked.
 func (g *Guard) FilterTools(runID string, advertised []ai.Tool) []ai.Tool {
+	return g.FilterToolsContext(context.Background(), runID, advertised)
+}
+
+func (g *Guard) FilterToolsContext(ctx context.Context, runID string, advertised []ai.Tool) []ai.Tool {
 	g.mu.Lock()
 	mode, hasMode := g.modes[runID]
 	profile, hasProfile := g.profiles[runID]
 	legacy := g.legacyContext[runID]
 	legacyRead := g.legacyContextRead[runID]
+	legacyGit := g.legacyGitRead[runID]
 	delegationMode, hasDelegationMode := g.delegationModes[runID]
 	g.mu.Unlock()
-	if !hasMode && !hasProfile && !legacy && !legacyRead && !hasDelegationMode {
+	var scope delegationRunScope
+	hasScope := false
+	if g.Work != nil && runID != "" {
+		if resolved, err := g.Work.delegationScopeForRun(ctx, runID); err == nil && (resolved.constrained || resolved.localWriteRestricted) {
+			scope = resolved
+			hasScope = true
+		}
+	}
+	if !hasMode && !hasProfile && !legacy && !legacyRead && !legacyGit && !hasDelegationMode && !hasScope {
 		return advertised
 	}
 	filtered := make([]ai.Tool, 0, len(advertised))
 	for _, tool := range advertised {
+		if legacyGit && IsGitReadTool(tool.Name) {
+			continue
+		}
 		if (legacy || legacyRead) && tool.Name == SessionContextReadToolName {
 			continue
 		}
@@ -204,6 +231,9 @@ func (g *Guard) FilterTools(runID string, advertised []ai.Tool) []ai.Tool {
 			continue
 		}
 		if hasProfile && !toolAllowed(profile.Tools, tool.Name) {
+			continue
+		}
+		if hasScope && !delegationScopeAllowsTool(scope, tool.Name) {
 			continue
 		}
 		filtered = append(filtered, tool)
@@ -286,8 +316,12 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 	profile, hasProfile := g.profiles[request.RunID]
 	legacy := g.legacyContext[request.RunID]
 	legacyRead := g.legacyContextRead[request.RunID]
+	legacyGit := g.legacyGitRead[request.RunID]
 	delegationMode, hasDelegationMode := g.delegationModes[request.RunID]
 	g.mu.Unlock()
+	if legacyGit && IsGitReadTool(request.Name) {
+		return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable in this checkpoint generation", request.Name)
+	}
 	if (legacy || legacyRead) && request.Name == SessionContextReadToolName {
 		return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable in this checkpoint generation", request.Name)
 	}

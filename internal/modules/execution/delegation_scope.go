@@ -147,11 +147,36 @@ func validatePathInScope(workspace, name, relative string, allowed []string, wri
 		}
 		pathScope = directoryScope(pathScope)
 		match, _ := path.Match(pathScope, relative)
-		if pathScope == "." || relative == pathScope || strings.HasPrefix(relative, pathScope+"/") || name == "read_file" && relative != "." && match {
+		if pathScope == "." || relative == pathScope || strings.HasPrefix(relative, pathScope+"/") || (name == "read_file" || IsGitReadTool(name)) && relative != "." && match {
 			return nil
 		}
 	}
 	return fmt.Errorf("tool %q path is outside the declared assignment scope", name)
+}
+
+func delegationScopeAllowsTool(scope delegationRunScope, name string) bool {
+	if !scope.constrained && !scope.localWriteRestricted {
+		return true
+	}
+	if isBoardTool(name) || isWorkspaceControlTool(name) {
+		return true
+	}
+	if !isMutatingTool(name) {
+		return true
+	}
+	if !isWorkspaceScopeTool(name) {
+		return false
+	}
+	if scope.inherited && scope.constrained && len(scope.node.WriteScope) == 0 {
+		return false
+	}
+	if scope.localWriteRestricted && len(scope.localWriteScope) == 0 {
+		return false
+	}
+	if !scope.inherited && scope.constrained && len(scope.node.WriteScope) == 0 {
+		return false
+	}
+	return true
 }
 
 func workspaceScopePath(workspace, scope string) (string, error) {
@@ -191,6 +216,9 @@ func (g *Guard) validateWorkspaceRead(request tools.ToolRequest) error {
 }
 
 func isWorkspaceScopeTool(name string) bool {
+	if IsGitReadTool(name) {
+		return true
+	}
 	switch name {
 	case "read_file", "write_file", "edit", "patch", "list_directory", "list_files", "search", "search_text", "search_ast", "outline", "find_files",
 		"definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition":
@@ -473,6 +501,9 @@ func scopedPaths(workspace, name string, raw json.RawMessage) ([]string, bool, e
 	if !isWorkspaceScopeTool(name) {
 		return nil, false, nil
 	}
+	if IsGitReadTool(name) {
+		return scopedGitReadPaths(workspace, name, raw)
+	}
 	var values map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &values); err != nil {
 		return nil, true, err
@@ -509,4 +540,84 @@ func scopedPaths(workspace, name string, raw json.RawMessage) ([]string, bool, e
 		}
 	}
 	return paths, true, nil
+}
+
+func scopedGitReadPaths(workspace, name string, raw json.RawMessage) ([]string, bool, error) {
+	values := map[string]json.RawMessage{}
+	if strings.TrimSpace(string(raw)) != "" {
+		if err := json.Unmarshal(raw, &values); err != nil {
+			return nil, true, err
+		}
+	}
+	cwdRel := "."
+	if rawCWD, ok := values["cwd"]; ok && string(rawCWD) != "null" {
+		var cwd string
+		if err := json.Unmarshal(rawCWD, &cwd); err != nil {
+			return nil, true, err
+		}
+		if strings.TrimSpace(cwd) != "" {
+			rel, err := workspaceRelativePath(workspace, cwd)
+			if err != nil {
+				return nil, true, err
+			}
+			cwdRel = rel
+		}
+	}
+	var targets []string
+	switch name {
+	case "git_status":
+		return []string{"."}, true, nil
+	case "git_diff", "git_log":
+		if rawPaths, ok := values["paths"]; ok && string(rawPaths) != "null" {
+			var items []string
+			if err := json.Unmarshal(rawPaths, &items); err != nil {
+				return nil, true, err
+			}
+			for _, item := range items {
+				resolved, err := scopedGitTargetPath(cwdRel, item)
+				if err != nil {
+					return nil, true, err
+				}
+				targets = append(targets, resolved)
+			}
+		}
+	case "git_show", "git_history", "git_blame", "git_search_history":
+		if rawPath, ok := values["path"]; ok && string(rawPath) != "null" {
+			var item string
+			if err := json.Unmarshal(rawPath, &item); err != nil {
+				return nil, true, err
+			}
+			if strings.TrimSpace(item) != "" {
+				resolved, err := scopedGitTargetPath(cwdRel, item)
+				if err != nil {
+					return nil, true, err
+				}
+				targets = append(targets, resolved)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return []string{"."}, true, nil
+	}
+	return targets, true, nil
+}
+
+func scopedGitTargetPath(cwdRel, value string) (string, error) {
+	if strings.TrimSpace(value) == "" || !validDelegationText(value) || strings.ContainsAny(value, "\r\n\t") {
+		return "", errors.New("tool path is empty or contains unsupported control characters")
+	}
+	if strings.HasPrefix(value, ":") {
+		return "", errors.New("git pathspec magic is not allowed in scoped assignments")
+	}
+	if filepath.IsAbs(value) || path.IsAbs(value) {
+		return "", errors.New("git path must be relative to the workspace")
+	}
+	clean := filepath.Clean(value)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", errors.New("git path escapes the workspace")
+	}
+	if cwdRel == "." {
+		return filepath.ToSlash(clean), nil
+	}
+	return filepath.ToSlash(filepath.Join(filepath.FromSlash(cwdRel), clean)), nil
 }
