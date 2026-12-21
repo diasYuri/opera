@@ -80,3 +80,46 @@ func TestDelegationRequiresCompatibleToolGeneration(t *testing.T) {
 		t.Fatalf("current generation access = %d", got)
 	}
 }
+
+func TestDelegationPromptStructureAndBriefingRules(t *testing.T) {
+	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
+	profile, _ := ResolveAgentProfile(AgentProfileDefault)
+
+	planned := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationPlanned}).SystemPrompt
+	for _, want := range []string{
+		"# Delegation",
+		"## Planning the DAG and scopes",
+		"## Writing child briefs",
+		"## Review, retry, takeover, and close",
+		"## Handling stalled progress",
+		"## Delegation recovery",
+		"Fresh child runs cannot see your conversation",
+		"never delegate understanding",
+		"never predict or fabricate results",
+		"| Situation | Action |",
+		"subagent_plan",
+		"subagent_review",
+		"subagent_retry",
+		"subagent_takeover",
+		"subagent_close",
+		"subagent_list",
+	} {
+		if !strings.Contains(planned, want) {
+			t.Errorf("planned delegation prompt missing %q", want)
+		}
+	}
+
+	legacy := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationLegacy}).SystemPrompt
+	for _, want := range []string{
+		"# Delegation",
+		"## When to delegate",
+		"## Writing child briefs",
+		"## Tracking and integration",
+		"Fresh children cannot see your conversation",
+		"never predict or fabricate results",
+	} {
+		if !strings.Contains(legacy, want) {
+			t.Errorf("legacy delegation prompt missing %q", want)
+		}
+	}
+}

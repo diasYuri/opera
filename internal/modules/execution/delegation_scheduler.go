@@ -513,7 +513,7 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 		}
 	}
 	if node.TaskID == independentReviewCriterion {
-		if err := appendDelegationBriefSection(&brief, "Independent review", "Verify the current integrated result, including serious findings, applicable decisions, and evidence. In an audit, list the findings with task_audit_findings and classify each high-severity finding using an observed source or contract read. Return blocked or partial with the concrete objection if changes are still required. A ready_for_review delivery affirms that the integrated result meets the review criteria."); err != nil {
+		if err := appendDelegationBriefSection(&brief, "Independent review", "Adversarially verify the current integrated result rather than rubber-stamping the author's summary. Inspect the actual code, edge cases, unchanged callers, applicable decisions, and evidence directly. In an audit, list findings with task_audit_findings and classify each high-severity finding using an observed source or contract read. Return blocked or partial with concrete file/line objections if any defect or unmet criterion remains; return ready_for_review only when verified against the review criteria."); err != nil {
 			return "", err
 		}
 	}

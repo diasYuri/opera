@@ -11,10 +11,7 @@ import (
 )
 
 func (w *Work) registerDelegationTools(registry *tools.Registry) error {
-	planSchema := json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"optional":{"type":"boolean","default":false},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`)
-	if err := registry.Add(tools.ToolDescriptor{
-		Name: "subagent_plan", Description: "Record a local decision or a complete, validated graph of independently deliverable assignments. Only conflict-free nodes are scheduled.", InputSchema: planSchema,
-	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+	if err := registry.Add(subagentToolDescriptor("subagent_plan"), tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		mode := w.delegationModeForRun(request.RunID)
 		if !mode.planned() {
 			return tools.ToolResponse{}, errors.New("delegation planning is unavailable for this execution generation")
@@ -74,10 +71,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
-	takeoverSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":0}},"required":["node_id","revision","attempt"],"additionalProperties":false}`)
-	if err := registry.Add(tools.ToolDescriptor{
-		Name: "subagent_takeover", Description: "Atomically take over a blocked or rejected assignment as its parent while preserving the assignment ID and archiving the prior attempt. Supply the current plan revision and attempt from supervision; pending or uncertain effects block takeover.", InputSchema: takeoverSchema,
-	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+	if err := registry.Add(subagentToolDescriptor("subagent_takeover"), tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		if w.delegationModeForRun(request.RunID) != delegationPlanned {
 			return tools.ToolResponse{}, errors.New("delegation takeover is unavailable for this execution generation")
 		}
@@ -102,10 +96,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
-	retrySchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":1},"correction":{"type":"string","maxLength":4096}},"required":["node_id","revision","attempt","correction"],"additionalProperties":false}`)
-	if err := registry.Add(tools.ToolDescriptor{
-		Name: "subagent_retry", Description: "Request a bounded correction and start one new child run for the current rejected assignment attempt. Supply its current plan revision and attempt; unresolved or uncertain effects block retry.", InputSchema: retrySchema,
-	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+	if err := registry.Add(subagentToolDescriptor("subagent_retry"), tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		if w.delegationModeForRun(request.RunID) != delegationPlanned {
 			return tools.ToolResponse{}, errors.New("delegation retry is unavailable for this execution generation")
 		}
@@ -128,10 +119,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
-	closeSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"attempt":{"type":"integer","minimum":0},"reason":{"type":"string"}},"required":["node_id","revision","attempt","reason"],"additionalProperties":false}`)
-	if err := registry.Add(tools.ToolDescriptor{
-		Name: "subagent_close", Description: "Abandon an unaccepted optional assignment with an explicit reason. This does not accept the assignment or cancel a run; dependents remain blocked until the plan changes or they are closed. Supply the current plan revision and attempt from supervision.", InputSchema: closeSchema,
-	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+	if err := registry.Add(subagentToolDescriptor("subagent_close"), tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		if w.delegationModeForRun(request.RunID) != delegationPlanned {
 			return tools.ToolResponse{}, errors.New("delegation close is unavailable for this execution generation")
 		}
@@ -157,10 +145,7 @@ func (w *Work) registerDelegationTools(registry *tools.Registry) error {
 	})); err != nil {
 		return err
 	}
-	reviewSchema := json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"attempt":{"type":"integer","minimum":1,"description":"Child attempt being reviewed. Defaults to the first attempt."},"decision":{"type":"string","enum":["accept","reject"]},"evidence":{"type":"string"}},"required":["node_id","decision","evidence"],"additionalProperties":false}`)
-	return registry.Add(tools.ToolDescriptor{
-		Name: "subagent_review", Description: "Explicitly accept a settled child result or a completed parent-owned assignment with evidence, or reject it with a reason. Acceptance releases dependent work.", InputSchema: reviewSchema,
-	}, tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
+	return registry.Add(subagentToolDescriptor("subagent_review"), tools.ToolHandlerFunc(func(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 		if !w.delegationModeForRun(request.RunID).planned() {
 			return tools.ToolResponse{}, errors.New("delegation review is unavailable for this execution generation")
 		}

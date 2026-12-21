@@ -85,21 +85,25 @@ func TestBuildPromptFollowsExecutionRoleAndToolAccess(t *testing.T) {
 	defaultProfile, _ := ResolveAgentProfile(AgentProfileDefault)
 	reviewer, _ := ResolveAgentProfile(AgentProfileReview)
 	for _, tc := range []struct {
-		name    string
-		mode    RuntimeMode
-		profile AgentProfile
-		worker  bool
-		child   bool
-		want    string
+		name        string
+		mode        RuntimeMode
+		profile     AgentProfile
+		worker      bool
+		child       bool
+		childTaskID string
+		delegation  delegationAccess
+		want        string
 	}{
-		{"coding", defaultMode, defaultProfile, false, false, "exploration,delivery,tasks,delegation-plan,delegation-recovery"},
-		{"worker", defaultMode, defaultProfile, true, false, "exploration,delivery,tasks,worker,delegation-plan,delegation-recovery"},
-		{"child", defaultMode, defaultProfile, false, true, "exploration,delivery,tasks,child,delegation-plan,delegation-recovery"},
-		{"planning", planMode, defaultProfile, false, false, "exploration,planning"},
-		{"review", defaultMode, reviewer, false, false, "exploration,review"},
+		{"coding", defaultMode, defaultProfile, false, false, "", delegationPlanned, "exploration,delivery,tasks,delegation-plan,delegation-recovery"},
+		{"worker", defaultMode, defaultProfile, true, false, "", delegationPlanned, "exploration,delivery,tasks,worker,delegation-plan,delegation-recovery"},
+		{"child", defaultMode, defaultProfile, false, true, "", delegationPlanned, "exploration,child,child-delegation"},
+		{"child-leaf", defaultMode, defaultProfile, false, true, "", delegationBoardOnly, "exploration,child"},
+		{"child-independent-review", defaultMode, defaultProfile, false, true, independentReviewCriterion, delegationBoardOnly, "exploration,review,child"},
+		{"planning", planMode, defaultProfile, false, false, "", delegationPlanned, "exploration,planning"},
+		{"review", defaultMode, reviewer, false, false, "", delegationPlanned, "exploration,review"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built := BuildPrompt(PromptInput{RuntimeMode: tc.mode, AgentProfile: tc.profile, Worker: tc.worker, Child: tc.child, Task: "user task"})
+			built := BuildPrompt(PromptInput{RuntimeMode: tc.mode, AgentProfile: tc.profile, Worker: tc.worker, Child: tc.child, ChildTaskID: tc.childTaskID, DelegationMode: tc.delegation, Task: "user task"})
 			var workflow []string
 			for _, section := range built.Sections {
 				switch section.ID {

@@ -97,8 +97,7 @@ func (w *Work) registerTaskTools(registry *tools.Registry) error {
 func (w *Work) registerChildTools(registry *tools.Registry) error {
 	for _, name := range []string{"subagent_spawn", "subagent_list", "subagent_wait", "subagent_cancel"} {
 		name := name
-		schema := json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string"},"name":{"type":"string"},"id":{"type":"string"},"task_id":{"type":"string"}},"additionalProperties":false}`)
-		if err := registry.Add(tools.ToolDescriptor{Name: name, Description: "Manage process-owned local child executions. Spawn returns an ID; list/wait shows durable results and approvals. Children share the workspace.", InputSchema: schema}, tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
+		if err := registry.Add(subagentToolDescriptor(name), tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
 			var in struct {
 				Prompt, Name, ID string
 				TaskID           string `json:"task_id"`

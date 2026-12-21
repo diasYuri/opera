@@ -54,6 +54,11 @@ func preOptionalSubagentPlanDescriptors(descriptors []tools.ToolDescriptor) []to
 	return historical
 }
 
+func preSubagentSchemasDescriptors(descriptors []tools.ToolDescriptor) []tools.ToolDescriptor {
+	historical, _ := execution.RestorePreSubagentSchemasDescriptors(descriptors)
+	return historical
+}
+
 func withoutGitReadDescriptors(descriptors []tools.ToolDescriptor) []tools.ToolDescriptor {
 	return slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
 		return execution.IsGitReadTool(tool.Name)
@@ -61,27 +66,28 @@ func withoutGitReadDescriptors(descriptors []tools.ToolDescriptor) []tools.ToolD
 }
 
 type Manager struct {
-	safePoint           func(context.Context, string, func() error) error
-	PreDelegationView   func(context.Context, string, string) bool
-	PreTakeoverView     func(context.Context, string, string) bool
-	PreOptionalPlanView func(context.Context, string, string) bool
-	PreRetryView        func(context.Context, string, string) bool
-	PreCloseView        func(context.Context, string, string) bool
-	PreGitReadView      func(context.Context, string, string) bool
-	WorkContractView    func(context.Context, string, string) bool
-	LegacyContextView   func(context.Context, string, string) bool
-	IsChildRun          func(context.Context, string) bool
-	Host                *extensionhost.Host
-	Registry            *tools.Registry
-	WASM                wasm.Manager
-	Memory              *memoryext.Extension
-	Settings            Settings
-	Config              config.Resolved
-	Secret              SecretLookup
-	DiscoveryError      string
-	Offline             bool
-	mu                  sync.Mutex
-	grants              map[string]map[wasm.Capability]bool
+	safePoint              func(context.Context, string, func() error) error
+	PreDelegationView      func(context.Context, string, string) bool
+	PreTakeoverView        func(context.Context, string, string) bool
+	PreOptionalPlanView    func(context.Context, string, string) bool
+	PreRetryView           func(context.Context, string, string) bool
+	PreCloseView           func(context.Context, string, string) bool
+	PreGitReadView         func(context.Context, string, string) bool
+	PreSubagentSchemasView func(context.Context, string, string) bool
+	WorkContractView       func(context.Context, string, string) bool
+	LegacyContextView      func(context.Context, string, string) bool
+	IsChildRun             func(context.Context, string) bool
+	Host                   *extensionhost.Host
+	Registry               *tools.Registry
+	WASM                   wasm.Manager
+	Memory                 *memoryext.Extension
+	Settings               Settings
+	Config                 config.Resolved
+	Secret                 SecretLookup
+	DiscoveryError         string
+	Offline                bool
+	mu                     sync.Mutex
+	grants                 map[string]map[wasm.Capability]bool
 }
 
 func New(ctx context.Context, cfg config.Resolved, registry *tools.Registry, secret SecretLookup, offline bool) (*Manager, error) {
@@ -382,11 +388,28 @@ func (m *Manager) PreGitReadGeneration() string {
 	return m.preGitReadLocked(withoutWorkContractTools(m.Registry.List()))
 }
 
+func (m *Manager) PreSubagentSchemasGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preSubagentSchemasLocked(withoutWorkContractTools(m.Registry.List()))
+}
+
+func (m *Manager) preSubagentSchemasLocked(descriptors []tools.ToolDescriptor) string {
+	if m.PreSubagentSchemasView == nil {
+		return ""
+	}
+	historical, changed := execution.RestorePreSubagentSchemasDescriptors(descriptors)
+	if !changed {
+		return ""
+	}
+	return m.toolGenerationLocked(historical)
+}
+
 func (m *Manager) preGitReadLocked(descriptors []tools.ToolDescriptor) string {
 	if m.PreGitReadView == nil {
 		return ""
 	}
-	previous := withoutGitReadDescriptors(descriptors)
+	previous := withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors))
 	if len(previous) == len(descriptors) {
 		return ""
 	}
@@ -399,7 +422,7 @@ func (m *Manager) preTakeoverLocked(descriptors []tools.ToolDescriptor) string {
 	}) {
 		return ""
 	}
-	previous := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	previous := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == "subagent_takeover" || tool.Name == "subagent_retry" || tool.Name == "subagent_close"
 	})
 	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
@@ -409,7 +432,7 @@ func (m *Manager) preCloseLocked(descriptors []tools.ToolDescriptor) string {
 	if !slices.ContainsFunc(descriptors, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_close" }) {
 		return ""
 	}
-	previous := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	previous := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == "subagent_close"
 	})
 	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
@@ -419,7 +442,7 @@ func (m *Manager) preOptionalPlanLocked(descriptors []tools.ToolDescriptor) stri
 	if m.PreOptionalPlanView == nil || !slices.ContainsFunc(descriptors, func(tool tools.ToolDescriptor) bool { return tool.Name == "subagent_close" }) {
 		return ""
 	}
-	base := withoutGitReadDescriptors(descriptors)
+	base := withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors))
 	historical := m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(base))
 	if historical == m.toolGenerationLocked(base) {
 		return ""
@@ -433,7 +456,7 @@ func (m *Manager) preRetryLocked(descriptors []tools.ToolDescriptor) string {
 	}) {
 		return ""
 	}
-	previous := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	previous := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == "subagent_retry" || tool.Name == "subagent_close"
 	})
 	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
@@ -445,7 +468,7 @@ func (m *Manager) preContextReadLocked(descriptors []tools.ToolDescriptor) strin
 	}) {
 		return ""
 	}
-	previous := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	previous := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == execution.SessionContextReadToolName || tool.Name == "subagent_takeover" || tool.Name == "subagent_retry" || tool.Name == "subagent_close"
 	})
 	return m.toolGenerationLocked(preOptionalSubagentPlanDescriptors(previous))
@@ -463,7 +486,7 @@ func (m *Manager) preDelegationLocked(descriptors []tools.ToolDescriptor) string
 		return ""
 	}
 	hasDelegation := false
-	previous := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	previous := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		if execution.IsDelegationExtensionTool(tool.Name) {
 			hasDelegation = true
 			return true
@@ -515,7 +538,7 @@ func (m *Manager) legacyToolGenerationLocked(descriptors []tools.ToolDescriptor)
 	}) {
 		return ""
 	}
-	legacy := slices.DeleteFunc(withoutGitReadDescriptors(descriptors), func(tool tools.ToolDescriptor) bool {
+	legacy := slices.DeleteFunc(withoutGitReadDescriptors(preSubagentSchemasDescriptors(descriptors)), func(tool tools.ToolDescriptor) bool {
 		return tool.Name == execution.SessionContextNote || tool.Name == execution.SessionContextReadToolName || execution.IsDelegationExtensionTool(tool.Name)
 	})
 	return m.toolGenerationLocked(legacy)
@@ -684,6 +707,7 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	}
 	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
+	preSubagentSchemas := m.preSubagentSchemasLocked(descriptors)
 	preGitRead := m.preGitReadLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
 	preTakeover := m.preTakeoverLocked(descriptors)
@@ -694,6 +718,7 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	legacy := m.legacyToolGenerationLocked(descriptors)
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
+	preSubagentSchemasView := m.PreSubagentSchemasView
 	preGitReadView := m.PreGitReadView
 	preTakeoverView := m.PreTakeoverView
 	preOptionalPlanView := m.PreOptionalPlanView
@@ -702,44 +727,59 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	preDelegationView := m.PreDelegationView
 	m.mu.Unlock()
 
+	historicalSubagentSchemas := false
 	historicalPlanSchema := false
 	historicalNoGitRead := false
 	if identity.RunID != "" {
-		if preGitRead != "" && preGitReadView != nil && preGitReadView(ctx, identity.RunID, preGitRead) {
+		if preSubagentSchemas != "" && preSubagentSchemasView != nil && preSubagentSchemasView(ctx, identity.RunID, preSubagentSchemas) {
+			generation = preSubagentSchemas
+			historicalSubagentSchemas = true
+		} else if preGitRead != "" && preGitReadView != nil && preGitReadView(ctx, identity.RunID, preGitRead) {
 			generation = preGitRead
+			historicalSubagentSchemas = true
 			historicalNoGitRead = true
 		} else if preOptionalPlan != "" && preOptionalPlanView != nil && preOptionalPlanView(ctx, identity.RunID, preOptionalPlan) {
 			generation = preOptionalPlan
+			historicalSubagentSchemas = true
 			historicalPlanSchema = true
 			historicalNoGitRead = true
 		} else if preContextRead != "" && legacyView != nil && legacyView(ctx, identity.RunID, preContextRead) {
 			generation = preContextRead
+			historicalSubagentSchemas = true
 			historicalPlanSchema = true
 			historicalNoGitRead = true
 		} else if preTakeover != "" && preTakeoverView != nil && preTakeoverView(ctx, identity.RunID, preTakeover) {
 			generation = preTakeover
+			historicalSubagentSchemas = true
 			historicalPlanSchema = true
 			historicalNoGitRead = true
 		} else if preRetry != "" && preRetryView != nil && preRetryView(ctx, identity.RunID, preRetry) {
 			generation = preRetry
+			historicalSubagentSchemas = true
 			historicalPlanSchema = true
 			historicalNoGitRead = true
 		} else if preClose != "" && preCloseView != nil && preCloseView(ctx, identity.RunID, preClose) {
 			generation = preClose
+			historicalSubagentSchemas = true
 			historicalPlanSchema = true
 			historicalNoGitRead = true
 		} else if preDelegation != "" && preDelegationView != nil && preDelegationView(ctx, identity.RunID, preDelegation) {
 			generation = preDelegation
+			historicalSubagentSchemas = true
 			historicalNoGitRead = true
 		} else if legacy != "" && legacyView != nil && legacyView(ctx, identity.RunID, legacy) {
 			generation = legacy
+			historicalSubagentSchemas = true
 			historicalNoGitRead = true
 		} else if withoutContext != "" && legacyView != nil && legacyView(ctx, identity.RunID, withoutContext) {
 			generation = withoutContext
 		}
 	}
-	if historicalPlanSchema || historicalNoGitRead {
+	if historicalSubagentSchemas || historicalPlanSchema || historicalNoGitRead {
 		historicalDescriptors := descriptors
+		if historicalSubagentSchemas {
+			historicalDescriptors = preSubagentSchemasDescriptors(historicalDescriptors)
+		}
 		if historicalNoGitRead {
 			historicalDescriptors = withoutGitReadDescriptors(historicalDescriptors)
 		}

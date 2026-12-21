@@ -166,7 +166,8 @@ func TestPreGitReadCheckpointResumesPendingApprovalWithoutAdvertisingGitTools(t 
 	)
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"git"},
+		DisabledToolPacks: []string{"git", "work"},
+		ToolPacks:         []ToolPack{preSubagentSchemasWorkPack("legacy-work-pre-git-read")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
 		},

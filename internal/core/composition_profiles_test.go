@@ -61,8 +61,11 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "5cec33a219bed194586e11cb8e70d0baf4e4667c5747023f04b9c1f1c92d4eec" {
+			if got := r.Extensions.ToolGeneration(); got != "48f35a017f1ca33ddf20591bd4482a03a159f476b4ed46b6eb31e0b128ed3cb8" {
 				t.Errorf("default tool generation = %s", got)
+			}
+			if got := r.Extensions.PreSubagentSchemasGeneration(); got != "5cec33a219bed194586e11cb8e70d0baf4e4667c5747023f04b9c1f1c92d4eec" {
+				t.Errorf("pre-subagent-schemas tool generation = %s", got)
 			}
 			if got := r.Extensions.PreGitReadGeneration(); got != "7a0dfbbc34247c25c34387c22ff60ef4a4a65b9bafdcc2321a1faf43b7e667fa" {
 				t.Errorf("pre-git-read tool generation = %s", got)
@@ -85,18 +88,24 @@ func TestDefaultCompositionContracts(t *testing.T) {
 				t.Fatal("ordinary runtime view exposes work contract tools")
 			}
 			for _, historical := range []struct {
-				name           string
-				removed        map[string]bool
-				stripGitRead   bool
-				historicalPlan bool
-				wantHash       string
+				name                      string
+				removed                   map[string]bool
+				stripGitRead              bool
+				historicalPlan            bool
+				historicalSubagentSchemas bool
+				wantHash                  string
 			}{
-				{name: "pre-git-read", stripGitRead: true, wantHash: "7a0dfbbc34247c25c34387c22ff60ef4a4a65b9bafdcc2321a1faf43b7e667fa"},
-				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true}, stripGitRead: true, historicalPlan: true, wantHash: "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b"},
-				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true, execution.SessionContextReadToolName: true}, stripGitRead: true, historicalPlan: true, wantHash: "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a"},
-				{name: "pre-close", removed: map[string]bool{"subagent_close": true}, stripGitRead: true, historicalPlan: true, wantHash: "c27f37def10f104b5867befe4b61ccc6583c2afd3cb98eb6ad59f832953b1667"},
+				{name: "pre-subagent-schemas", historicalSubagentSchemas: true, wantHash: "5cec33a219bed194586e11cb8e70d0baf4e4667c5747023f04b9c1f1c92d4eec"},
+				{name: "pre-git-read", stripGitRead: true, historicalSubagentSchemas: true, wantHash: "7a0dfbbc34247c25c34387c22ff60ef4a4a65b9bafdcc2321a1faf43b7e667fa"},
+				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true}, stripGitRead: true, historicalPlan: true, historicalSubagentSchemas: true, wantHash: "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b"},
+				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true, execution.SessionContextReadToolName: true}, stripGitRead: true, historicalPlan: true, historicalSubagentSchemas: true, wantHash: "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a"},
+				{name: "pre-close", removed: map[string]bool{"subagent_close": true}, stripGitRead: true, historicalPlan: true, historicalSubagentSchemas: true, wantHash: "c27f37def10f104b5867befe4b61ccc6583c2afd3cb98eb6ad59f832953b1667"},
 			} {
-				priorTools := slices.DeleteFunc(slices.Clone(currentTools), func(tool tools.ToolDescriptor) bool {
+				priorTools := slices.Clone(currentTools)
+				if historical.historicalSubagentSchemas {
+					priorTools, _ = execution.RestorePreSubagentSchemasDescriptors(priorTools)
+				}
+				priorTools = slices.DeleteFunc(priorTools, func(tool tools.ToolDescriptor) bool {
 					return historical.removed[tool.Name] || (historical.stripGitRead && execution.IsGitReadTool(tool.Name))
 				})
 				if historical.historicalPlan {

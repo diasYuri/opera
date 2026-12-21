@@ -755,6 +755,34 @@ func preTakeoverWorkPack(id string) ToolPack {
 	return compatibilityWorkPack(id, "subagent_takeover", "subagent_retry", "subagent_close")
 }
 
+func preSubagentSchemasWorkPack(id string, excluded ...string) ToolPack {
+	omitted := make(map[string]bool, len(excluded))
+	for _, name := range excluded {
+		omitted[name] = true
+	}
+	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
+		legacy := tools.NewRegistry()
+		defer func() { _ = legacy.Close(ctx) }()
+		if err := pack.Work.Register(legacy); err != nil {
+			return err
+		}
+		descriptors, _ := execution.RestorePreSubagentSchemasDescriptors(legacy.List())
+		for _, descriptor := range descriptors {
+			if omitted[descriptor.Name] {
+				continue
+			}
+			_, handler, ok := legacy.Get(descriptor.Name)
+			if !ok {
+				return errors.New("legacy work handler disappeared during composition")
+			}
+			if err := registry.Add(descriptor, handler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+}
+
 func compatibilityWorkPack(id string, excluded ...string) ToolPack {
 	omitted := make(map[string]bool, len(excluded))
 	for _, name := range excluded {
@@ -766,7 +794,8 @@ func compatibilityWorkPack(id string, excluded ...string) ToolPack {
 		if err := pack.Work.Register(legacy); err != nil {
 			return err
 		}
-		for _, descriptor := range legacy.List() {
+		descriptors, _ := execution.RestorePreSubagentSchemasDescriptors(legacy.List())
+		for _, descriptor := range descriptors {
 			if omitted[descriptor.Name] {
 				continue
 			}
@@ -832,4 +861,84 @@ func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs Too
 		return err
 	}
 	return installToolPacks(ctx, registry, inputs, selection)
+}
+
+func TestPreSubagentSchemasCheckpointResumesWithHistoricalDescriptors(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	firstProvider := agenttest.NewScriptProvider(t,
+		agenttest.ToolTurn("write_file", `{"path":"pre-subagent-schemas.txt","content":"resumed ok"}`),
+	)
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preSubagentSchemasWorkPack("legacy-work-pre-subagent-schemas")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGen := oldRuntime.Extensions.ToolGeneration()
+
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write pre-subagent-schemas file"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial run state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("pre-subagent-schemas resumed cleanly"))
+	newRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: first.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = newRuntime.Close(context.Background()) })
+
+	if got := newRuntime.Extensions.PreSubagentSchemasGeneration(); got != oldGen {
+		t.Fatalf("PreSubagentSchemasGeneration() = %q, want %q", got, oldGen)
+	}
+	if newRuntime.Service.PreSubagentSchemasGenerationSource == nil || newRuntime.Service.PreSubagentSchemasGenerationSource() != oldGen {
+		t.Fatalf("PreSubagentSchemasGenerationSource() mismatch: want %q", oldGen)
+	}
+
+	resumed, err := newRuntime.Service.Execute(ctx, execution.Request{
+		ID:      first.ID,
+		Approve: first.Approval.ID,
+	}, nil)
+	if err != nil || resumed.State != "completed" || resumed.Text != "pre-subagent-schemas resumed cleanly" {
+		t.Fatalf("resumed result=%+v err=%v", resumed, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "pre-subagent-schemas.txt"))
+	if err != nil || string(data) != "resumed ok" {
+		t.Fatalf("approved write_file did not apply on resume: %q %v", data, err)
+	}
+	reqs := resumeProvider.Requests()
+	if len(reqs) == 0 {
+		t.Fatal("expected provider request on resume")
+	}
+	foundList := false
+	for _, tool := range reqs[0].Context.Tools {
+		if tool.Name == "subagent_list" {
+			foundList = true
+			if !strings.Contains(string(tool.InputSchema), `"prompt"`) {
+				t.Fatalf("resumed checkpoint advertised upgraded subagent_list schema %s instead of historical schema", tool.InputSchema)
+			}
+		}
+	}
+	if !foundList {
+		t.Fatal("resumed provider request omitted subagent_list")
+	}
 }

@@ -93,6 +93,10 @@ func toolsDefinition(keys compositionKeys, packs []ToolPack) component.Definitio
 			metadata, err := service.Metadata(ctx, run)
 			return err == nil && metadata.ToolGeneration == generation
 		}
+		extensions.PreSubagentSchemasView = func(ctx context.Context, run, generation string) bool {
+			metadata, err := service.Metadata(ctx, run)
+			return err == nil && metadata.ToolGeneration == generation
+		}
 		extensions.WorkContractView = func(ctx context.Context, run, generation string) bool {
 			metadata, err := service.Metadata(ctx, run)
 			return err == nil && metadata.WorkContract != "" && metadata.ToolGeneration == generation

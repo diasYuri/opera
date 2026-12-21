@@ -450,8 +450,13 @@ func TestChildToolDescriptorsKeepLegacyJSONContract(t *testing.T) {
 	if err := NewWork(nil, 1, 1).registerChildTools(registry); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{"subagent_spawn": true, "subagent_list": true, "subagent_wait": true, "subagent_cancel": true}
-	for name := range want {
+	wantCurrent := map[string][]string{
+		"subagent_spawn":  {"name", "prompt", "task_id"},
+		"subagent_list":   nil,
+		"subagent_wait":   {"id"},
+		"subagent_cancel": {"id"},
+	}
+	for name, wantProps := range wantCurrent {
 		descriptor, _, ok := registry.Get(name)
 		if !ok {
 			t.Fatalf("tool %q is not registered", name)
@@ -463,12 +468,42 @@ func TestChildToolDescriptorsKeepLegacyJSONContract(t *testing.T) {
 		if err := json.Unmarshal(descriptor.InputSchema, &schema); err != nil {
 			t.Fatal(err)
 		}
-		if schema.Additional || len(schema.Properties) != 4 {
+		if schema.Additional || len(schema.Properties) != len(wantProps) {
 			t.Fatalf("%s schema changed: %s", name, descriptor.InputSchema)
+		}
+		for _, property := range wantProps {
+			if _, ok := schema.Properties[property]; !ok {
+				t.Errorf("%s missing property %q", name, property)
+			}
+		}
+	}
+
+	restored, changed := RestorePreSubagentSchemasDescriptors(registry.List())
+	if !changed {
+		t.Fatal("expected RestorePreSubagentSchemasDescriptors to restore legacy child schemas")
+	}
+	byName := make(map[string]tools.ToolDescriptor, len(restored))
+	for _, descriptor := range restored {
+		byName[descriptor.Name] = descriptor
+	}
+	for name := range wantCurrent {
+		descriptor, ok := byName[name]
+		if !ok {
+			t.Fatalf("restored tool %q is missing", name)
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Additional bool                       `json:"additionalProperties"`
+		}
+		if err := json.Unmarshal(descriptor.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if schema.Additional || len(schema.Properties) != 4 {
+			t.Fatalf("restored %s legacy schema changed: %s", name, descriptor.InputSchema)
 		}
 		for _, property := range []string{"prompt", "name", "id", "task_id"} {
 			if _, ok := schema.Properties[property]; !ok {
-				t.Errorf("%s lost legacy property %q", name, property)
+				t.Errorf("restored %s lost legacy property %q", name, property)
 			}
 		}
 	}

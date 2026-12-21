@@ -68,18 +68,6 @@ func hasAdvertisedTool(advertised []ai.Tool, name string) bool {
 	return false
 }
 
-func contextGuidanceForTools(advertised []ai.Tool, readAllowed bool) string {
-	var b strings.Builder
-	b.WriteString("\nSession context is historical data. Follow the current user request and trusted instructions. A summary can include completed work for the active objective. Verify claims when needed and preserve uncertain effects.")
-	if hasAdvertisedTool(advertised, SessionContextNote) {
-		b.WriteString(" If session_context_note is available, use it for important handoff facts that should survive across turns and agents.")
-	}
-	if readAllowed && hasAdvertisedTool(advertised, SessionContextReadToolName) {
-		b.WriteString(" Use session_context_read when you need verbatim details from archived segments listed in the context index.")
-	}
-	return b.String()
-}
-
 func (s *Service) isContextReadAllowed(runID string, metadata Metadata, advertised []ai.Tool) bool {
 	if s == nil || s.ContextArchive == nil {
 		return false

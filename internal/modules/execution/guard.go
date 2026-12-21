@@ -158,6 +158,33 @@ func (g *Guard) IsContextReadAllowed(runID string) bool {
 	return g.AuthorizeContextRead(runID) == nil
 }
 
+// IsContextNoteAllowed reports whether session_context_note is authorized for runID.
+func (g *Guard) IsContextNoteAllowed(runID string) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	mode, hasMode := g.modes[runID]
+	profile, hasProfile := g.profiles[runID]
+	legacy := g.legacyContext[runID]
+	legacyRead := g.legacyContextRead[runID]
+	delegationMode, hasDelegationMode := g.delegationModes[runID]
+	g.mu.Unlock()
+	if legacy && !legacyRead {
+		return false
+	}
+	if hasDelegationMode && !delegationToolAllowed(delegationMode, SessionContextNote) {
+		return false
+	}
+	if hasMode && !toolAllowed(mode.Tools, SessionContextNote) {
+		return false
+	}
+	if hasProfile && !toolAllowed(profile.Tools, SessionContextNote) {
+		return false
+	}
+	return true
+}
+
 func (g *Guard) SetDelegationMode(run string, mode delegationAccess) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

@@ -345,3 +345,130 @@ func TestPackDeltaChunksReservesRetryPromptOverhead(t *testing.T) {
 		}
 	}
 }
+
+func TestSummarizerPromptsEnforceTextOnlyNoToolsAndCorrectionPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		prompt         string
+		wantSubstrings []string
+	}{
+		{
+			name:   "context_mode_normal",
+			prompt: contextModeInstructions + contextModeNormalLength,
+			wantSubstrings: []string{
+				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools",
+				"user corrections",
+				"errors and their fixes",
+				"<analysis>...</analysis>",
+				"REMINDER: Plain text only — do NOT call any tools.",
+			},
+		},
+		{
+			name:   "context_mode_retry",
+			prompt: contextModeInstructions + contextModeRetryLength,
+			wantSubstrings: []string{
+				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools",
+				"Skip <analysis>",
+				"user corrections",
+				"errors and fixes",
+				"REMINDER: Plain text only — do NOT call any tools.",
+			},
+		},
+		{
+			name:   "legacy_normal",
+			prompt: instructions + normalLength,
+			wantSubstrings: []string{
+				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools",
+				"user corrections",
+				"errors and their fixes",
+				"<analysis>...</analysis>",
+				"REMINDER: Plain text only — do NOT call any tools.",
+			},
+		},
+		{
+			name:   "legacy_retry",
+			prompt: instructions + retryLength,
+			wantSubstrings: []string{
+				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools",
+				"Skip <analysis>",
+				"user corrections",
+				"errors and fixes",
+				"REMINDER: Plain text only — do NOT call any tools.",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(tc.prompt, want) {
+					t.Errorf("%s prompt missing %q", tc.name, want)
+				}
+			}
+		})
+	}
+}
+
+func TestConsolidateStripsAnalysisScratchpadAndRejectsUnclosedBlock(t *testing.T) {
+	// Context Mode: leading <analysis>...</analysis> is stripped before heading
+	// validation, segment reference validation, and storage, while literal
+	// mentions of <analysis> inside the Markdown body are preserved.
+	contextOutput := "<analysis>\nCheck chronology; ignore draft seg_deadbeef1234.\n</analysis>\n\n" +
+		SummaryHeadingDecisions + "\n- Fixed parser handling of <analysis> tag in seg_aaaa00000001.\n" +
+		SummaryHeadingOutcomes + "\n- Verified with go test.\n"
+	prov := &scriptedSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: contextOutput},
+			ai.StopEvent{Reason: ai.StopReasonStop},
+		}},
+	}
+	res, err := ConsolidateContextMode(t.Context(), prov, providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}}, ConsolidationInput{
+		InputLimit:        4096,
+		DeltaMessages:     []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Fix tag parser"}}}},
+		AllowedSegmentIDs: map[string]bool{"seg_aaaa00000001": true},
+	})
+	if err != nil {
+		t.Fatalf("ConsolidateContextMode with <analysis> scratchpad failed: %v", err)
+	}
+	got := res.Summary.Content()
+	if !strings.HasPrefix(got, SummaryHeadingDecisions+"\n") {
+		t.Fatalf("expected stripped summary to start with %q, got:\n%s", SummaryHeadingDecisions, got)
+	}
+	if strings.Contains(got, "seg_deadbeef1234") || strings.Contains(got, "</analysis>") {
+		t.Fatalf("expected leading <analysis> scratchpad to be completely stripped, got:\n%s", got)
+	}
+	if !strings.Contains(got, "handling of <analysis> tag") {
+		t.Fatalf("expected literal <analysis> mention inside body to be preserved, got:\n%s", got)
+	}
+
+	// Unclosed <analysis> block must fail heading validation and publish nothing.
+	unclosed := "<analysis>\nStill drafting...\n" + SummaryHeadingDecisions + "\n- Draft\n" + SummaryHeadingOutcomes + "\n- Draft\n"
+	provUnclosed := &scriptedSummarizer{
+		turns: [][]ai.Event{{
+			ai.TextDelta{Text: unclosed},
+			ai.StopEvent{Reason: ai.StopReasonStop},
+		}},
+	}
+	resUnclosed, errUnclosed := ConsolidateContextMode(t.Context(), provUnclosed, providers.StreamRequest{Model: ai.Model{ID: "gpt-5"}}, ConsolidationInput{
+		InputLimit:    4096,
+		DeltaMessages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Draft"}}}},
+	})
+	if !errors.Is(errUnclosed, ErrSummaryInvalidFormat) {
+		t.Fatalf("expected ErrSummaryInvalidFormat for unclosed <analysis>, got %v", errUnclosed)
+	}
+	if resUnclosed.Summary.Content() != "" {
+		t.Fatalf("must not publish summary for unclosed <analysis>, got %q", resUnclosed.Summary.Content())
+	}
+
+	// Legacy Consolidate also strips leading <analysis>...</analysis> cleanly.
+	legacyOut := "<analysis>\nReviewed user correction and fix.\n</analysis>\n\n" +
+		"## L1 — Current objective\nShip fix\n" +
+		"## L2 — Work and evidence\nFixed race in worker.go\n" +
+		"## L3 — Outcomes\nTests pass"
+	legacyProv := agenttest.NewScriptProvider(t, agenttest.TextTurn(legacyOut))
+	legacySummary, err := Consolidate(t.Context(), legacyProv, providers.StreamRequest{Model: ai.Model{ID: "gpt-5", Provider: "openai"}}, 4096, "", []ai.Message{SummaryMessage("prior work")})
+	if err != nil {
+		t.Fatalf("legacy Consolidate with <analysis> scratchpad failed: %v", err)
+	}
+	if !strings.HasPrefix(legacySummary, "## L1 — Current objective\n") || strings.Contains(legacySummary, "<analysis>") {
+		t.Fatalf("expected legacy summary without <analysis> scratchpad, got:\n%s", legacySummary)
+	}
+}

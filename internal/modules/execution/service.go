@@ -7,6 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,59 +28,60 @@ const HarnessVersion = "opera-f1-y1.3.1"
 const UnlimitedMaxTurns = math.MaxInt32
 
 type Service struct {
-	AuditInventory                   func(context.Context, string) ([]AuditFile, error)
-	AuditRead                        func(context.Context, string, string, int64, int) (AuditChunk, error)
-	ReadApprovalFile                 ApprovalFileReader
-	ResponseFormat                   *ai.ResponseFormat
-	controlMu                        sync.Mutex
-	ToolGenerationSource             func() string
-	WorkToolGenerationSource         func() string
-	LegacyToolGenerationSource       func() string
-	WithoutContextGenerationSource   func() string
-	PreDelegationGenerationSource    func() string
-	PreTakeoverGenerationSource      func() string
-	PreContextReadGenerationSource   func() string
-	PreOptionalPlanGenerationSource  func() string
-	PreRetryGenerationSource         func() string
-	PreCloseGenerationSource         func() string
-	PreGitReadGenerationSource       func() string
-	cursorKeyOnce                    sync.Once
-	cursorKey                        []byte
-	cursorKeyErr                     error
-	reconfiguring                    bool
-	Records                          Records
-	Work                             *Work
-	QuestionBroker                   *QuestionBroker
-	Summarizer                       compaction.Summarizer
-	SessionMemory                    *summarizer.Memory
-	ContextArchive                   *ContextArchive
-	ModelInfo                        ai.Model
-	SummaryTimeout                   time.Duration
-	WaitForContext                   bool
-	Backstage                        *Backstage
-	ContextBudget                    int
-	activeMu                         sync.Mutex
-	active                           map[string]activeOperation
-	activeWG                         sync.WaitGroup
-	closed                           bool
-	observers                        context.Context
-	stopObservers                    context.CancelFunc
-	Runner                           Runner
-	Orchestrators                    map[OrchestrationProfile]RuntimeModeOrchestrator
-	Store                            ExecutionStore
-	Guard                            *Guard
-	Workspace, Provider, Model, Mode string
-	MaxTokens                        int
-	ContextLimitDefault              bool
-	ContextPaths                     []string
-	ContextPathSource                ContextPathReader
-	LoadImages                       func(context.Context, []string) ([]ai.ContentBlock, error)
-	LoadContext                      func(context.Context, string, []string, int) (contextdata.Bundle, error)
-	ContextSummary                   []contextdata.Source
-	Skills                           RunSkills
-	headroomMu                       sync.Mutex
-	runHeadroom                      map[string]int64
-	runWarningKey                    map[string]string
+	AuditInventory                     func(context.Context, string) ([]AuditFile, error)
+	AuditRead                          func(context.Context, string, string, int64, int) (AuditChunk, error)
+	ReadApprovalFile                   ApprovalFileReader
+	ResponseFormat                     *ai.ResponseFormat
+	controlMu                          sync.Mutex
+	ToolGenerationSource               func() string
+	WorkToolGenerationSource           func() string
+	LegacyToolGenerationSource         func() string
+	WithoutContextGenerationSource     func() string
+	PreDelegationGenerationSource      func() string
+	PreTakeoverGenerationSource        func() string
+	PreContextReadGenerationSource     func() string
+	PreOptionalPlanGenerationSource    func() string
+	PreRetryGenerationSource           func() string
+	PreCloseGenerationSource           func() string
+	PreGitReadGenerationSource         func() string
+	PreSubagentSchemasGenerationSource func() string
+	cursorKeyOnce                      sync.Once
+	cursorKey                          []byte
+	cursorKeyErr                       error
+	reconfiguring                      bool
+	Records                            Records
+	Work                               *Work
+	QuestionBroker                     *QuestionBroker
+	Summarizer                         compaction.Summarizer
+	SessionMemory                      *summarizer.Memory
+	ContextArchive                     *ContextArchive
+	ModelInfo                          ai.Model
+	SummaryTimeout                     time.Duration
+	WaitForContext                     bool
+	Backstage                          *Backstage
+	ContextBudget                      int
+	activeMu                           sync.Mutex
+	active                             map[string]activeOperation
+	activeWG                           sync.WaitGroup
+	closed                             bool
+	observers                          context.Context
+	stopObservers                      context.CancelFunc
+	Runner                             Runner
+	Orchestrators                      map[OrchestrationProfile]RuntimeModeOrchestrator
+	Store                              ExecutionStore
+	Guard                              *Guard
+	Workspace, Provider, Model, Mode   string
+	MaxTokens                          int
+	ContextLimitDefault                bool
+	ContextPaths                       []string
+	ContextPathSource                  ContextPathReader
+	LoadImages                         func(context.Context, []string) ([]ai.ContentBlock, error)
+	LoadContext                        func(context.Context, string, []string, int) (contextdata.Bundle, error)
+	ContextSummary                     []contextdata.Source
+	Skills                             RunSkills
+	headroomMu                         sync.Mutex
+	runHeadroom                        map[string]int64
+	runWarningKey                      map[string]string
 }
 
 func (s *Service) contextReadCursorKey() ([]byte, error) {
@@ -381,26 +386,28 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		activations = append(activations, s.Skills.ExplicitNames(id, request.skillActivationText(metadata))...)
 		skillInstructions = s.Skills.InstructionsForNames(id, activations)
 	}
+	sessionContext := s.sessionContextPromptFor(id, mode, profile)
+	var childTaskID string
+	if metadata.ParentID != "" {
+		childTaskID = metadata.TaskID
+	}
 	builtPrompt := BuildPrompt(PromptInput{
-		WorkspaceRoot: s.Workspace, RuntimeMode: mode, AgentProfile: profile,
-		WorkspaceContext: bundle.Text, SkillCatalog: skillCatalog, SkillInstructions: skillInstructions,
-		DelegationMode: delegationMode,
-		Worker:         metadata.Worker && s.Work != nil, Child: metadata.ParentID != "", Task: request.Prompt,
+		WorkspaceRoot:     s.Workspace,
+		Environment:       s.collectPromptEnvironment(),
+		RuntimeMode:       mode,
+		AgentProfile:      profile,
+		WorkspaceContext:  bundle.Text,
+		SkillCatalog:      skillCatalog,
+		SkillInstructions: skillInstructions,
+		DelegationMode:    delegationMode,
+		WorkContract:      metadata.WorkContract,
+		IndependentReview: metadata.IndependentReview,
+		SessionContext:    sessionContext,
+		Worker:            metadata.Worker && s.Work != nil,
+		Child:             metadata.ParentID != "",
+		ChildTaskID:       childTaskID,
+		Task:              request.Prompt,
 	})
-	if metadata.WorkContract == correctionContractV1 {
-		builtPrompt.SystemPrompt += "\n\n" + correctionContractGuidance
-	} else if metadata.WorkContract == implementationContractV1 {
-		builtPrompt.SystemPrompt += "\n\nThis run requires verified implementation. Use task_criteria to inspect the obligations, implement them using authorized workspace editing tools, and run the relevant integration check directly after the final edit."
-	} else if metadata.WorkContract == diagnosisContractV1 {
-		builtPrompt.SystemPrompt += "\n\nThis run requires a verified diagnosis. Observe the reported behavior and trace the relevant implementation to explain its cause. State any competing explanation the observed evidence does not resolve."
-	} else if metadata.WorkContract == investigationContractV1 {
-		builtPrompt.SystemPrompt += "\n\n" + investigationGuidance
-	} else if metadata.WorkContract == auditContractV1 {
-		builtPrompt.SystemPrompt += "\n\nThis run requires coverage of the Git inventory. List it with task_audit_inventory, partition independent files with explicit disjoint scopes, and read each assigned file through task_audit_read until every byte is covered. Declare locally observed findings with task_audit_findings and their source operation IDs. List any remaining gaps instead of declaring that a sample covers the repository."
-	}
-	if metadata.IndependentReview {
-		builtPrompt.SystemPrompt += "\n\nIndependent review is mandatory. Assign a read-only child with task_id independent_review to review the current integrated result. Solve its objections and obtain a new verified delivery when the integrated result changes."
-	}
 	if s.SessionMemory != nil {
 		owner, err := s.contextOwner(ctx, metadata)
 		if err != nil {
@@ -475,6 +482,79 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		run.Messages = []ai.Message{msg}
 	}
 	return run, 0, nil
+}
+
+func (s *Service) sessionContextPromptFor(runID string, mode RuntimeMode, profile AgentProfile) SessionContextPrompt {
+	if s.ContextArchive == nil && s.SessionMemory == nil {
+		return SessionContextPrompt{}
+	}
+	prompt := SessionContextPrompt{Enabled: true}
+	if s.SessionMemory != nil {
+		allowNote := toolAllowed(mode.Tools, SessionContextNote) && toolAllowed(profile.Tools, SessionContextNote)
+		if s.Guard != nil {
+			allowNote = allowNote && s.Guard.IsContextNoteAllowed(runID)
+		}
+		prompt.AllowNoteTool = allowNote
+	}
+	if s.ContextArchive != nil {
+		allowRead := toolAllowed(mode.Tools, SessionContextReadToolName) && toolAllowed(profile.Tools, SessionContextReadToolName)
+		if s.Guard != nil {
+			allowRead = allowRead && s.Guard.IsContextReadAllowed(runID)
+		}
+		prompt.AllowReadTool = allowRead
+	}
+	return prompt
+}
+
+func (s *Service) collectPromptEnvironment() PromptEnvironment {
+	model := strings.TrimSpace(s.Model)
+	if model == "" {
+		model = strings.TrimSpace(s.ModelInfo.ID)
+	}
+	provider := strings.TrimSpace(s.Provider)
+	if provider == "" {
+		provider = strings.TrimSpace(string(s.ModelInfo.Provider))
+	}
+	env := PromptEnvironment{
+		WorkspaceRoot: s.Workspace,
+		Platform:      runtime.GOOS + "/" + runtime.GOARCH,
+		Shell:         detectShellName(),
+		Model:         model,
+		Provider:      provider,
+	}
+	if strings.TrimSpace(s.Workspace) != "" {
+		isGit := isGitWorkspace(s.Workspace)
+		env.IsGitRepo = &isGit
+	}
+	return env
+}
+
+func isGitWorkspace(dir string) bool {
+	current := filepath.Clean(strings.TrimSpace(dir))
+	if current == "" || current == "." {
+		return false
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(current, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+}
+
+func detectShellName() string {
+	shell := strings.TrimSpace(os.Getenv("SHELL"))
+	if shell == "" && runtime.GOOS == "windows" {
+		shell = strings.TrimSpace(os.Getenv("COMSPEC"))
+	}
+	if shell == "" {
+		return ""
+	}
+	return filepath.Base(shell)
 }
 
 func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metadata, priorVersion uint64, response agent.RunResponse, runErr error, observation *contextObservation, streamError func() error) (Result, error) {
