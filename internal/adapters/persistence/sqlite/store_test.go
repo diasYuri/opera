@@ -374,7 +374,7 @@ func TestInspectionRejectsWALSidecarSymlinkEvenWithSHM(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(filepath.Join(dir, "missing-wal"), path+"-wal"); err != nil {
-		t.Fatal(err)
+		t.Skipf("symlinks unavailable: %v", err)
 	}
 	if ro, err := OpenReadOnly(ctx, path, "workspace"); err == nil {
 		_ = ro.Close()
