@@ -15,7 +15,17 @@ import (
 
 func (a App) sessions(opts options, cfg config.Resolved, jsonl bool) (code int) {
 	ctx := context.Background()
-	runtime, err := openInspection(ctx, cfg)
+	var runtime *core.Runtime
+	var err error
+	if len(opts.args) > 1 && opts.args[1] == "branch" {
+		harnessOpts := a.providerRuntimeOptions(cfg)
+		harnessOpts.Profile = core.ProfileHeadless
+		harnessOpts.Management = true
+		harnessOpts.Offline = true
+		runtime, err = core.Open(ctx, cfg, harnessOpts)
+	} else {
+		runtime, err = openInspection(ctx, cfg)
+	}
 	if err != nil {
 		return a.fail(1, err, jsonl)
 	}

@@ -87,7 +87,9 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
-		persistPlanDelegationEventsBestEffort(ctx, w, before, plan, events)
+		if err := persistPlanDelegationEvents(ctx, w, before, plan, events); err != nil {
+			return DelegationPlan{}, err
+		}
 		return plan, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict

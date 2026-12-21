@@ -126,7 +126,9 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
-		persistPlanDelegationEventsBestEffort(ctx, w, before, plan, events)
+		if err := persistPlanDelegationEvents(ctx, w, before, plan, events); err != nil {
+			return DelegationPlan{}, err
+		}
 		result = plan
 		break
 	}

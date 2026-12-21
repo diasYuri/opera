@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
@@ -472,7 +473,9 @@ func (w *Work) waitChildWithEvents(ctx context.Context, parent, childID string) 
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		code = "wait_canceled"
 	}
-	w.recordDelegationLifecycleBestEffort(ctx, parent, "", childID, "wait_resolved", code, child.attempt, 0, 0)
+	resolutionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	w.recordDelegationLifecycleBestEffort(resolutionCtx, parent, "", childID, "wait_resolved", code, child.attempt, 0, 0)
 	return err
 }
 

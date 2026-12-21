@@ -123,9 +123,12 @@ and Ctrl+D on an empty editor will exit. No job is detached from its CLI.
   Approval results identify agent and task. Parent resume walks its pending children
   and presents the next operation-bound approval without authorizing other operations.
 
-Inspection opens stores without constructing a
-provider or accessing credentials. Legacy F1/F2 IDs are indexed on explicit inspect
-or resume; they had no F3 catalog entries at creation. Inspection never schedules work.
+Inspection opens existing stores read-only without constructing a provider or
+accessing credentials. It does not backfill a missing session index or create
+SQLite sidecars. Legacy F1/F2 IDs had no F3 catalog entries at creation; explicit
+resume may index them while performing its durable state transition. Inspection
+never schedules work. `sessions branch` uses the writable execution composition
+because it creates a new run from a completed checkpoint.
 
 F4 adds `tools`, `mcp`, `extensions` and `memory`; see [extension commands](extensions.md).
 Agent Skills discovery and inspection are read-only via `skills list|show|check`; see [Agent Skills](skills.md).
