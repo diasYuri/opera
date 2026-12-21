@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/diasYuri/y/pkg/ai"
+	"github.com/diasYuri/y/pkg/policy"
 	"github.com/diasYuri/y/pkg/tools"
 )
 
@@ -184,5 +185,62 @@ func TestGuardSessionContextReadModesProfilesAndLegacyGenerations(t *testing.T) 
 	}
 	if guard.IsContextReadAllowed("run-pre-delegation") {
 		t.Fatal("pre-delegation run should not allow session_context_read")
+	}
+}
+
+func TestGuardGitReadToolsAllowedInPlanModeAndReviewerProfile(t *testing.T) {
+	planMode, err := ResolveRuntimeMode(RuntimeModePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewProfile, err := ResolveAgentProfile(AgentProfileReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range GitReadToolNames() {
+		if IsWorkspaceMutation(name) {
+			t.Errorf("%s must not be classified as a workspace mutation", name)
+		}
+		for _, mode := range []string{"ask", "read-only"} {
+			decision, err := Policy(mode).Decide(context.Background(), policy.Request{ToolName: name, Capability: "git.read", Sensitive: false})
+			if err != nil || decision.Kind != policy.DecisionAllow {
+				t.Errorf("Policy(%q) for %s = %v, %v; want allow", mode, name, decision.Kind, err)
+			}
+		}
+	}
+	for _, mutating := range []string{"git", "git_branch", "git_checkout", "git_commit"} {
+		if !IsWorkspaceMutation(mutating) {
+			t.Errorf("%s must remain classified as a workspace mutation", mutating)
+		}
+	}
+
+	guard := &Guard{}
+	guard.SetMode("run-review", planMode)
+	guard.SetProfile("run-review", reviewProfile)
+
+	advertised := []ai.Tool{{Name: "read_file"}, {Name: "write_file"}, {Name: "bash"}}
+	for _, name := range GitReadToolNames() {
+		advertised = append(advertised, ai.Tool{Name: name})
+	}
+	filtered := guard.FilterTools("run-review", advertised)
+	seen := make(map[string]bool, len(filtered))
+	for _, tool := range filtered {
+		seen[tool.Name] = true
+	}
+	if seen["write_file"] || seen["bash"] {
+		t.Fatalf("plan/reviewer leaked mutating tools: %#v", filtered)
+	}
+	for _, name := range GitReadToolNames() {
+		if !seen[name] {
+			t.Fatalf("plan/reviewer omitted read-only git tool %s: %#v", name, filtered)
+		}
+		called := false
+		if _, err := guard.Middleware(context.Background(), tools.ToolRequest{RunID: "run-review", Name: name}, tools.ToolDescriptor{Name: name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			called = true
+			return tools.ToolResponse{}, nil
+		}); err != nil || !called {
+			t.Fatalf("plan/reviewer blocked %s: called=%v err=%v", name, called, err)
+		}
 	}
 }
