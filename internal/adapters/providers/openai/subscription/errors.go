@@ -6,22 +6,40 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const maxProviderErrorDetail = 768
+
+var (
+	providerANSISequence    = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]")
+	providerCredentialValue = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:api[_-]?key|password|secret|token|authorization)[a-z0-9_.-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+	providerBearerToken     = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]+=*`)
+	providerAccessToken     = regexp.MustCompile(`(?i)\b(?:sk-(?:proj-)?|sk_live_|gh[pousr]_|github_pat_|xox[baprs]-|AIza)[a-z0-9_-]{8,}\b`)
+	providerJWT             = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}(?:\.[a-zA-Z0-9_-]{8,})?\b`)
+	providerEmail           = regexp.MustCompile(`(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b`)
+	providerQuotedText      = regexp.MustCompile(`"[^"\r\n]{48,}"|'[^'\r\n]{48,}'`)
 )
 
 type apiFailure struct {
-	Code  string `json:"code"`
-	Param string `json:"param"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Param   string `json:"param"`
+	Message string `json:"message"`
 }
 
 // APIError identifies a permanent request rejection, not a transport failure.
 type APIError struct {
-	StatusCode             int
-	Code, Param, RequestID string
+	StatusCode                 int
+	Type, Code, Param, Message string
+	RequestID                  string
 }
 
 func (e *APIError) Error() string {
-	return failureMessage(apiFailure{Code: e.Code, Param: e.Param}, e.StatusCode, e.RequestID)
+	return failureMessage(apiFailure{Type: e.Type, Code: e.Code, Param: e.Param, Message: e.Message}, e.StatusCode, e.RequestID)
 }
 
 func diagnosticField(value string) string {
@@ -43,6 +61,9 @@ func failureMessage(failure apiFailure, status int, requestID string) string {
 	if status >= 400 {
 		details = append(details, fmt.Sprintf("HTTP %d", status))
 	}
+	if failureType := diagnosticField(failure.Type); failureType != "" {
+		details = append(details, "type="+failureType)
+	}
 	if code := diagnosticField(failure.Code); code != "" {
 		details = append(details, "code="+code)
 	}
@@ -52,21 +73,52 @@ func failureMessage(failure apiFailure, status int, requestID string) string {
 	if id := diagnosticField(requestID); id != "" {
 		details = append(details, "request="+id)
 	}
+	if detail := sanitizeProviderErrorMessage(failure.Message); detail != "" {
+		details = append(details, "detail="+detail)
+	}
 	if len(details) > 0 {
 		message += " (" + strings.Join(details, "; ") + ")"
 	}
 	return message
 }
 
-// Preserve the HTTP response so Y/OpenAI classify API rejections by status,
-// rather than turning every HTTP 400 into a network error. Keep diagnostic
-// identifiers, never arbitrary response messages that may echo credentials/input.
+func sanitizeProviderErrorMessage(message string) string {
+	message = strings.ToValidUTF8(message, "\uFFFD")
+	message = providerANSISequence.ReplaceAllString(message, "")
+	message = providerQuotedText.ReplaceAllString(message, `[redacted text]`)
+	message = providerBearerToken.ReplaceAllString(message, "Bearer [REDACTED]")
+	message = providerAccessToken.ReplaceAllString(message, "[REDACTED]")
+	message = providerJWT.ReplaceAllString(message, "[REDACTED]")
+	message = providerEmail.ReplaceAllString(message, "[REDACTED_EMAIL]")
+	message = providerCredentialValue.ReplaceAllString(message, "${1}[REDACTED]")
+	message = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, message)
+	message = strings.Join(strings.Fields(message), " ")
+	if len(message) > maxProviderErrorDetail {
+		const suffix = " [truncated]"
+		limit := maxProviderErrorDetail - len(suffix)
+		for limit > 0 && !utf8.RuneStart(message[limit]) {
+			limit--
+		}
+		message = message[:limit] + suffix
+	}
+	return strings.TrimSpace(message)
+}
+
 func sanitizeErrorResponse(resp *http.Response) apiFailure {
 	var body struct {
 		Error apiFailure `json:"error"`
 	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
 	_ = resp.Body.Close()
+	body.Error.Message = sanitizeProviderErrorMessage(body.Error.Message)
 	requestID := resp.Header.Get("x-request-id")
 	if requestID == "" {
 		requestID = resp.Header.Get("openai-request-id")

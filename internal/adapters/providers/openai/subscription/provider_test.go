@@ -156,12 +156,24 @@ func TestSubscriptionReplaysAssistantAsOutputText(t *testing.T) {
 func TestSubscriptionHTTPErrorPreservesDiagnosticsAndClassification(t *testing.T) {
 	p := NewProvider(nil)
 	p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_fixture"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"invalid_value","param":"input[1].content[0]","message":"private-token-echo"}}`))}, nil
+		return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_fixture"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input[1].content[0]","message":"Invalid parameter 'tools[0].strict' is unsupported; Authorization: Bearer private-token-echo"}}`))}, nil
 	})}
 	_, err := p.Stream(context.Background(), providers.StreamRequest{Model: ai.Model{ID: "fixture"}, Options: providers.StreamOptions{APIKey: "fixture"}, Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "hello"}}}}}})
 	var network *providers.NetworkError
-	if err == nil || errors.As(err, &network) || !strings.Contains(err.Error(), "invalid_value") || !strings.Contains(err.Error(), "input[1].content[0]") || !strings.Contains(err.Error(), "req_fixture") || strings.Contains(err.Error(), "private-token-echo") {
+	if err == nil || errors.As(err, &network) || !strings.Contains(err.Error(), "invalid_value") || !strings.Contains(err.Error(), "input[1].content[0]") || !strings.Contains(err.Error(), "req_fixture") || !strings.Contains(err.Error(), "Invalid parameter 'tools[0].strict' is unsupported") || strings.Contains(err.Error(), "private-token-echo") {
 		t.Fatalf("lost or leaked HTTP diagnostics: %v", err)
+	}
+}
+
+func TestSubscriptionHTTPErrorPreservesMessageWithoutCodeOrParam(t *testing.T) {
+	p := NewProvider(nil)
+	p.http.Transport = routeTransport{roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_fixture"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"Invalid field 'tools[3].function.strict' for this model."}}`))}, nil
+	})}
+	_, err := p.Stream(context.Background(), providers.StreamRequest{Model: ai.Model{ID: "fixture"}, Options: providers.StreamOptions{APIKey: "fixture"}, Context: ai.Context{Messages: []ai.Message{{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "hello"}}}}}})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != "" || apiErr.Param != "" || !strings.Contains(err.Error(), "Invalid field 'tools[3].function.strict' for this model.") || !strings.Contains(err.Error(), "req_fixture") {
+		t.Fatalf("provider message was not preserved for an unclassified HTTP error: %v", err)
 	}
 }
 

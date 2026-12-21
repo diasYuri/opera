@@ -372,7 +372,7 @@ func (s *streamState) httpError() error {
 	}
 	message := failureMessage(s.failure, s.status, s.requestID)
 	if s.status >= 400 && s.status < 500 && s.status != 401 && s.status != 403 && s.status != 413 && s.status != 429 {
-		return &APIError{StatusCode: s.status, Code: s.failure.Code, Param: s.failure.Param, RequestID: s.requestID}
+		return &APIError{StatusCode: s.status, Type: s.failure.Type, Code: s.failure.Code, Param: s.failure.Param, Message: s.failure.Message, RequestID: s.requestID}
 	}
 	return providers.ClassifyHTTPError(ProviderID, s.status, 0, message, errors.New(message))
 }
@@ -459,11 +459,12 @@ type observedBody struct {
 }
 
 type observedEvent struct {
-	Type  string     `json:"type"`
-	Code  string     `json:"code"`
-	Param string     `json:"param"`
-	Error apiFailure `json:"error"`
-	Part  struct {
+	Type    string     `json:"type"`
+	Code    string     `json:"code"`
+	Param   string     `json:"param"`
+	Message string     `json:"message"`
+	Error   apiFailure `json:"error"`
+	Part    struct {
 		Type string `json:"type"`
 	} `json:"part"`
 	Item struct {
@@ -504,12 +505,13 @@ func (e observedEvent) hasStructuredRefusal() bool {
 
 func (e observedEvent) failure() apiFailure {
 	failure := e.Response.Error
-	if failure.Code == "" {
+	if failure.Type == "" && failure.Code == "" && failure.Param == "" && failure.Message == "" {
 		failure = e.Error
 	}
-	if failure.Code == "" {
-		failure = apiFailure{Code: e.Code, Param: e.Param}
+	if failure.Type == "" && failure.Code == "" && failure.Param == "" && failure.Message == "" {
+		failure = apiFailure{Code: e.Code, Param: e.Param, Message: e.Message}
 	}
+	failure.Message = sanitizeProviderErrorMessage(failure.Message)
 	return failure
 }
 
