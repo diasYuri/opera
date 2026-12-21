@@ -685,6 +685,9 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 			if !write(fmt.Sprintf("\n%s · run %s · checkpoint %d\n", result.State, result.ID, result.Checkpoint)) {
 				return 1
 			}
+			if text := completionSummary(result); text != "" && !write(text) {
+				return 1
+			}
 			if update.Error != nil {
 				if !write(update.Error.Error() + "\n") {
 					return 1

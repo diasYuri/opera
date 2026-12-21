@@ -21,6 +21,24 @@ type independentRunSource struct {
 	followed []string
 }
 
+func TestWorkCompletionShowsVerifiedCriteriaAndResumeWithoutColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), &independentRunSource{}, execution.Request{}, true)
+	m.finishRun(&execution.Result{
+		ID: "work-run", State: "recoverable", ExitCode: 1, Checkpoint: 3,
+		Completion: &execution.WorkCompletion{Criteria: []execution.WorkCriterion{
+			{ID: "verified", Operation: "op-read"},
+			{ID: "pending", Remaining: "Needs a current check."},
+		}},
+	}, errors.New("required work remains incomplete"))
+	if m.status != "Work incomplete · /resume" || !m.retryPrevious || !strings.Contains(m.runDetails, "Verified criteria: 1/2\nResume: opera resume work-run") {
+		t.Fatalf("incomplete result was not actionable: %q; %q", m.status, m.runDetails)
+	}
+	if strings.Contains(m.View().Content, "\033") || m.animate() != nil {
+		t.Fatal("work completion introduced styling or motion in the accessible presentation")
+	}
+}
+
 func (s *independentRunSource) OpenRun(_ context.Context, req execution.Request) RunStream {
 	stream := s.streams[len(s.requests)]
 	s.requests = append(s.requests, req)

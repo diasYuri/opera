@@ -254,6 +254,11 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 		if _, writeErr := fmt.Fprintf(a.Out, "\n%s · run %s · checkpoint %d\n", result.State, result.ID, result.Checkpoint); writeErr != nil {
 			return 1
 		}
+		if text := completionSummary(result); text != "" {
+			if err := a.writeText(text); err != 0 {
+				return err
+			}
+		}
 		if result.Approval != nil {
 			if _, writeErr := fmt.Fprintf(a.Out, "Agent: %s · task %s\nTool: %s\nArguments: %s\n%s\nResume: opera resume %s --approve %s\nDeny: opera resume %s --deny %s\n", result.Approval.Agent, result.Approval.TaskID, result.Approval.Tool, result.Approval.Arguments, result.Approval.Diff, result.ID, result.Approval.ID, result.ID, result.Approval.ID); writeErr != nil {
 				return 1
@@ -267,6 +272,21 @@ func (a App) execution(command string, opts options, cfg config.Resolved, jsonl 
 		return 1
 	}
 	return result.ExitCode
+}
+
+func completionSummary(result execution.Result) string {
+	if result.Completion == nil || len(result.Completion.Criteria) == 0 {
+		return ""
+	}
+	text := fmt.Sprintf("Verified criteria: %d/%d\n", result.Completion.VerifiedCount(), len(result.Completion.Criteria))
+	if len(result.Completion.Findings) > 0 {
+		verified, hypotheses, limitations := result.Completion.FindingCounts()
+		text += fmt.Sprintf("Audit findings: %d verified · %d hypotheses · %d documented limitations\n", verified, hypotheses, limitations)
+	}
+	if result.State == "recoverable" {
+		text += fmt.Sprintf("Work incomplete · Resume: opera resume %s\n", result.ID)
+	}
+	return text
 }
 
 func warningData(w execution.ContextWarning) output.WarningData {

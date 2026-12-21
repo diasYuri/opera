@@ -343,7 +343,7 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 	m.activeImagePaths = nil
 	if result.State != "" {
 		m.previous = result.ID
-		m.retryPrevious = result.Approval == nil && (result.ExitCode == 4 || result.State == "failed" && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
+		m.retryPrevious = result.Approval == nil && (result.ExitCode == 4 || (result.State == "failed" || result.State == "recoverable") && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
 	}
 	m.code = result.ExitCode
 	m.approval = result.Approval
@@ -400,6 +400,17 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 		m.lastError = runErr.Error()
 		if result.ExitCode != 4 {
 			m.status = "Failed"
+		}
+	}
+	if result.Completion != nil && len(result.Completion.Criteria) > 0 {
+		m.runDetails += fmt.Sprintf("\nVerified criteria: %d/%d", result.Completion.VerifiedCount(), len(result.Completion.Criteria))
+		if len(result.Completion.Findings) > 0 {
+			verified, hypotheses, limitations := result.Completion.FindingCounts()
+			m.runDetails += fmt.Sprintf("\nAudit findings: %d verified · %d hypotheses · %d documented limitations", verified, hypotheses, limitations)
+		}
+		if result.State == "recoverable" && result.Approval == nil {
+			m.status = "Work incomplete · /resume"
+			m.runDetails += fmt.Sprintf("\nResume: opera resume %s", result.ID)
 		}
 	}
 

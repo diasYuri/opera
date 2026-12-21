@@ -85,6 +85,28 @@ type customCLIProvider struct{ *agenttest.ScriptProvider }
 
 func (customCLIProvider) ID() string { return "custom-cli" }
 
+func TestHeadlessDeepWorkReportsIncompleteCriteria(t *testing.T) {
+	f := newFixture(t)
+	providersCatalog, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
+		return customCLIProvider{agenttest.NewScriptProvider(t,
+			agenttest.TextTurn("A plausible summary."),
+			agenttest.TextTurn("Still a plausible summary."),
+			agenttest.TextTurn("Nothing was changed."),
+		)}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.ProviderCatalog = providersCatalog
+	f.app.OpenStore = func(string, string) (credentials.Store, error) {
+		return &extensionSecrets{value: "fixture-credential"}, nil
+	}
+	code := f.app.Run([]string{"run", "Implemente a migração complexa.", "--provider=custom-cli", "--model=scripted"})
+	if output := f.out.String(); code != 1 || !strings.Contains(output, "Verified criteria: 0/2") || !strings.Contains(output, "Work incomplete · Resume: opera resume ") {
+		t.Fatalf("work completion was not reported: code %d, stdout %q, stderr %q", code, output, f.err.String())
+	}
+}
+
 func TestHeadlessRunUsesInjectedProviderCatalog(t *testing.T) {
 	f := newFixture(t)
 	catalog, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
