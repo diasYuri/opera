@@ -159,7 +159,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 				current.Status = ChildInterrupted
 			case runErr != nil:
 				retryable, retryErr := w.retryableCheckpoint(ctx, child.ID)
-				retryable = retryable && result.State == string(agent.RunRecoverable)
+				retryable = retryable && result.State == string(agent.RunRecoverable) && !errors.Is(runErr, errDelegationCompletionStalled)
 				if errors.Is(retryErr, agent.ErrOperationInDoubt) {
 					current.Status = ChildFailed
 					current.Outcome.State = "in_doubt"

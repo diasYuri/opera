@@ -4,17 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *testing.T) {
 	tests := []struct {
-		name         string
-		structured   string
-		storedState  string
-		wantDelivery string
-		acceptable   bool
+		name           string
+		structured     string
+		storedState    string
+		wantDelivery   string
+		wantDiagnostic string
+		acceptable     bool
 	}{
 		{
 			name:         "zero findings with evidence",
@@ -45,6 +47,18 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			structured:   `{"status":"refused","summary":"Cannot help","findings":[],"evidence":["provider signal required"]}`,
 			wantDelivery: "invalid",
 			acceptable:   false,
+		},
+		{
+			name:           "blocked delivery with evidence objects",
+			structured:     `{"status":"blocked","summary":"Git unavailable","findings":[],"evidence":[{"item":"private raw evidence"}]}`,
+			wantDelivery:   "invalid",
+			wantDiagnostic: "Set evidence to an array",
+		},
+		{
+			name:           "blocked delivery with unsupported fields",
+			structured:     `{"status":"blocked","summary":"Git unavailable","findings":[],"evidence":[],"private_extra_field":"raw output"}`,
+			wantDelivery:   "invalid",
+			wantDiagnostic: "Use only status, summary, findings and evidence",
 		},
 		{
 			name:         "blocked delivery",
@@ -85,6 +99,13 @@ func TestSupervisionProjectsStructuredDeliverySeparatelyFromRunAndReview(t *test
 			assignment := view.Assignments[0]
 			if assignment.RunState != "completed" || assignment.State != "review" || assignment.DeliveryState != test.wantDelivery {
 				t.Fatalf("projection = %+v, want run completed, review state, delivery %q", assignment, test.wantDelivery)
+			}
+
+			if test.wantDiagnostic != "" && (!strings.Contains(assignment.DeliveryDiagnostic, test.wantDiagnostic) || strings.Contains(assignment.DeliveryDiagnostic, "private")) {
+				t.Fatalf("invalid delivery diagnostic = %q, want safe guidance %q", assignment.DeliveryDiagnostic, test.wantDiagnostic)
+			}
+			if test.wantDelivery != "invalid" && assignment.DeliveryDiagnostic != "" {
+				t.Fatalf("valid contract had a diagnostic: %q", assignment.DeliveryDiagnostic)
 			}
 
 			_, err = work.ReviewDelegationNode(ctx, "root", "review", "accept", "Reviewed the current attempt and checked the reported evidence.", 1)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 )
 
@@ -60,45 +59,50 @@ func classifyCompletedDelivery(result Result, contractVersion uint8) string {
 		}
 		return "invalid"
 	}
+	delivery, diagnostic := validateStructuredDelivery(result)
+	if diagnostic != "" {
+		return "invalid"
+	}
+	return delivery.Status
+}
+
+func validateStructuredDelivery(result Result) (structuredDelivery, string) {
+	var delivery structuredDelivery
 	raw := result.StructuredOutput
 	if len(bytes.TrimSpace(raw)) == 0 && strings.HasPrefix(strings.TrimSpace(result.Text), "{") {
 		raw = json.RawMessage(strings.TrimSpace(result.Text))
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return "invalid"
+		return delivery, "Return one JSON object with status, summary, findings and evidence."
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return "invalid"
+		return delivery, "Return one valid JSON object with status, summary, findings and evidence."
 	}
 	for _, field := range []string{"status", "summary", "findings", "evidence"} {
 		if len(fields[field]) == 0 {
-			return "invalid"
+			return delivery, "Include the required field " + field + "."
 		}
 	}
-	var delivery structuredDelivery
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&delivery); err != nil {
-		return "invalid"
+	if len(fields) != 4 {
+		return delivery, "Use only status, summary, findings and evidence. Put other details in summary or evidence."
 	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return "invalid"
+	if json.Unmarshal(fields["status"], &delivery.Status) != nil || delivery.Status != "ready_for_review" && delivery.Status != "partial" && delivery.Status != "blocked" {
+		return delivery, "Set status to ready_for_review, partial or blocked."
 	}
-	if delivery.Findings == nil || delivery.Evidence == nil || strings.TrimSpace(delivery.Summary) == "" || !validDeliveryText(delivery.Summary) || !validDeliveryTextSlice(delivery.Findings) || !validDeliveryTextSlice(delivery.Evidence) {
-		return "invalid"
+	if json.Unmarshal(fields["summary"], &delivery.Summary) != nil || strings.TrimSpace(delivery.Summary) == "" || !validDeliveryText(delivery.Summary) {
+		return delivery, "Set summary to a non-empty string of at most 4096 bytes without unsupported control characters."
 	}
-	switch delivery.Status {
-	case "ready_for_review", "partial":
-		if len(delivery.Evidence) == 0 {
-			return "invalid"
-		}
-		return delivery.Status
-	case "blocked":
-		return "blocked"
-	default:
-		return "invalid"
+	if json.Unmarshal(fields["findings"], &delivery.Findings) != nil || delivery.Findings == nil || !validDeliveryTextSlice(delivery.Findings) {
+		return delivery, "Set findings to an array of up to 64 non-empty strings of at most 4096 bytes each. Use [] when there are no findings."
 	}
+	if json.Unmarshal(fields["evidence"], &delivery.Evidence) != nil || delivery.Evidence == nil || !validDeliveryTextSlice(delivery.Evidence) {
+		return delivery, "Set evidence to an array of up to 64 non-empty strings of at most 4096 bytes each. Describe each item as text."
+	}
+	if delivery.Status != "blocked" && len(delivery.Evidence) == 0 {
+		return delivery, "Include at least one evidence string for ready_for_review or partial."
+	}
+	return delivery, ""
 }
 
 func validDeliveryText(text string) bool {

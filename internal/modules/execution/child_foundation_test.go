@@ -590,13 +590,8 @@ func TestPlannedSubagentListIncludesCurrentSupervisionProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	var supervision SupervisionSnapshot
-	for _, block := range response.Content[1:] {
-		if json.Unmarshal([]byte(block.Text), &supervision) == nil && supervision.Plan != nil {
-			break
-		}
-	}
-	if supervision.Plan == nil {
-		t.Fatalf("subagent_list omitted the current supervision projection: %+v", response.Content)
+	if len(response.Content) == 0 || json.Unmarshal([]byte(response.Content[0].Text), &supervision) != nil || supervision.Plan == nil {
+		t.Fatalf("subagent_list did not lead with the current supervision projection: %+v", response.Content)
 	}
 	if supervision.Plan.Revision != 5 || supervision.Plan.State != "in_progress" || supervision.Plan.NextAction != "continue_parent_work" {
 		t.Fatalf("current plan projection = %+v", supervision.Plan)
@@ -604,11 +599,11 @@ func TestPlannedSubagentListIncludesCurrentSupervisionProjection(t *testing.T) {
 	if len(supervision.Assignments) != 3 {
 		t.Fatalf("projected assignments = %+v", supervision.Assignments)
 	}
-	current := supervision.Assignments[len(supervision.Assignments)-1]
+	current := supervision.Assignments[0]
 	if current.NodeID != "repair" || current.AssignmentOwner != "parent" || current.State != "running" || current.Attempt != 3 || current.NextAction != "continue_parent_work" {
 		t.Fatalf("current parent attempt projection = %+v", current)
 	}
-	for _, assignment := range supervision.Assignments[:2] {
+	for _, assignment := range supervision.Assignments[1:] {
 		if !assignment.Archived || assignment.State != "rejected" || assignment.CurrentNodeID != "repair" || assignment.CurrentAttempt != 3 || assignment.NextAction != "inspect_history_and_current_attempt" {
 			t.Fatalf("historical rejection projection = %+v", assignment)
 		}

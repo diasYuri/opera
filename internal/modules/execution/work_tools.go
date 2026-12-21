@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
@@ -275,11 +276,29 @@ func (w *Work) registerChildTools(registry *tools.Registry) error {
 				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: message})
 			}
 			if supervisionSnapshot != nil && (supervisionSnapshot.Plan != nil || len(supervisionSnapshot.Assignments) > 0) {
+				currentGeneration := w.delegationModeForRun(req.RunID) == delegationPlanned
+				if currentGeneration {
+					supervisionSnapshot.Assignments = slices.Clone(supervisionSnapshot.Assignments)
+					slices.SortStableFunc(supervisionSnapshot.Assignments, func(a, b SupervisionAssignment) int {
+						if a.Archived == b.Archived {
+							return 0
+						}
+						if a.Archived {
+							return 1
+						}
+						return -1
+					})
+				}
 				supervisionJSON, marshalErr := json.Marshal(supervisionSnapshot)
 				if marshalErr != nil {
 					return tools.ToolResponse{}, marshalErr
 				}
-				response.Content = append(response.Content, tools.ContentBlock{Type: tools.ContentText, Text: string(supervisionJSON)})
+				block := tools.ContentBlock{Type: tools.ContentText, Text: string(supervisionJSON)}
+				if currentGeneration {
+					response.Content = slices.Insert(response.Content, 0, block)
+				} else {
+					response.Content = append(response.Content, block)
+				}
 			}
 			return response, nil
 		})); err != nil {

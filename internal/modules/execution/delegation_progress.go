@@ -16,7 +16,14 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
-const delegationProgressBucket = "delegation_progress"
+const (
+	delegationProgressBucket      = "delegation_progress"
+	delegationCompletionBucket    = "delegation_completion_progress"
+	delegationCompletionKind      = "repeated_completion"
+	delegationCompletionThreshold = 3
+)
+
+var errDelegationCompletionStalled = errors.New("delegation completion stalled")
 
 type NoProgressDiagnostic struct {
 	Kind             string   `json:"kind"`
@@ -48,8 +55,12 @@ func (w *Work) recordDelegationNoProgress(ctx context.Context, parent, kind, sig
 		markHash := sha256.Sum256([]byte(marks[0]))
 		mark = hex.EncodeToString(markHash[:])
 	}
+	bucket := delegationProgressBucket
+	if kind == delegationCompletionKind {
+		bucket = delegationCompletionBucket
+	}
 	for range 8 {
-		doc, err := w.Store.Get(ctx, delegationProgressBucket, parent)
+		doc, err := w.Store.Get(ctx, bucket, parent)
 		version := uint64(0)
 		state := delegationProgressState{}
 		if err == nil {
@@ -60,14 +71,14 @@ func (w *Work) recordDelegationNoProgress(ctx context.Context, parent, kind, sig
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if state.Kind == kind && state.Signature == signature && state.Mark == mark {
+		if state.Kind == kind && state.Signature == signature && state.Mark == mark && (kind != delegationCompletionKind || state.Count < threshold) {
 			state.Count++
 		} else {
 			state = delegationProgressState{Kind: kind, Signature: signature, Mark: mark, Count: 1}
 		}
 		state.Threshold = threshold
 		state.NextAction = nextAction
-		if err := store.CAS(ctx, delegationProgressBucket, parent, version, state); errors.Is(err, records.ErrConflict) {
+		if err := store.CAS(ctx, bucket, parent, version, state); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return nil, err
@@ -112,7 +123,15 @@ func (w *Work) delegationNoProgress(ctx context.Context, parent string) (*NoProg
 	if w == nil || w.Store == nil {
 		return nil, nil
 	}
-	doc, err := w.Store.Get(ctx, delegationProgressBucket, parent)
+	diagnostic, err := w.readDelegationNoProgress(ctx, parent, delegationCompletionBucket)
+	if err != nil || diagnostic != nil {
+		return diagnostic, err
+	}
+	return w.readDelegationNoProgress(ctx, parent, delegationProgressBucket)
+}
+
+func (w *Work) readDelegationNoProgress(ctx context.Context, parent, bucket string) (*NoProgressDiagnostic, error) {
+	doc, err := w.Store.Get(ctx, bucket, parent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -127,7 +146,20 @@ func (w *Work) delegationNoProgress(ctx context.Context, parent string) (*NoProg
 		return nil, nil
 	}
 	if state.Mark != "" {
-		markHash := sha256.Sum256([]byte(w.delegationProgressMark(ctx, parent)))
+		var mark string
+		if bucket == delegationCompletionBucket {
+			plan, err := w.GetDelegationPlan(ctx, parent)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			mark = delegationCompletionMark(plan)
+		} else {
+			mark = w.delegationProgressMark(ctx, parent)
+		}
+		markHash := sha256.Sum256([]byte(mark))
 		if state.Mark != hex.EncodeToString(markHash[:]) {
 			return nil, nil
 		}
@@ -191,6 +223,15 @@ func (w *Work) recordDelegationToolError(ctx context.Context, requestName, paren
 	}
 	diagnostic.AvailableActions = w.noProgressActions(ctx, parent)
 	return fmt.Errorf("%w; repeated equivalent error %d times without progress; recover with %s", err, diagnostic.Count, strings.Join(diagnostic.AvailableActions, ", "))
+}
+
+func delegationCompletionMark(plan DelegationPlan) string {
+	assignments := make([]string, 0, len(plan.Nodes))
+	for _, node := range plan.Nodes {
+		assignments = append(assignments, fmt.Sprintf("%q %s %d %s", node.ID, node.Owner, node.Attempt, node.State))
+	}
+	sort.Strings(assignments)
+	return strings.Join(assignments, "\n")
 }
 
 func (w *Work) delegationProgressMark(ctx context.Context, parent string) string {

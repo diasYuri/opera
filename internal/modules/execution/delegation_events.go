@@ -481,7 +481,7 @@ func safeDeliveryCode(delivery string) string {
 
 func safeNoProgressKind(kind string) string {
 	switch kind {
-	case "repeated_error", "stale_review_attempt", "equivalent_replanning", "equivalent_review":
+	case "repeated_error", "stale_review_attempt", "equivalent_replanning", "equivalent_review", delegationCompletionKind:
 		return kind
 	default:
 		return "other"

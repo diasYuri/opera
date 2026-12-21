@@ -2010,6 +2010,8 @@ type takeoverScriptProvider struct {
 	sawDependentRun             bool
 	sawDependentAcceptance      bool
 	dependentRunID              string
+	stallAfterTakeover          bool
+	resumeStalledTakeover       bool
 }
 
 func (p *takeoverScriptProvider) ID() string { return "openai" }
@@ -2035,6 +2037,43 @@ func (p *takeoverScriptProvider) Stream(ctx context.Context, request providers.S
 	turn := p.rootTurn
 	p.rootTurn++
 	p.mu.Unlock()
+
+	if turn == 5 {
+		return fakeEvents(ctx, request, ai.TextDelta{Text: "Can I finish the review?"})
+	}
+	if turn == 6 {
+		if !strings.Contains(requestText(request), `Continue parent-owned assignments "repair" (attempt 2)`) {
+			return nil, errors.New("completion guidance did not identify the current parent-owned attempt")
+		}
+	}
+	if p.stallAfterTakeover && turn >= 6 {
+		switch turn {
+		case 6, 9:
+			return fakeEvents(ctx, request, toolCall(fmt.Sprintf("stall-list-%d", turn), "subagent_list", `{}`))
+		case 7, 10:
+			for i := len(request.Context.Messages) - 1; i >= 0; i-- {
+				message := request.Context.Messages[i]
+				if message.ToolResult == nil || message.ToolResult.ToolName != "subagent_list" {
+					continue
+				}
+				var snapshot execmod.SupervisionSnapshot
+				if len(message.ToolResult.Content) == 0 || json.Unmarshal([]byte(message.ToolResult.Content[0].Text), &snapshot) != nil || len(snapshot.Assignments) == 0 || snapshot.Assignments[0].AssignmentOwner != "parent" || snapshot.Assignments[0].Archived || snapshot.Assignments[0].Attempt != 2 {
+					return nil, errors.New("subagent_list did not lead with current parent work")
+				}
+				break
+			}
+			return fakeEvents(ctx, request, toolCall(fmt.Sprintf("stall-wait-%d", turn), "subagent_wait", `{}`))
+		case 8, 11:
+			return fakeEvents(ctx, request, ai.TextDelta{Text: "Waiting produced no new child results. Can I finish now?"})
+		default:
+			return nil, errors.New("the runner continued beyond the completion progress limit")
+		}
+	}
+	if p.resumeStalledTakeover && turn >= 12 {
+		turn -= 7
+	} else if turn >= 6 {
+		turn--
+	}
 
 	switch turn {
 	case 0:
@@ -2550,6 +2589,53 @@ func TestParentTakesOverAndAcceptsAssignmentThroughExecute(t *testing.T) {
 	}
 }
 
+func TestParentCompletionStallLeavesTakeoverRecoverable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cfg := configuration(t)
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Workspace, "takeover-fixture.txt"), []byte("parent takeover evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	provider := &takeoverScriptProvider{FakeProvider: providertest.NewFakeProvider(), stallAfterTakeover: true}
+	runtime, err := core.Open(ctx, cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Delegate the repair and verify it."}, nil)
+	if !errors.Is(err, agent.ErrRetry) || !strings.Contains(err.Error(), `"repair" (attempt 2)`) || result.State != string(agent.RunRecoverable) {
+		t.Fatalf("stalled takeover was not left recoverable: result=%+v err=%v", result, err)
+	}
+	plan, err := runtime.Service.Work.GetDelegationPlan(ctx, result.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, found := findDelegationNode(plan, "repair")
+	if !found || assignment.Owner != "parent" || assignment.Attempt != 2 || assignment.State != "running" {
+		t.Fatalf("stopping the loop changed the assignment: %+v", assignment)
+	}
+	snapshot, err := runtime.Service.Work.Supervision(ctx, result.ID)
+	if err != nil || snapshot.NoProgress == nil || snapshot.NoProgress.Kind != "repeated_completion" || snapshot.NoProgress.Count != 3 {
+		t.Fatalf("completion diagnostic is missing: %+v, %v", snapshot.NoProgress, err)
+	}
+	provider.mu.Lock()
+	provider.stallAfterTakeover = false
+	provider.resumeStalledTakeover = true
+	provider.mu.Unlock()
+	resumed, err := runtime.Service.Execute(ctx, execmod.Request{ID: result.ID}, nil)
+	if err != nil || resumed.ExitCode != 0 || resumed.State != string(agent.RunCompleted) {
+		t.Fatalf("takeover could not complete after explicit resume: result=%+v err=%v", resumed, err)
+	}
+	snapshot, err = runtime.Service.Work.Supervision(ctx, result.ID)
+	if err != nil || snapshot.NoProgress != nil || snapshot.Plan == nil || snapshot.Plan.State != "accepted" {
+		t.Fatalf("completed takeover retained a stale diagnostic: %+v, %v", snapshot, err)
+	}
+
+}
+
 type closeOptionalScriptProvider struct {
 	*providertest.FakeProvider
 	mu       sync.Mutex
@@ -2708,21 +2794,16 @@ func (p *closeRunningChildScriptProvider) Stream(ctx context.Context, request pr
 		}
 		return fakeEvents(ctx, request, toolCall("list-before-close", "subagent_list", `{}`))
 	case 4:
-		var children []struct {
-			ID           string `json:"id"`
-			NodeID       string `json:"node_id"`
-			Attempt      uint64 `json:"attempt"`
-			PlanRevision uint64 `json:"plan_revision"`
+		snapshot, ok := supervisionToolSnapshot(request)
+		if !ok || snapshot.Plan.Revision == 0 {
+			return nil, errors.New("settled child supervision omitted the plan revision")
 		}
-		if err := json.Unmarshal([]byte(toolResultFirstBlockText(request, "subagent_list")), &children); err != nil {
-			return nil, err
-		}
-		for _, child := range children {
-			if child.NodeID != "optional-child" || child.Attempt == 0 || child.PlanRevision == 0 {
+		for _, assignment := range snapshot.Assignments {
+			if assignment.NodeID != "optional-child" || assignment.Attempt == 0 || assignment.Archived {
 				continue
 			}
 			return fakeEvents(ctx, request, toolCall("close-settled-child", "subagent_close", mustJSON(map[string]any{
-				"node_id": child.NodeID, "revision": child.PlanRevision, "attempt": child.Attempt, "reason": "Optional work is no longer needed.",
+				"node_id": assignment.NodeID, "revision": snapshot.Plan.Revision, "attempt": assignment.Attempt, "reason": "Optional work is no longer needed.",
 			})))
 		}
 		return nil, fmt.Errorf("settled child supervision omitted assignment identity: %s", toolResultText(request, "subagent_list"))

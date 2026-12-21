@@ -33,27 +33,28 @@ type SupervisionPlan struct {
 }
 
 type SupervisionAssignment struct {
-	Elapsed         *time.Duration     `json:"-"`
-	NodeID          string             `json:"node_id,omitempty"`
-	RunID           string             `json:"run_id,omitempty"`
-	AssignmentOwner string             `json:"assignment_owner,omitempty"`
-	Optional        bool               `json:"optional,omitempty"`
-	State           string             `json:"state"`
-	RunState        string             `json:"run_state,omitempty"`
-	DeliveryState   string             `json:"delivery_state,omitempty"`
-	ReviewDecision  string             `json:"review_decision,omitempty"`
-	Archived        bool               `json:"archived,omitempty"`
-	CurrentNodeID   string             `json:"current_node_id,omitempty"`
-	CurrentAttempt  uint64             `json:"current_attempt,omitempty"`
-	CurrentOwner    string             `json:"current_owner,omitempty"`
-	AbandonedBy     string             `json:"abandoned_by,omitempty"`
-	AbandonReason   string             `json:"abandon_reason,omitempty"`
-	Reason          string             `json:"reason"`
-	Attempt         uint64             `json:"attempt"`
-	Evidence        EvidenceProjection `json:"evidence"`
-	NextAction      string             `json:"next_action"`
-	RetryAt         *time.Time         `json:"retry_at,omitempty"`
-	Legacy          bool               `json:"legacy,omitempty"`
+	Elapsed            *time.Duration     `json:"-"`
+	NodeID             string             `json:"node_id,omitempty"`
+	RunID              string             `json:"run_id,omitempty"`
+	AssignmentOwner    string             `json:"assignment_owner,omitempty"`
+	Optional           bool               `json:"optional,omitempty"`
+	State              string             `json:"state"`
+	RunState           string             `json:"run_state,omitempty"`
+	DeliveryState      string             `json:"delivery_state,omitempty"`
+	DeliveryDiagnostic string             `json:"delivery_diagnostic,omitempty"`
+	ReviewDecision     string             `json:"review_decision,omitempty"`
+	Archived           bool               `json:"archived,omitempty"`
+	CurrentNodeID      string             `json:"current_node_id,omitempty"`
+	CurrentAttempt     uint64             `json:"current_attempt,omitempty"`
+	CurrentOwner       string             `json:"current_owner,omitempty"`
+	AbandonedBy        string             `json:"abandoned_by,omitempty"`
+	AbandonReason      string             `json:"abandon_reason,omitempty"`
+	Reason             string             `json:"reason"`
+	Attempt            uint64             `json:"attempt"`
+	Evidence           EvidenceProjection `json:"evidence"`
+	NextAction         string             `json:"next_action"`
+	RetryAt            *time.Time         `json:"retry_at,omitempty"`
+	Legacy             bool               `json:"legacy,omitempty"`
 }
 
 type EvidenceProjection struct {
@@ -305,6 +306,9 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 				assignment.NextAction = "inspect_evidence_and_review"
 			case "invalid":
 				assignment.Reason = "invalid_delivery"
+				if hasChild && child.Status == ChildCompleted && max(child.DeliveryContractVersion, node.DeliveryContractVersion) > 0 {
+					_, assignment.DeliveryDiagnostic = validateStructuredDelivery(child.Outcome)
+				}
 				assignment.NextAction = "reject_or_replan"
 			case "refused":
 				assignment.Reason = "provider_refusal"
