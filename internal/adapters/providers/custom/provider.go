@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/ai"
@@ -23,10 +24,10 @@ func Entry(def config.CustomProvider) providercatalog.Entry {
 		headers := requestHeaderMiddleware(def.APIKeyHeader, def.Headers)
 		switch def.ProviderType {
 		case "openai":
-			provider = openai.NewCompatible(def.BaseURL, openai.WithEnvLookup(func(string) string { return "" }), openai.WithMiddleware(headers))
+			provider = openai.NewCompatible(def.BaseURL, openai.WithEnvLookup(func(string) string { return "" }), openai.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil)), openai.WithMiddleware(headers))
 			api = "openai-completions"
 		case "anthropic":
-			provider = anthropic.New(anthropic.WithBaseURL(def.BaseURL), anthropic.WithEnvLookup(func(string) string { return "" }), anthropic.WithMiddleware(headers))
+			provider = anthropic.New(anthropic.WithBaseURL(def.BaseURL), anthropic.WithEnvLookup(func(string) string { return "" }), anthropic.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil)), anthropic.WithMiddleware(headers))
 			api = "anthropic-messages"
 		default:
 			return nil, fmt.Errorf("custom provider %q has unsupported providerType", def.Name)

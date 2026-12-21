@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/accounting"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
@@ -44,6 +45,7 @@ func providerDefinition(keys compositionKeys) component.Definition {
 		if provider == nil {
 			return errors.New("provider factory returned nil")
 		}
+		provider = provideradapters.WithErrorDiagnostics(provider)
 		if err := scope.Track(func(context.Context) error { return provider.Close() }); err != nil {
 			_ = provider.Close()
 			return err

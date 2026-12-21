@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/providers"
@@ -15,6 +16,6 @@ func Entry() providercatalog.Entry {
 		if cfg.String("base_url") == "" {
 			return nil, errors.New("openai-compatible requires an explicit user-controlled base_url")
 		}
-		return openai.NewCompatible(cfg.String("base_url"), openai.WithEnvLookup(func(string) string { return "" })), nil
+		return openai.NewCompatible(cfg.String("base_url"), openai.WithEnvLookup(func(string) string { return "" }), openai.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil))), nil
 	}}
 }

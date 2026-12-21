@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/ai"
@@ -20,9 +21,10 @@ import (
 // requests. Streaming and lifecycle remain owned by the published Y adapter.
 type compatibleProvider struct {
 	providers.Provider
-	id      string
-	baseURL string
-	lookup  func(context.Context, string) (string, error)
+	id         string
+	baseURL    string
+	httpClient *http.Client
+	lookup     func(context.Context, string) (string, error)
 }
 
 func (p compatibleProvider) ID() string { return p.id }
@@ -45,12 +47,25 @@ func (p compatibleProvider) Models(ctx context.Context) ([]ai.Model, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := http.DefaultClient.Do(req)
+	client := p.httpClient
+	if client == nil {
+		client = provideradapters.WithErrorDiagnosticsClient(nil)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("list %s models: %w", p.id, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var failure struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<10)).Decode(&failure)
+		if failure.Error.Message != "" {
+			return nil, fmt.Errorf("list %s models: %s", p.id, provideradapters.SanitizeProviderErrorDetail(failure.Error.Message))
+		}
 		return nil, fmt.Errorf("list %s models: provider returned HTTP %d", p.id, resp.StatusCode)
 	}
 	var body struct {
@@ -137,7 +152,8 @@ func NamedEntry(id, name, endpoint string, login *providercatalog.LoginDescripto
 		if baseURL == "" {
 			baseURL = endpoint
 		}
-		provider := openai.NewCompatible(baseURL, openai.WithEnvLookup(func(string) string { return "" }))
-		return compatibleProvider{Provider: provider, id: id, baseURL: baseURL, lookup: lookup}, nil
+		client := provideradapters.WithErrorDiagnosticsClient(nil)
+		provider := openai.NewCompatible(baseURL, openai.WithEnvLookup(func(string) string { return "" }), openai.WithHTTPClient(client))
+		return compatibleProvider{Provider: provider, id: id, baseURL: baseURL, httpClient: client, lookup: lookup}, nil
 	}}
 }

@@ -6,22 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
-	"unicode"
-	"unicode/utf8"
-)
 
-const maxProviderErrorDetail = 768
-
-var (
-	providerANSISequence    = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]")
-	providerCredentialValue = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:api[_-]?key|password|secret|token|authorization)[a-z0-9_.-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
-	providerBearerToken     = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]+=*`)
-	providerAccessToken     = regexp.MustCompile(`(?i)\b(?:sk-(?:proj-)?|sk_live_|gh[pousr]_|github_pat_|xox[baprs]-|AIza)[a-z0-9_-]{8,}\b`)
-	providerJWT             = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}(?:\.[a-zA-Z0-9_-]{8,})?\b`)
-	providerEmail           = regexp.MustCompile(`(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b`)
-	providerQuotedText      = regexp.MustCompile(`"[^"\r\n]{48,}"|'[^'\r\n]{48,}'`)
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 )
 
 type apiFailure struct {
@@ -83,33 +70,7 @@ func failureMessage(failure apiFailure, status int, requestID string) string {
 }
 
 func sanitizeProviderErrorMessage(message string) string {
-	message = strings.ToValidUTF8(message, "\uFFFD")
-	message = providerANSISequence.ReplaceAllString(message, "")
-	message = providerQuotedText.ReplaceAllString(message, `[redacted text]`)
-	message = providerBearerToken.ReplaceAllString(message, "Bearer [REDACTED]")
-	message = providerAccessToken.ReplaceAllString(message, "[REDACTED]")
-	message = providerJWT.ReplaceAllString(message, "[REDACTED]")
-	message = providerEmail.ReplaceAllString(message, "[REDACTED_EMAIL]")
-	message = providerCredentialValue.ReplaceAllString(message, "${1}[REDACTED]")
-	message = strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == '\t' {
-			return ' '
-		}
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, message)
-	message = strings.Join(strings.Fields(message), " ")
-	if len(message) > maxProviderErrorDetail {
-		const suffix = " [truncated]"
-		limit := maxProviderErrorDetail - len(suffix)
-		for limit > 0 && !utf8.RuneStart(message[limit]) {
-			limit--
-		}
-		message = message[:limit] + suffix
-	}
-	return strings.TrimSpace(message)
+	return provideradapters.SanitizeProviderErrorDetail(message)
 }
 
 func sanitizeErrorResponse(resp *http.Response) apiFailure {

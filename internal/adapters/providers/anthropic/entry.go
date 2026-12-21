@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/ai"
@@ -22,7 +23,7 @@ func Entry() providercatalog.Entry {
 		return NewSearchProvider(cfg.String("model"), lookup)
 	}, Factory: func(_ context.Context, cfg config.Resolved, lookup func(context.Context, string) (string, error)) (providers.Provider, error) {
 		baseURL := cfg.String("base_url")
-		opts := []yanthropic.Option{yanthropic.WithEnvLookup(func(string) string { return "" })}
+		opts := []yanthropic.Option{yanthropic.WithEnvLookup(func(string) string { return "" }), yanthropic.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil))}
 		if baseURL != "" {
 			opts = append(opts, yanthropic.WithBaseURL(baseURL))
 		}
@@ -42,6 +43,7 @@ func (p anthropicProvider) Models(ctx context.Context) ([]ai.Model, error) {
 			opts := []yanthropic.Option{
 				yanthropic.WithAPIKey(key),
 				yanthropic.WithEnvLookup(func(string) string { return "" }),
+				yanthropic.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil)),
 			}
 			if p.baseURL != "" {
 				opts = append(opts, yanthropic.WithBaseURL(p.baseURL))

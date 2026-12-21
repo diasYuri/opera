@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
 	"github.com/diasYuri/y/pkg/providers"
@@ -31,7 +32,11 @@ func configuredProvider(ctx context.Context, cfg config.Resolved, lookup func(co
 			return nil, err
 		}
 	}
-	return catalog.Create(ctx, cfg, lookup)
+	provider, err := catalog.Create(ctx, cfg, lookup)
+	if err != nil {
+		return provider, err
+	}
+	return provideradapters.WithErrorDiagnostics(provider), nil
 }
 
 func Models(ctx context.Context, cfg config.Resolved, credentials ...func(context.Context, string) (string, error)) (any, error) {

@@ -4,6 +4,7 @@ package openai
 import (
 	"context"
 
+	provideradapters "github.com/diasYuri/opera/internal/adapters/providers"
 	"github.com/diasYuri/opera/internal/adapters/providers/openai/subscription"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/providers/catalog"
@@ -27,7 +28,7 @@ func Entries() []providercatalog.Entry {
 	}
 	return []providercatalog.Entry{
 		{ID: "openai", Name: "OpenAI API", Description: "Requires an OpenAI API credential", Login: login, KnownModels: knownModels, Factory: func(_ context.Context, cfg config.Resolved, _ func(context.Context, string) (string, error)) (providers.Provider, error) {
-			opts := []yopenai.Option{yopenai.WithEnvLookup(noEnvironment)}
+			opts := []yopenai.Option{yopenai.WithEnvLookup(noEnvironment), yopenai.WithHTTPClient(provideradapters.WithErrorDiagnosticsClient(nil))}
 			if base := cfg.String("base_url"); base != "" {
 				opts = append(opts, yopenai.WithBaseURL(base))
 			}
