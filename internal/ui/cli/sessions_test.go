@@ -139,15 +139,10 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := core.Open(context.Background(), resolved, core.Options{Offline: true, Profile: core.ProfileInspection})
-	if err != nil {
-		t.Fatal(err)
-	}
 	runID := result.ID
 	childID := "old-child"
 	records, err := operasqlite.Open(context.Background(), filepath.Join(resolved.Paths.Data, "opera.db"), resolved.Paths.Workspace)
 	if err != nil {
-		_ = runtime.Close(context.Background())
 		t.Fatal(err)
 	}
 	if err := records.Put(context.Background(), "children", childID, execution.Child{
@@ -184,10 +179,13 @@ func TestSessionsSupervisionPrintsTakeoverOwnerAttemptAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := records.Close(); err != nil {
-		_ = runtime.Close(context.Background())
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	runtime, err := core.Open(ctx, resolved, core.Options{Offline: true, Profile: core.ProfileInspection})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := runtime.Service.InspectRecords(ctx, runID, "supervision", execution.InspectFilter{Limit: 100}); err != nil {
 		t.Fatalf("seeded supervision could not be inspected: %v", err)
 	}
