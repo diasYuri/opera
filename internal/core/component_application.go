@@ -82,6 +82,8 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.WaitForContext = opts.Profile == ProfileHeadless
 		service.ContextBudget = min(service.MaxTokens*2, cfg.Int("limits.attachment_bytes"), 256*1024)
 		service.LoadContext = contextfiles.Load
+		service.AuditInventory = contextfiles.AuditInventory
+		service.AuditRead = contextfiles.AuditRead
 		service.LoadImages = func(ctx context.Context, paths []string) ([]ai.ContentBlock, error) {
 			images, err := contextfiles.Images(ctx, cfg.Paths.Workspace, paths, visionProvider.Capabilities(cfg.String("model")).Vision, min(cfg.Int("limits.context_tokens")*2, cfg.Int("limits.attachment_bytes"), 256*1024))
 			if err == nil && len(images) != len(paths) {
@@ -90,6 +92,7 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 			return images, err
 		}
 		service.ToolGenerationSource = extensions.ToolGeneration
+		service.WorkToolGenerationSource = extensions.WorkToolGeneration
 		service.LegacyToolGenerationSource = extensions.LegacyToolGeneration
 		service.WithoutContextGenerationSource = extensions.WithoutContextGeneration
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
