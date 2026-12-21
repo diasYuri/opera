@@ -33,8 +33,11 @@ const (
 )
 
 type conversationActivity struct {
-	text string
-	kind activityKind
+	text          string
+	kind          activityKind
+	ownerRunID    string
+	ownerSequence uint64
+	toolIdentity  string
 }
 
 func newConversationModel() conversationModel {
@@ -74,9 +77,11 @@ type visualEvent struct {
 
 type conversationEntry struct {
 	resultRunID, toolPath                        string
+	toolRunID                                    string
 	observedAt                                   string
 	toolSummary                                  string
 	id, text, toolID, toolName, arguments, state string
+	toolSequence                                 uint64
 	visual                                       visualEvent
 	rendered, completion                         string
 	renderedWidth                                int
@@ -237,7 +242,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if _, exists := m.conversation.entryIndexes[m.currentAssistantID]; exists {
 			m.advanceAssistantSegment(event)
 		}
-		m.conversation.activity = conversationActivity{text: thinkingActivity, kind: liveThinking}
+		m.setConversationActivity(event, thinkingActivity, liveThinking, "")
 	case "message_delta", "text_delta":
 		if event.Text != "" {
 			if m.streamBuffer == nil {
@@ -260,7 +265,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			if preview == "" {
 				preview = thinkingActivity
 			}
-			m.conversation.activity = conversationActivity{text: preview, kind: assistantPreview}
+			m.setConversationActivity(event, preview, assistantPreview, "")
 		}
 	case "message_completed":
 		if text, intermediate, ok := event.CompletedAssistantMessage(); ok {
@@ -278,7 +283,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			if intermediate {
 				status = "Preparing tools…"
 			}
-			m.conversation.activity = conversationActivity{text: status}
+			m.setConversationActivity(event, status, operationalActivity, "")
 		}
 	case "thinking_delta":
 		if payload.ThinkingDelta != "" {
@@ -292,14 +297,20 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 				text = m.conversation.entries[index].text + text
 			}
 			m.appendEntry(conversationEntry{id: id, kind: conversationThinking, observedAt: eventTime(event), text: text, state: "Thinking"})
-			m.conversation.activity = conversationActivity{text: text, kind: liveThinking}
+			m.setConversationActivity(event, text, liveThinking, "")
 		}
 	case "tool_started":
-		m.markAssistantCommentary()
+		runID := m.toolRunID(event.RunID)
 		id := payload.ToolCall.ID
 		if id == "" {
-			id = fmt.Sprintf("%s:%d", event.RunID, event.Sequence)
+			id = fmt.Sprintf("%s:%d", runID, event.Sequence)
 		}
+		key := toolEntryIdentity(runID, id)
+		entry := m.entry(key, conversationEntry{id: key, kind: conversationTool, toolID: id, toolName: payload.ToolCall.Name, toolRunID: runID})
+		if toolResultIsTerminal(entry) || toolEventIsStale(entry, event) {
+			break
+		}
+		m.markAssistantCommentary()
 		toolName := strings.ToLower(payload.ToolCall.Name)
 		if strings.Contains(toolName, "skill") && toolName != "skill_catalog" {
 			name := payload.Skill.Name
@@ -321,9 +332,21 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 					body = "Skill loaded for this execution"
 				}
 			}
-			m.appendVisualEvent("skill:"+id, visualSkill, name, body, "Active")
+			m.appendVisualEvent("skill:"+key, visualSkill, name, body, "Active")
 		}
-		entry := conversationEntry{id: "tool:" + id, kind: conversationTool, toolID: id, toolName: payload.ToolCall.Name, observedAt: eventTime(event), arguments: string(payload.ToolCall.Arguments), state: "Running"}
+		entry.id, entry.kind, entry.toolID = key, conversationTool, id
+		entry.toolRunID = runID
+		if payload.ToolCall.Name != "" {
+			entry.toolName = payload.ToolCall.Name
+		}
+		if entry.observedAt == "" {
+			entry.observedAt = eventTime(event)
+		}
+		if len(payload.ToolCall.Arguments) > 0 {
+			entry.arguments = string(payload.ToolCall.Arguments)
+		}
+		entry.state = "Running"
+		entry.toolSequence = max(entry.toolSequence, event.Sequence)
 		switch entry.toolName {
 		case "read_file", "write_file", "edit":
 			var args struct{ Path string }
@@ -333,14 +356,23 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		}
 		m.appendEntry(entry)
 		m.advanceAssistantSegment(event)
-		m.conversation.activity = conversationActivity{text: toolActivity("Running", payload.ToolCall.Name)}
+		m.setConversationActivity(event, toolActivity("Running", payload.ToolCall.Name), operationalActivity, key)
 	case "tool_progress":
+		runID := m.toolRunID(event.RunID)
 		id := payload.ToolProgress.ToolCallID
 		if id == "" {
-			id = fmt.Sprintf("%s:%d", event.RunID, event.Sequence)
+			id = fmt.Sprintf("%s:%d", runID, event.Sequence)
 		}
-		key := "tool:" + id
-		entry := m.entry(key, conversationEntry{id: key, kind: conversationTool, toolID: id, toolName: payload.ToolProgress.ToolName})
+		key := toolEntryIdentity(runID, id)
+		entry := m.entry(key, conversationEntry{id: key, kind: conversationTool, toolID: id, toolName: payload.ToolProgress.ToolName, toolRunID: runID})
+		if toolResultIsTerminal(entry) || toolEventIsStale(entry, event) {
+			break
+		}
+		entry.toolRunID = runID
+		if payload.ToolProgress.ToolName != "" {
+			entry.toolName = payload.ToolProgress.ToolName
+		}
+		entry.toolSequence = max(entry.toolSequence, event.Sequence)
 		if payload.ToolProgress.Text != "" {
 			chunk := payload.ToolProgress.Text
 			if payload.ToolProgress.Stream != "" {
@@ -355,16 +387,22 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		// A closed progress stream does not confirm the tool result.
 		entry.state = "Running"
 		if !payload.ToolProgress.Done {
-			m.conversation.activity = conversationActivity{text: toolActivity("Running", entry.toolName)}
+			m.setConversationActivity(event, toolActivity("Running", entry.toolName), operationalActivity, key)
 		}
 		m.appendEntry(entry)
 	case "tool_completed":
+		runID := m.toolRunID(event.RunID)
 		id := payload.ToolResult.ToolCallID
 		if id == "" {
-			id = fmt.Sprintf("%s:%d", event.RunID, event.Sequence)
+			id = fmt.Sprintf("%s:%d", runID, event.Sequence)
 		}
-		key := "tool:" + id
-		entry := m.entry(key, conversationEntry{id: key, kind: conversationTool, toolID: id, toolName: payload.ToolResult.ToolName})
+		key := toolEntryIdentity(runID, id)
+		entry := m.entry(key, conversationEntry{id: key, kind: conversationTool, toolID: id, toolName: payload.ToolResult.ToolName, toolRunID: runID})
+		if toolResultIsTerminal(entry) {
+			break
+		}
+		entry.toolRunID = runID
+		entry.toolSequence = max(entry.toolSequence, event.Sequence)
 		if payload.ToolResult.ToolName != "" {
 			entry.toolName = payload.ToolResult.ToolName
 		}
@@ -377,7 +415,7 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 			}
 			entry.text = strings.Join(lines, "\n")
 		}
-		entry.resultRunID = event.RunID
+		entry.resultRunID = runID
 		if entry.observedAt == "" {
 			entry.observedAt = eventTime(event)
 		}
@@ -386,7 +424,9 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		if entry.failed {
 			entry.state = "Failed"
 		}
-		m.conversation.activity = conversationActivity{text: toolActivity(entry.state, entry.toolName)}
+		if m.shouldApplyToolCompletionActivity(event, key) {
+			m.setConversationActivity(event, toolActivity(entry.state, entry.toolName), operationalActivity, key)
+		}
 		m.appendEntry(entry)
 	case "retry_scheduled":
 		text := "A retry is scheduled"
@@ -396,6 +436,23 @@ func (m *model) updateConversationEvent(event *execution.Event) {
 		m.appendEntry(conversationEntry{id: fmt.Sprintf("system:%s:%d", event.RunID, event.Sequence), kind: conversationSystem, text: text})
 	}
 	m.refreshConversation()
+}
+
+func (m *model) setConversationActivity(event *execution.Event, text string, kind activityKind, toolIdentity string) {
+	runID, sequence := "", uint64(0)
+	if event != nil {
+		runID, sequence = event.RunID, event.Sequence
+	}
+	if runID == "" && m.run.stream != nil {
+		runID = m.run.stream.RunID()
+	}
+	activity := m.conversation.activity
+	if toolIdentity != "" && activity.toolIdentity == toolIdentity && activity.ownerRunID == runID {
+		sequence = max(sequence, activity.ownerSequence)
+	}
+	m.conversation.activity = conversationActivity{
+		text: text, kind: kind, ownerRunID: runID, ownerSequence: sequence, toolIdentity: toolIdentity,
+	}
 }
 
 func (m *model) advanceAssistantSegment(event *execution.Event) {
@@ -482,6 +539,74 @@ func (m *model) entry(id string, fallback conversationEntry) conversationEntry {
 		return m.conversation.entries[index]
 	}
 	return fallback
+}
+
+func (m *model) toolRunID(eventRunID string) string {
+	if eventRunID != "" {
+		return eventRunID
+	}
+	if m.run.stream != nil {
+		return m.run.stream.RunID()
+	}
+	return ""
+}
+
+func toolEntryIdentity(runID, toolCallID string) string {
+	return fmt.Sprintf("tool:%d:%s:%s", len(runID), runID, toolCallID)
+}
+
+func toolResultIsTerminal(entry conversationEntry) bool {
+	return entry.state == "Completed" || entry.state == "Failed"
+}
+
+func (m model) isUnreconciledToolCompletion(event *execution.Event) bool {
+	if event == nil || event.Type != "tool_completed" {
+		return false
+	}
+	var payload eventPayload
+	if json.Unmarshal(event.Data, &payload) != nil {
+		return false
+	}
+	runID := m.toolRunID(event.RunID)
+	id := payload.ToolResult.ToolCallID
+	if id == "" {
+		id = fmt.Sprintf("%s:%d", runID, event.Sequence)
+	}
+	index, exists := m.conversation.entryIndexes[toolEntryIdentity(runID, id)]
+	return !exists || !toolResultIsTerminal(m.conversation.entries[index])
+}
+
+func (m model) shouldApplyToolCompletionActivity(event *execution.Event, toolIdentity string) bool {
+	if event == nil {
+		return false
+	}
+	activity := m.conversation.activity
+	if toolIdentity != "" && activity.toolIdentity == toolIdentity {
+		return true
+	}
+	runID := m.toolRunID(event.RunID)
+	if event.Sequence == 0 || activity.ownerSequence == 0 {
+		return true
+	}
+	if activity.ownerRunID == runID {
+		return event.Sequence >= activity.ownerSequence
+	}
+	return !m.isDelayedCurrentRunEvent(event)
+}
+
+func (m model) isDelayedCurrentRunEvent(event *execution.Event) bool {
+	if event == nil || event.Sequence == 0 || m.run.stream == nil {
+		return false
+	}
+	runID := event.RunID
+	if runID == "" {
+		runID = m.run.stream.RunID()
+	}
+	return runID == m.run.stream.RunID() && event.Sequence < m.run.lastSequence
+}
+
+func toolEventIsStale(entry conversationEntry, event *execution.Event) bool {
+	return event.Sequence > 0 && entry.toolSequence > event.Sequence
 }
 
 func (m model) renderConversation() string {

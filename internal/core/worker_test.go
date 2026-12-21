@@ -50,7 +50,7 @@ func (p workerProvider) Stream(ctx context.Context, req providers.StreamRequest)
 			raw, _ := json.Marshal(map[string]string{"path": text + ".txt", "content": "verified"})
 			call("write", "write_file", string(raw))
 		} else {
-			events = append(events, ai.TextDelta{Text: "child verified"})
+			events = append(events, ai.TextDelta{Text: structuredChildResponse("child verified")})
 		}
 	} else {
 		if !done["subagent_plan"] {
@@ -124,6 +124,13 @@ func TestWorkerChildrenApprovalRecoveryAndTaskIdentity(t *testing.T) {
 	children, err := r.Service.Work.Children(ctx, id)
 	if err != nil || len(children) != 2 {
 		t.Fatalf("%v %v", children, err)
+	}
+	approvalBelongsToChild := false
+	for _, child := range children {
+		approvalBelongsToChild = approvalBelongsToChild || child.ID == result.Approval.Agent
+	}
+	if !approvalBelongsToChild {
+		t.Fatalf("pending approval agent = %q, want one of the child runs %q and %q", result.Approval.Agent, children[0].ID, children[1].ID)
 	}
 	ids := []string{children[0].ID, children[1].ID}
 	closeRuntime(t, r)
@@ -383,7 +390,11 @@ func (p nestedProvider) Stream(ctx context.Context, req providers.StreamRequest)
 		}
 	}
 	if len(events) == 0 {
-		events = append(events, ai.TextDelta{Text: "nested result"})
+		if strings.HasPrefix(text, "Assignment: ") {
+			events = append(events, ai.TextDelta{Text: structuredChildResponse("nested result")})
+		} else {
+			events = append(events, ai.TextDelta{Text: "nested result"})
+		}
 	}
 	events = append(events, ai.StopEvent{Reason: ai.StopReasonStop})
 	return providertest.NewFakeProvider(providertest.WithFakeResponses(providertest.FakeResponse{Events: events})).Stream(ctx, req)

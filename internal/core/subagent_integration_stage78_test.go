@@ -101,17 +101,15 @@ func TestSubagentIntegrationRecoveryBoardReviewAndDependentOnce(t *testing.T) {
 			break
 		}
 	}
-	if aAssignment == nil || aAssignment.Attempt != 2 || aAssignment.State != "running" {
-		t.Fatalf("replacement attempt was not durably visible before review: assignment=%+v", aAssignment)
+	if aAssignment == nil || aAssignment.Attempt != 1 || aAssignment.State != "running" {
+		t.Fatalf("lease reclaim changed the logical assignment attempt before review: assignment=%+v", aAssignment)
 	}
 	script.releaseA()
 
 	select {
-	case stale := <-script.staleReviewResult:
-		if stale.accepted {
-			t.Errorf("subagent_review accepted stale attempt-1 evidence after attempt 2 completed; replay evidence %q for node a to reproduce", stage78StaleEvidence)
-		} else if !strings.Contains(stale.err, "current attempt 2") {
-			t.Errorf("stale review was rejected for an unexpected reason: %q", stale.err)
+	case review := <-script.staleReviewResult:
+		if !review.accepted {
+			t.Errorf("review for logical attempt 1 was rejected after a child lease reclaim: %q", review.err)
 		}
 	case outcome := <-finished:
 		t.Fatalf("root ended before the stale review result was checked: result=%+v err=%v", outcome.result, outcome.err)
@@ -140,8 +138,8 @@ func TestSubagentIntegrationRecoveryBoardReviewAndDependentOnce(t *testing.T) {
 			t.Fatalf("delegation node %q was not accepted with evidence: %+v", id, node)
 		}
 	}
-	if a, _ := findDelegationNode(plan, "a"); a.Attempt != 2 {
-		t.Fatalf("A attempt=%d after supervisor recovery, want 2", a.Attempt)
+	if a, _ := findDelegationNode(plan, "a"); a.Attempt != 1 {
+		t.Fatalf("A logical assignment attempt=%d after supervisor recovery, want 1", a.Attempt)
 	}
 	if b, _ := findDelegationNode(plan, "b"); b.Attempt != 1 {
 		t.Fatalf("B attempt=%d, want one execution without retry", b.Attempt)
@@ -359,7 +357,7 @@ func (p stage78IntegrationProvider) child(ctx context.Context, request providers
 				return nil, err
 			}
 			p.finishChild("a")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "A recovered and confirmed B's configuration constraint."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("A recovered and confirmed B's configuration constraint.")})
 		}
 	case "b":
 		switch call {
@@ -380,12 +378,12 @@ func (p stage78IntegrationProvider) child(ctx context.Context, request providers
 				return nil, err
 			}
 			p.finishChild("b")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "B verified the configuration constraint."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("B verified the configuration constraint.")})
 		}
 	case "c":
 		if call == 1 {
 			p.finishChild("c")
-			return fakeEvents(ctx, request, ai.TextDelta{Text: "C integrated and verified A and B."})
+			return fakeEvents(ctx, request, ai.TextDelta{Text: structuredChildResponse("C integrated and verified A and B.")})
 		}
 	}
 	return nil, fmt.Errorf("unexpected provider call %d for assignment %q", call, node)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -53,7 +54,7 @@ func TestLegacyChildFixturesRoundTripWithoutChangingWireShape(t *testing.T) {
 		if _, nested := wire["Record"]; nested {
 			t.Errorf("%s changed the flat record shape", child.ID)
 		}
-		for _, key := range []string{"admission_fingerprint", "node_id", "attempt", "owner"} {
+		for _, key := range []string{"admission_fingerprint", "node_id", "attempt", "owner", "skill_prompt"} {
 			if _, exposed := wire[key]; exposed {
 				t.Errorf("%s exposed internal ownership field %q in the public child JSON", child.ID, key)
 			}
@@ -106,6 +107,36 @@ func TestLegacyChildFixturesRoundTripWithoutChangingWireShape(t *testing.T) {
 		if child.ID == "child-interrupted" && child.Status != ChildInterrupted {
 			t.Fatal("interrupted projection was lost")
 		}
+	}
+}
+
+func TestChildSkillPromptPersistsWithoutChangingPublicChildShape(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("skill-prompt-child")
+	child.skillPrompt = "assignment objective and criteria"
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := NewWork(store, 1, 1).child(ctx, child.ID)
+	if err != nil || recovered.skillPrompt != child.skillPrompt {
+		t.Fatalf("recovered skill activation input = %q, %v", recovered.skillPrompt, err)
+	}
+	wire, err := json.Marshal(recovered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		t.Fatal(err)
+	}
+	request := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(fields["request"], &request); err != nil {
+		t.Fatal(err)
+	}
+	if _, exposed := request["skill_prompt"]; exposed {
+		t.Fatal("child skill activation input changed the public request JSON shape")
 	}
 }
 
@@ -443,6 +474,254 @@ func TestChildToolDescriptorsKeepLegacyJSONContract(t *testing.T) {
 	}
 }
 
+func TestLegacySubagentListPreservesChildContentShape(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "child", ParentID: "root", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "root", Name: "legacy", Prompt: "legacy prompt"},
+		LegacyResult: json.RawMessage(`{"result":"legacy result"}`),
+		Outcome:      Result{ID: "child", State: "completed", Text: "legacy output"},
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Guard: &Guard{}}
+	work.Service.Guard.SetDelegationMode("root", delegationLegacy)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children []map[string]json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || len(children[0]["result"]) == 0 {
+		t.Fatalf("legacy child result shape changed: %s", response.Details)
+	}
+	var request ChildRequest
+	if err := json.Unmarshal(children[0]["request"], &request); err != nil {
+		t.Fatal(err)
+	}
+	var outcome Result
+	if err := json.Unmarshal(children[0]["outcome"], &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if request.Prompt != "legacy prompt" || outcome.Text != "legacy output" {
+		t.Fatalf("legacy child content changed: request=%+v outcome=%+v", request, outcome)
+	}
+}
+
+func TestPlannedSubagentListReportsLogicalAssignmentAttempt(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "child-repair", ParentID: "root", Status: ChildCompleted, attempt: 3,
+		Outcome: Result{ID: "child-repair", State: "completed", Text: "verified result"},
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate",
+		Nodes: []DelegationNode{{ID: "repair", Owner: "child", State: "review", ChildID: child.ID, Attempt: 2}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children []map[string]json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || string(children[0]["attempt"]) != "2" {
+		t.Fatalf("planned child list exposed a lease counter instead of logical attempt 2: %+v", children)
+	}
+}
+
+func TestPlannedSubagentListIncludesCurrentSupervisionProjection(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	for _, id := range []string{"rejected-run-1", "rejected-run-2"} {
+		child := Child{
+			ID: id, ParentID: "root", Status: ChildCompleted,
+			Outcome: Result{ID: id, State: "completed", Text: "private rejected delivery"},
+		}
+		if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := DelegationPlan{
+		ParentID: "root", Decision: "delegate", Revision: 5,
+		Nodes: []DelegationNode{{
+			ID: "repair", Owner: "parent", State: "running", Attempt: 3,
+			History: []DelegationAttempt{
+				{Attempt: 1, Owner: "child", State: "rejected", ChildID: "rejected-run-1", Rejected: "inadequate first delivery"},
+				{Attempt: 2, Owner: "child", State: "rejected", ChildID: "rejected-run-2", Rejected: "inadequate second delivery"},
+			},
+		}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "root", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var supervision SupervisionSnapshot
+	for _, block := range response.Content[1:] {
+		if json.Unmarshal([]byte(block.Text), &supervision) == nil && supervision.Plan != nil {
+			break
+		}
+	}
+	if supervision.Plan == nil {
+		t.Fatalf("subagent_list omitted the current supervision projection: %+v", response.Content)
+	}
+	if supervision.Plan.Revision != 5 || supervision.Plan.State != "in_progress" || supervision.Plan.NextAction != "continue_parent_work" {
+		t.Fatalf("current plan projection = %+v", supervision.Plan)
+	}
+	if len(supervision.Assignments) != 3 {
+		t.Fatalf("projected assignments = %+v", supervision.Assignments)
+	}
+	current := supervision.Assignments[len(supervision.Assignments)-1]
+	if current.NodeID != "repair" || current.AssignmentOwner != "parent" || current.State != "running" || current.Attempt != 3 || current.NextAction != "continue_parent_work" {
+		t.Fatalf("current parent attempt projection = %+v", current)
+	}
+	for _, assignment := range supervision.Assignments[:2] {
+		if !assignment.Archived || assignment.State != "rejected" || assignment.CurrentNodeID != "repair" || assignment.CurrentAttempt != 3 || assignment.NextAction != "inspect_history_and_current_attempt" {
+			t.Fatalf("historical rejection projection = %+v", assignment)
+		}
+	}
+	for _, block := range response.Content {
+		if strings.Contains(block.Text, "private rejected delivery") {
+			t.Fatal("subagent_list exposed private rejected delivery content")
+		}
+	}
+	if strings.Contains(string(response.Details), "private rejected delivery") {
+		t.Fatal("legacy child-list details exposed private rejected delivery content")
+	}
+	var children []json.RawMessage
+	if err := json.Unmarshal(response.Details, &children); err != nil || len(children) != 2 {
+		t.Fatalf("legacy child list details changed: %s %v", response.Details, err)
+	}
+}
+
+func TestBoardOnlySubagentListRedactsArchivedPlannedHistory(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	child := Child{
+		ID: "archived-run", ParentID: "nested-parent", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "nested-parent", Name: "old", Prompt: "rejected prompt secret"},
+		LegacyResult: json.RawMessage(`{"text":"rejected result secret"}`),
+		Outcome:      Result{ID: "archived-run", State: "completed", Text: "rejected result secret"},
+		attempt:      1,
+	}
+	if err := store.Put(ctx, "children", child.ID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "nested-parent", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{
+			ID: "old", TaskID: "task", Owner: "child", State: "rejected", ChildID: child.ID,
+			Attempt: 1, Rejected: "rejected result secret", SupersededBy: "current",
+		}},
+		Nodes: []DelegationNode{{ID: "current", TaskID: "task", Owner: "child", State: "accepted", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "nested-parent", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	work.Service = &Service{Guard: &Guard{}}
+	work.Service.Guard.SetDelegationMode("nested-parent", delegationBoardOnly)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "nested-parent", Name: "subagent_list", Arguments: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(response.Details), "rejected prompt secret") || strings.Contains(string(response.Details), "rejected result secret") {
+		t.Fatalf("board-only listing exposed archived delivery content: %s", response.Details)
+	}
+	var children []Child
+	if err := json.Unmarshal(response.Details, &children); err != nil {
+		t.Fatal(err)
+	}
+	if len(children) != 1 || children[0].Request.Prompt != "" || len(children[0].LegacyResult) != 0 || children[0].Outcome.Text != "" {
+		t.Fatalf("board-only listing did not return metadata-only archived delivery: %+v", children)
+	}
+	if children[0].nodeID != "old" || string(children[0].Extra["archived"]) != "true" || string(children[0].Extra["current_node_id"]) != `"current"` {
+		t.Fatalf("board-only listing lost archive metadata: %+v", children[0].Extra)
+	}
+}
+
+func TestSubagentWaitRedactsSupersededChildOutput(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := Child{
+		ID: "old-child", ParentID: "parent", Name: "old assignment", Status: ChildCompleted,
+		Request:      ChildRequest{ParentID: "parent", Name: "old assignment", Prompt: "superseded prompt secret"},
+		LegacyResult: json.RawMessage(`{"text":"superseded output secret"}`),
+		Outcome:      Result{ID: "old-child", State: "completed", Text: "superseded output secret"},
+		attempt:      1,
+	}
+	if err := store.Put(ctx, "children", child.ID, child); err != nil {
+		t.Fatal(err)
+	}
+	plan := DelegationPlan{
+		ParentID: "parent", Decision: "delegate",
+		RejectedHistory: []DelegationNode{{ID: "old", Owner: "child", State: "rejected", ChildID: child.ID, Attempt: 1, SupersededBy: "current"}},
+		Nodes:           []DelegationNode{{ID: "current", Owner: "child", State: "review", Attempt: 1}},
+	}
+	if err := store.Put(ctx, delegationPlanKind, "parent", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	registry := tools.NewRegistry()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close(ctx) }()
+	response, err := registry.Handle(ctx, tools.ToolRequest{RunID: "parent", Name: "subagent_wait", Arguments: json.RawMessage(`{"id":"old-child"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(response.Details), "superseded prompt secret") || strings.Contains(string(response.Details), "superseded output secret") {
+		t.Fatalf("subagent_wait returned superseded output: %s", response.Details)
+	}
+	var waited Child
+	if err := json.Unmarshal(response.Details, &waited); err != nil {
+		t.Fatal(err)
+	}
+	if waited.Outcome.Text != "" || len(waited.LegacyResult) != 0 || waited.nodeID != "old" || string(waited.Extra["archived"]) != "true" || string(waited.Extra["current_node_id"]) != `"current"` {
+		t.Fatalf("subagent_wait did not mark its result as superseded metadata: %+v", waited)
+	}
+}
+
 func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	ctx := context.Background()
 	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
@@ -471,9 +750,124 @@ func TestChildWaitSupportsIDAndAllWithInDoubtPropagation(t *testing.T) {
 	if err := store.CAS(ctx, "children", uncertain.ID, 0, uncertain); err != nil {
 		t.Fatal(err)
 	}
+	if err := work.Wait(ctx, uncertain.ID); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("wait by id for in-doubt child returned %v", err)
+	}
+	registry := tools.NewRegistry()
+	defer func() {
+		if err := registry.Close(ctx); err != nil {
+			t.Errorf("close child tool registry: %v", err)
+		}
+	}()
+	if err := work.registerChildTools(registry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Handle(ctx, tools.ToolRequest{
+		RunID: "parent", Name: "subagent_wait", Arguments: json.RawMessage(`{"id":"child-uncertain"}`),
+	}); !errors.Is(err, agent.ErrOperationInDoubt) {
+		t.Errorf("subagent_wait for in-doubt child returned %v", err)
+	}
 	if err := work.WaitChildren(ctx, "parent"); !errors.Is(err, agent.ErrOperationInDoubt) {
 		t.Fatalf("in-doubt child returned %v", err)
 	}
+}
+
+func TestFinalizePendingChildrenClassifiesChildListReadFailure(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	injected := errors.New("injected child list read failure")
+	work := NewWork(&childrenListFailureRecords{Records: store, err: injected}, 1, 1)
+	service := &Service{Store: &supervisorExecutionStore{}, Records: store, Work: work}
+	response := agent.RunResponse{Snapshot: agent.NewSnapshot("parent", agent.AgentSnapshot{RunID: "parent"})}
+	result, err := service.finalizeRun(ctx, Result{ID: "parent"}, Metadata{}, 0, response, ErrChildrenPending, nil, func() error { return nil })
+	if !errors.Is(err, ErrExecutionInfrastructure) || !errors.Is(err, injected) {
+		t.Fatalf("finalize error = %v, want wrapped infrastructure failure", err)
+	}
+	if result.ExitCode != 1 {
+		t.Fatalf("result after failed child listing = %+v, want failed finalization", result)
+	}
+}
+
+func TestWaitChildrenHonorsExplicitCancellationBeforeChildJobError(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	work.jobs[child.ID] = &childJob{done: done, err: context.Canceled}
+
+	if err := work.WaitChildren(ctx, child.ParentID); err != nil {
+		t.Fatalf("explicitly canceled child blocked aggregate wait while parent context was live: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context was unexpectedly canceled: %v", ctx.Err())
+	}
+}
+
+func TestWaitChildrenPreservesInfrastructureErrorAfterExplicitCancellation(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child-with-infrastructure-error")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	jobErr := fmt.Errorf("%w: injected child persistence failure", ErrExecutionInfrastructure)
+	work.jobs[child.ID] = &childJob{done: done, err: jobErr}
+
+	if err := work.WaitChildren(ctx, child.ParentID); !errors.Is(err, ErrExecutionInfrastructure) {
+		t.Fatalf("explicitly canceled child hid registered job infrastructure error: %v", err)
+	}
+}
+
+func TestWaitChildrenPreservesInfrastructureErrorWrappingCancellation(t *testing.T) {
+	ctx := context.Background()
+	store := openChildStore(t, ctx, filepath.Join(t.TempDir(), "records.db"))
+	closeChildStoreOnCleanup(t, store)
+	child := queuedChild("explicitly-canceled-child-with-wrapped-cancellation")
+	child.Status = ChildCanceled
+	child.ExplicitCancel = true
+	child.Outcome = Result{ID: child.ID, State: "canceled", ExitCode: 130}
+	if err := store.CAS(ctx, "children", child.ID, 0, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	done := make(chan struct{})
+	close(done)
+	jobErr := fmt.Errorf("%w: %w", ErrExecutionInfrastructure, context.Canceled)
+	work.jobs[child.ID] = &childJob{done: done, err: jobErr}
+
+	err := work.WaitChildren(ctx, child.ParentID)
+	if !errors.Is(err, ErrExecutionInfrastructure) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitChildren error = %v, want infrastructure failure wrapping cancellation", err)
+	}
+}
+
+type childrenListFailureRecords struct {
+	Records
+	err error
+}
+
+func (r *childrenListFailureRecords) List(ctx context.Context, bucket string) ([]records.Document, error) {
+	if bucket == "children" {
+		return nil, r.err
+	}
+	return r.Records.List(ctx, bucket)
 }
 
 func openChildStore(t *testing.T, ctx context.Context, path string) *sqlite.Store {

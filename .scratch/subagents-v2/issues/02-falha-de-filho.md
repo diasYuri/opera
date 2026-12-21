@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 Spec: [Supervisão e recuperação de subagentes](../spec.md)
 
-- [ ] Um provider roteirizado faz um filho falhar de forma determinística quando o pai tenta concluir. O pai recebe um novo turno, identifica atribuição e motivo e continua sem aceitar falsa evidência.
-- [ ] A espera e a supervisão mostram o estado terminal apropriado. Erros do supervisor ou persistência continuam erros.
-- [ ] Preservar cancelamento explícito, aprovações pendentes, limite de recuperação transitória e bloqueio por efeito incerto.
+- [x] Um provider roteirizado faz um filho falhar de forma determinística quando o pai tenta concluir. O pai recebe um novo turno, identifica atribuição e motivo e continua sem aceitar falsa evidência.
+- [x] A espera e a supervisão mostram o estado terminal apropriado. Erros do supervisor ou persistência continuam erros.
+- [x] Preservar cancelamento explícito, aprovações pendentes, limite de recuperação transitória e bloqueio por efeito incerto.

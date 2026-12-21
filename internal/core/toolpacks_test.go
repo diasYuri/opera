@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +23,8 @@ import (
 	"github.com/diasYuri/y/pkg/search"
 	"github.com/diasYuri/y/pkg/tools"
 )
+
+const historicalSubagentPlanSchema = `{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`
 
 type fakeSearchProvider struct{ calls int }
 
@@ -232,8 +236,8 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	)
 	oldRuntime, err := Open(ctx, cfg, Options{
 		Profile:           ProfileHeadless,
-		DisabledToolPacks: []string{"session-context"},
-		ToolPacks:         []ToolPack{noteOnlyPack},
+		DisabledToolPacks: []string{"session-context", "work"},
+		ToolPacks:         []ToolPack{noteOnlyPack, preTakeoverWorkPack("legacy-work-no-takeover")},
 		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
 			return fixtureModelProvider{firstProvider}, nil
 		},
@@ -242,6 +246,15 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 		t.Fatal(err)
 	}
 	oldGen := oldRuntime.Extensions.ToolGeneration()
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_takeover"); ok {
+		t.Fatal("pre-context-read composition registered subagent_takeover")
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-context-read composition registered subagent_retry")
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_close"); ok {
+		t.Fatal("pre-context-read composition registered subagent_close")
+	}
 
 	firstResult, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
 	if err != nil {
@@ -303,13 +316,19 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if len(reqs) == 0 {
 		t.Fatal("expected at least one provider request on resume")
 	}
-	hasNote, hasRead := false, false
+	hasNote, hasRead, hasTakeover, hasPlan, hasReview := false, false, false, false, false
 	for _, tool := range reqs[0].Context.Tools {
 		switch tool.Name {
 		case execution.SessionContextNote:
 			hasNote = true
 		case execution.SessionContextReadToolName:
 			hasRead = true
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_plan":
+			hasPlan = true
+		case "subagent_review":
+			hasReview = true
 		}
 	}
 	if hasRead {
@@ -318,7 +337,493 @@ func TestPreContextReadCheckpointResumesPendingApprovalWithoutToolDrift(t *testi
 	if !hasNote {
 		t.Fatalf("resumed pre-context-read checkpoint must preserve %s", execution.SessionContextNote)
 	}
+	if hasTakeover || !hasPlan || !hasReview {
+		t.Fatalf("resumed pre-context-read checkpoint tools takeover=%v plan=%v review=%v", hasTakeover, hasPlan, hasReview)
+	}
+	assertHistoricalSubagentPlanSchema(t, reqs)
 	_ = ai.RoleAssistant
+}
+
+func TestPreTakeoverCheckpointResumesWithoutTakeoverTool(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"takeover.txt","content":"legacy ok"}`))
+	runtime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preTakeoverWorkPack("legacy-work-no-takeover")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_takeover"); ok {
+		t.Fatal("pre-takeover composition registered subagent_takeover")
+	}
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-takeover composition registered subagent_retry")
+	}
+	if _, _, ok := runtime.Extensions.Registry.Get("subagent_close"); ok {
+		t.Fatal("pre-takeover composition registered subagent_close")
+	}
+	oldGeneration := runtime.Extensions.ToolGeneration()
+	first, err := runtime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := runtime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumed, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ResumeID: first.ID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return fixtureModelProvider{resumeProvider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := resumed.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if resumed.Extensions.PreTakeoverGeneration() != oldGeneration {
+		t.Fatalf("pre-takeover generation = %q", resumed.Extensions.PreTakeoverGeneration())
+	}
+	result, err := resumed.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("resume result=%+v err=%v", result, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "takeover.txt"))
+	if err != nil || string(data) != "legacy ok" {
+		t.Fatalf("approved write_file did not execute after pre-takeover resume: %q %v", data, err)
+	}
+	requests := resumeProvider.Requests()
+	if len(requests) == 0 {
+		t.Fatal("resume provider received no request")
+	}
+	hasTakeover, hasPlan, hasReview := false, false, false
+	for _, tool := range requests[0].Context.Tools {
+		switch tool.Name {
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_plan":
+			hasPlan = true
+		case "subagent_review":
+			hasReview = true
+		}
+	}
+	hasRetry := false
+	for _, tool := range requests[0].Context.Tools {
+		if tool.Name == "subagent_retry" {
+			hasRetry = true
+		}
+	}
+	if hasTakeover || hasRetry || !hasPlan || !hasReview {
+		t.Fatalf("resumed pre-takeover checkpoint tools takeover=%v retry=%v plan=%v review=%v", hasTakeover, hasRetry, hasPlan, hasReview)
+	}
+	assertHistoricalSubagentPlanSchema(t, requests)
+}
+
+func TestPreRetryCheckpointResumesWithTakeoverToolAndPendingApproval(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"retry-generation.txt","content":"legacy ok"}`))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preRetryWorkPack("legacy-work-no-retry")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_takeover"); !ok {
+		t.Fatal("pre-retry composition omitted subagent_takeover")
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_retry"); ok {
+		t.Fatal("pre-retry composition registered subagent_retry")
+	}
+	oldGeneration := oldRuntime.Extensions.ToolGeneration()
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write note"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumed, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ResumeID: first.ID, ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return fixtureModelProvider{resumeProvider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := resumed.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	result, err := resumed.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("pre-retry pending approval resume result=%+v err=%v", result, err)
+	}
+	if resumed.Extensions.PreRetryGeneration() != oldGeneration {
+		t.Fatalf("pre-retry generation = %q, want %q", resumed.Extensions.PreRetryGeneration(), oldGeneration)
+	}
+	writePath := filepath.Join(cfg.Paths.Workspace, "retry-generation.txt")
+	if contents, readErr := os.ReadFile(writePath); readErr != nil || string(contents) != "legacy ok" {
+		t.Fatalf("approved pre-retry write contents=%q err=%v", contents, readErr)
+	}
+	snapshot, err := resumed.Service.Store.Load(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range snapshot.Agent.Transcript {
+		if message.ToolResult != nil && strings.Contains(fmt.Sprint(message.ToolResult.Content), "runtime view changed while tool approval was pending") {
+			t.Fatalf("approved pre-retry write was rejected by a changed runtime view: %#v", message.ToolResult.Content)
+		}
+	}
+	requests := resumeProvider.Requests()
+	if len(requests) == 0 {
+		t.Fatal("resumed provider received no request")
+	}
+	hasTakeover, hasRetry, hasClose := false, false, false
+	for _, tool := range requests[0].Context.Tools {
+		switch tool.Name {
+		case "subagent_takeover":
+			hasTakeover = true
+		case "subagent_retry":
+			hasRetry = true
+		case "subagent_close":
+			hasClose = true
+		}
+	}
+	if !hasTakeover || hasRetry || hasClose {
+		t.Fatalf("resumed pre-retry checkpoint tools takeover=%v retry=%v close=%v", hasTakeover, hasRetry, hasClose)
+	}
+	assertHistoricalSubagentPlanSchema(t, requests)
+}
+
+func TestPreCloseCheckpointResumesApprovedWriteAndDelegationTools(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"pre-close-approved.txt","content":"approved"}`))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-pre-close", "subagent_close")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oldRuntime.Close(context.Background()) })
+	oldGeneration := oldRuntime.Extensions.ToolGeneration()
+	for _, name := range []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"} {
+		if _, _, ok := oldRuntime.Extensions.Registry.Get(name); !ok {
+			t.Fatalf("pre-close composition omitted %s", name)
+		}
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_close"); ok {
+		t.Fatal("pre-close composition registered subagent_close")
+	}
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write approved pre-close file"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial pre-close execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumedRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: first.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resumedRuntime.Close(context.Background()) })
+	if got := resumedRuntime.Extensions.PreCloseGeneration(); got != oldGeneration {
+		t.Fatalf("pre-close generation=%q, prior composition=%q", got, oldGeneration)
+	}
+	result, err := resumedRuntime.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("approved pre-close resume result=%+v err=%v", result, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "pre-close-approved.txt"))
+	if err != nil || string(data) != "approved" {
+		t.Fatalf("approved write_file did not execute after pre-close resume: %q %v", data, err)
+	}
+	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"}, []string{"subagent_close"})
+	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
+}
+
+func TestPreOptionalPlanWithCloseCheckpointResumesApprovedWrite(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t, agenttest.ToolTurn("write_file", `{"path":"pre-optional-close.txt","content":"approved"}`))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-pre-optional-close")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := oldRuntime.Extensions.Registry.Get("subagent_close"); !ok {
+		t.Fatal("pre-optional composition omitted subagent_close")
+	}
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write approved pre-optional file"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial pre-optional execution state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	assertHistoricalSubagentPlanSchema(t, firstProvider.Requests())
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed cleanly"))
+	resumedRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: first.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resumedRuntime.Close(context.Background()) })
+	result, err := resumedRuntime.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || result.State != "completed" || result.Text != "resumed cleanly" {
+		t.Fatalf("pre-optional close resume result=%+v err=%v", result, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "pre-optional-close.txt"))
+	if err != nil || string(data) != "approved" {
+		t.Fatalf("approved write_file did not execute after pre-optional close resume: %q %v", data, err)
+	}
+	assertScriptProviderTools(t, resumeProvider.Requests(), []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"}, nil)
+	assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
+}
+
+func TestHistoricalDelegationCheckpointsResumeWithMatchingTools(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		excluded   []string
+		generation string
+		present    []string
+		absent     []string
+	}{
+		{name: "pre-close", excluded: []string{"subagent_close"}, generation: "close", present: []string{"subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry"}, absent: []string{"subagent_close"}},
+		{name: "pre-retry", excluded: []string{"subagent_retry", "subagent_close"}, generation: "retry", present: []string{"subagent_plan", "subagent_review", "subagent_takeover"}, absent: []string{"subagent_retry", "subagent_close"}},
+		{name: "pre-takeover", excluded: []string{"subagent_takeover", "subagent_retry", "subagent_close"}, generation: "takeover", present: []string{"subagent_plan", "subagent_review"}, absent: []string{"subagent_takeover", "subagent_retry", "subagent_close"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := compositionConfig(t)
+			oldProvider := &blockingCheckpointProvider{FakeProvider: providertest.NewFakeProvider(), entered: make(chan struct{}, 1)}
+			oldRuntime, err := Open(ctx, cfg, Options{
+				Profile:           ProfileHeadless,
+				DisabledToolPacks: []string{"work"},
+				ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-"+test.name, test.excluded...)},
+				ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+					return oldProvider, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldRun := oldRuntime.Service.Start(ctx, execution.Request{Prompt: "start historical checkpoint"})
+			<-oldProvider.entered
+			oldRun.Cancel()
+			var interrupted execution.Result
+			for update := range oldRun.Updates {
+				if update.Result != nil {
+					interrupted = *update.Result
+				}
+			}
+			if interrupted.ExitCode != 130 || interrupted.Checkpoint == 0 {
+				t.Fatalf("historical run did not persist an interrupted checkpoint: %+v", interrupted)
+			}
+			if err := oldRuntime.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("resumed historical checkpoint"))
+			resumedRuntime, err := Open(ctx, cfg, Options{
+				Profile:  ProfileHeadless,
+				ResumeID: interrupted.ID,
+				ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+					return fixtureModelProvider{resumeProvider}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = resumedRuntime.Close(context.Background()) })
+			var historicalGeneration string
+			switch test.generation {
+			case "close":
+				historicalGeneration = resumedRuntime.Extensions.PreCloseGeneration()
+			case "retry":
+				historicalGeneration = resumedRuntime.Extensions.PreRetryGeneration()
+			case "takeover":
+				historicalGeneration = resumedRuntime.Extensions.PreTakeoverGeneration()
+			}
+			metadata, err := resumedRuntime.Service.Metadata(ctx, interrupted.ID)
+			if err != nil || historicalGeneration != metadata.ToolGeneration {
+				t.Fatalf("%s generation=%q checkpoint=%q err=%v", test.name, historicalGeneration, metadata.ToolGeneration, err)
+			}
+			result, err := resumedRuntime.Service.Execute(ctx, execution.Request{ID: interrupted.ID}, nil)
+			if err != nil || result.State != "completed" || result.Text != "resumed historical checkpoint" {
+				t.Fatalf("%s resume result=%+v err=%v", test.name, result, err)
+			}
+			assertScriptProviderTools(t, resumeProvider.Requests(), test.present, test.absent)
+			assertHistoricalSubagentPlanSchema(t, resumeProvider.Requests())
+		})
+	}
+}
+
+type blockingCheckpointProvider struct {
+	*providertest.FakeProvider
+	entered chan struct{}
+}
+
+func (p *blockingCheckpointProvider) ID() string { return "openai" }
+
+func (p *blockingCheckpointProvider) Stream(ctx context.Context, _ providers.StreamRequest) (providers.EventStream, error) {
+	p.entered <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestHistoricalDelegationCheckpointRejectsUnrelatedToolMismatch(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	oldProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("saved without task_list"))
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{compatibilityWorkPack("legacy-work-missing-task-list", "task_list")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{oldProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "save unrelated mismatch checkpoint"}, nil)
+	if err != nil || first.State != "completed" {
+		t.Fatalf("initial unrelated-mismatch run=%+v err=%v", first, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newRuntime, err := Open(ctx, cfg, Options{Profile: ProfileHeadless, ResumeID: first.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = newRuntime.Close(context.Background()) })
+	if _, err := newRuntime.Service.Execute(ctx, execution.Request{ID: first.ID}, nil); err == nil || !strings.Contains(err.Error(), "tool generation differs from checkpoint") {
+		t.Fatalf("unrelated tool mismatch was accepted: %v", err)
+	}
+}
+
+func preTakeoverWorkPack(id string) ToolPack {
+	return compatibilityWorkPack(id, "subagent_takeover", "subagent_retry", "subagent_close")
+}
+
+func compatibilityWorkPack(id string, excluded ...string) ToolPack {
+	omitted := make(map[string]bool, len(excluded))
+	for _, name := range excluded {
+		omitted[name] = true
+	}
+	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
+		legacy := tools.NewRegistry()
+		defer func() { _ = legacy.Close(ctx) }()
+		if err := pack.Work.Register(legacy); err != nil {
+			return err
+		}
+		for _, descriptor := range legacy.List() {
+			if omitted[descriptor.Name] {
+				continue
+			}
+			if descriptor.Name == "subagent_plan" {
+				descriptor.InputSchema = json.RawMessage(historicalSubagentPlanSchema)
+			}
+			_, handler, ok := legacy.Get(descriptor.Name)
+			if !ok {
+				return errors.New("legacy work handler disappeared during composition")
+			}
+			if err := registry.Add(descriptor, handler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+}
+
+func preRetryWorkPack(id string) ToolPack {
+	return compatibilityWorkPack(id, "subagent_retry", "subagent_close")
+}
+
+func assertScriptProviderTools(t *testing.T, requests []providers.StreamRequest, present, absent []string) {
+	t.Helper()
+	if len(requests) == 0 {
+		t.Fatal("expected at least one provider request on resume")
+	}
+	seen := make(map[string]bool, len(requests[0].Context.Tools))
+	for _, tool := range requests[0].Context.Tools {
+		seen[tool.Name] = true
+	}
+	for _, name := range present {
+		if !seen[name] {
+			t.Errorf("resumed provider request omitted %s", name)
+		}
+	}
+	for _, name := range absent {
+		if seen[name] {
+			t.Errorf("resumed provider request unexpectedly included %s", name)
+		}
+	}
+}
+
+func assertHistoricalSubagentPlanSchema(t *testing.T, requests []providers.StreamRequest) {
+	t.Helper()
+	if len(requests) == 0 {
+		t.Fatal("expected at least one provider request on resume")
+	}
+	for _, tool := range requests[0].Context.Tools {
+		if tool.Name == "subagent_plan" {
+			if string(tool.InputSchema) != historicalSubagentPlanSchema {
+				t.Fatalf("resumed subagent_plan schema = %s, want historical schema without optional", tool.InputSchema)
+			}
+			return
+		}
+	}
+	t.Fatal("resumed provider request omitted subagent_plan")
 }
 
 func registerToolPacks(ctx context.Context, registry *tools.Registry, inputs ToolPackContext, custom []ToolPack, disabled []string) error {

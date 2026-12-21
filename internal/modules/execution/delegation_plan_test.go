@@ -2,6 +2,7 @@ package execution
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +90,35 @@ func TestValidateDelegationPlanRejectsContextReadGrant(t *testing.T) {
 	}
 	if err := ValidateDelegationPlan(plan, "/workspace"); err == nil {
 		t.Fatal("expected ValidateDelegationPlan to reject non-nil ContextReadGrant")
+	}
+}
+
+func TestValidateDelegationPlanBoundsAggregateScopeText(t *testing.T) {
+	plan := DelegationPlan{
+		Decision: "delegate",
+		Reason:   "keep all declared paths visible in the child brief",
+		Nodes: []DelegationNode{{
+			ID:          "many-scopes",
+			Objective:   "Inspect scoped paths",
+			Deliverable: "Report the findings",
+			Owner:       "child",
+			ReadScope: []string{
+				"read-a-" + strings.Repeat("r", 500),
+				"read-b-" + strings.Repeat("s", 500),
+				"read-c-" + strings.Repeat("t", 500),
+				"read-d-" + strings.Repeat("u", 500),
+				"read-e-" + strings.Repeat("v", 500),
+			},
+			WriteScope: []string{
+				"write-a-" + strings.Repeat("w", 500),
+				"write-b-" + strings.Repeat("x", 500),
+				"write-c-" + strings.Repeat("y", 500),
+				"write-d-" + strings.Repeat("z", 500),
+				"write-e-" + strings.Repeat("q", 500),
+			},
+		}},
+	}
+	if err := ValidateDelegationPlan(plan, "/workspace"); err == nil {
+		t.Fatal("scope text larger than the complete brief scope budget was accepted")
 	}
 }

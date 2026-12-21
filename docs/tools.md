@@ -52,6 +52,67 @@ requires a reason. Submit a revised graph with one fresh ID per rejected node,
 the same `task_id` and updated dependencies. Keep other committed nodes intact.
 The parent can take over by setting `owner` to `parent`. Prior results remain
 available for inspection in the session. Use `subagent_list` to inspect the current attempt before reviewing a recovered run.
+For planned delegations, `subagent_list` adds the current `SupervisionSnapshot`
+as a JSON content block. In the ordinary case, its first content block and
+`Details` remain the legacy child array. While a no-progress diagnostic is
+active, that first block and `Details` remain the legacy object containing
+`children` and `no_progress`. The supervision projection includes parent-owned
+current attempts as well as archived child attempts; only non-archived
+assignments are active for review or synthesis. The tool descriptor and legacy
+response shapes remain unchanged.
+
+The parent can abandon an unaccepted assignment only when its plan node was
+declared with `optional: true` (`optional` defaults to `false`). Use
+`subagent_close` with its current `node_id`, plan `revision`, `attempt` and a
+non-empty `reason`. The decision records the parent and reason, is idempotent for that
+revision and attempt, and appears as `abandoned` in supervision. It neither
+accepts the assignment nor cancels a child run. Active children must settle and
+pending or uncertain effects must be reconciled before the assignment closes.
+Dependents remain blocked when they require an abandoned prerequisite; revise
+the graph or close those dependent assignments explicitly.
+
+Supervision detects two equivalent delegation-tool errors in a row and three
+equivalent plan or idempotent review attempts without advancement. It records a
+hashed signature and hashed mark of observable progress, and exposes the count,
+threshold and preferred recovery action through `subagent_list`,
+`sessions supervision` and `/agents`. When a diagnostic is active,
+`subagent_list` returns structured details with `children` and `no_progress`;
+the diagnostic contains `kind`, `count`, `threshold`, `next_action` and
+`available_actions`. Its text also names the threshold and preferred action.
+Read-only inspections such as `subagent_list` do not advance the progress mark.
+Equivalent scope paths such as `internal`, `./internal` and `internal/` share a
+normalized plan signature. Replaying an archived rejection counts as an
+idempotent review of that attempt, and stale-review errors are tracked per node.
+After two invalid deliveries for one assignment, the assignment projection
+prefers `subagent_takeover` only while that assignment is child-owned and
+blocked or rejected, any recorded child exists and has settled, and it has no
+pending durable operation or in-doubt effect. A parent-owned rejection must be
+replanned with a fresh assignment ID because takeover accepts only child-owned
+assignments. Completion guidance uses the same ownership, settlement and effect
+checks before recommending takeover. A running child remains available to
+monitor, a missing child record remains available to inspect or replan, and
+pending effects keep their reconciliation action. Replanning while a child is
+queued, running or waiting for approval does not trigger the equivalent-plan
+threshold. Verified completed parent work or an observable assignment/checkpoint
+change resets the equivalent-plan count; failed parent operations do not. Stale
+diagnostics are suppressed as soon as their progress mark no longer matches
+current state. A parent can continue useful sibling and unrelated work while
+acting on the diagnostic.
+
+`sessions delegation-events <run-id>` returns the local lifecycle trail without
+starting a provider or child run. Events correlate the plan ID and revision,
+assignment ID, logical attempt and run ID, and expose only a type and allowlisted
+code with sequence metadata. `sessions export <run-id>` includes the same event
+projection. The trail records plan decisions, admission, delivery, review,
+waits, blocks, retries, transfers, close, recovery and no-progress observations;
+it excludes objectives, prompts, child messages, review text, credentials and
+process ownership data. Older plans derive events from their persisted attempts
+and decisions. Events live in a bounded per-parent record separate from the
+mutable plan, so concurrent appenders do not rewrite or contend with the plan.
+Malformed rows are skipped with a structural diagnostic that contains no raw
+field values. Inspection and export use existing SQLite files read-only and do
+not backfill a missing session index. Delegation event inspection accepts
+`--event-type`, `--operation-id`, `--after` and `--limit`; `--tool` is rejected.
 
 For independent read-only worktree reviews set `read_scope` to `["."]` and
 omit `write_scope`. A directory prefix such as `internal` or `internal/**`

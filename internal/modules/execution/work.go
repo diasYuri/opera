@@ -11,7 +11,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/diasYuri/opera/internal/modules/records"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/ai"
@@ -20,6 +22,17 @@ import (
 )
 
 var ErrChildrenPending = errors.New("child executions require explicit approval or recovery")
+
+var ErrExecutionInfrastructure = errors.New("execution infrastructure failure")
+
+const childInfrastructureErrorState = "infrastructure_error"
+
+func executionInfrastructureError(operation string, err error) error {
+	if err == nil || errors.Is(err, ErrExecutionInfrastructure) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrExecutionInfrastructure, operation, err)
+}
 
 type childJob struct {
 	reacquire func(context.Context) error
@@ -36,6 +49,7 @@ type Work struct {
 
 	MaxConcurrent, MaxDepth int
 	mu                      sync.Mutex
+	eventMu                 sync.Mutex
 	taskMu                  sync.Mutex
 	effectMu                sync.Mutex
 	activeEffects           []*effectWaiter
@@ -57,7 +71,7 @@ func (w *Work) Tasks(ctx context.Context, id string) (taskmanager.Snapshot, erro
 		return taskmanager.New().Snapshot(), nil
 	}
 	if err != nil {
-		return taskmanager.Snapshot{}, err
+		return taskmanager.Snapshot{}, delegationPersistenceError("load parent tasks", err)
 	}
 	var snap taskmanager.Snapshot
 	err = json.Unmarshal(doc.Data, &snap)
@@ -73,13 +87,13 @@ func (w *Work) CopyTasks(ctx context.Context, from, to string) error {
 func (w *Work) Children(ctx context.Context, parent string) ([]Child, error) {
 	docs, err := w.Store.List(ctx, "children")
 	if err != nil {
-		return nil, err
+		return nil, delegationPersistenceError("list child assignments", err)
 	}
 	out := []Child{}
 	for _, doc := range docs {
 		var child Child
 		if err := json.Unmarshal(doc.Data, &child); err != nil {
-			return nil, err
+			return nil, delegationPersistenceError("decode child assignment", err)
 		}
 		if parent == "" || child.ParentID == parent {
 			out = append(out, child)
@@ -97,10 +111,10 @@ func (w *Work) child(ctx context.Context, id string) (Child, error) {
 	var child Child
 	doc, err := w.Store.Get(ctx, "children", id)
 	if err != nil {
-		return child, err
+		return child, delegationPersistenceError("load child assignment", err)
 	}
 	err = json.Unmarshal(doc.Data, &child)
-	return child, err
+	return child, delegationPersistenceError("decode child assignment", err)
 }
 func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (Child, error) {
 	return w.SpawnIdempotent(ctx, parent, name, prompt, taskID, "")
@@ -110,6 +124,14 @@ func (w *Work) Spawn(ctx context.Context, parent, name, prompt, taskID string) (
 // parent/key and payload returns the original child; reusing the key for a
 // different payload is an error.
 func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID, idempotencyKey string) (Child, error) {
+	return w.spawnIdempotent(ctx, parent, name, prompt, prompt, taskID, idempotencyKey)
+}
+
+func (w *Work) spawnIdempotent(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string) (Child, error) {
+	return w.spawnIdempotentWithDeliveryContract(ctx, parent, name, prompt, skillPrompt, taskID, idempotencyKey, 0)
+}
+
+func (w *Work) spawnIdempotentWithDeliveryContract(ctx context.Context, parent, name, prompt, skillPrompt, taskID, idempotencyKey string, deliveryContractVersion uint8) (Child, error) {
 	if prompt == "" {
 		return Child{}, errors.New("child prompt is required")
 	}
@@ -164,7 +186,7 @@ func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID
 			return Child{}, errors.New("parent child limit exceeded (64)")
 		}
 	}
-	child, _, err := w.admitChild(ctx, parent, name, prompt, taskID, depth, idempotencyKey)
+	child, _, err := w.admitChildWithSkillPrompt(ctx, parent, name, prompt, skillPrompt, taskID, depth, idempotencyKey)
 	if err != nil {
 		return Child{}, err
 	}
@@ -184,12 +206,46 @@ func (w *Work) SpawnIdempotent(ctx context.Context, parent, name, prompt, taskID
 	} else if metadataErr != nil {
 		return child, metadataErr
 	}
+	if deliveryContractVersion > child.DeliveryContractVersion && child.Status == ChildQueued {
+		child, err = w.markChildDeliveryContract(ctx, child.ID, deliveryContractVersion)
+		if err != nil {
+			return child, err
+		}
+	}
 	if child.Status == ChildQueued {
 		if err := w.launch(ctx, child, false); err != nil && !errors.Is(err, ErrChildOwned) {
 			return child, err
 		}
 	}
 	return w.child(ctx, child.ID)
+}
+
+func (w *Work) markChildDeliveryContract(ctx context.Context, id string, version uint8) (Child, error) {
+	store, ok := w.Store.(versionedRecords)
+	if !ok {
+		return Child{}, errors.New("child delivery contract requires a versioned record store")
+	}
+	for range 8 {
+		doc, err := w.Store.Get(ctx, "children", id)
+		if err != nil {
+			return Child{}, err
+		}
+		var child Child
+		if err := json.Unmarshal(doc.Data, &child); err != nil {
+			return Child{}, err
+		}
+		if child.Status != ChildQueued || child.DeliveryContractVersion >= version {
+			return child, nil
+		}
+		child.DeliveryContractVersion = version
+		if err := store.CAS(ctx, "children", id, doc.Version, storedChild{Child: child}); errors.Is(err, records.ErrConflict) {
+			continue
+		} else if err != nil {
+			return Child{}, err
+		}
+		return child, nil
+	}
+	return Child{}, records.ErrConflict
 }
 func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 	w.mu.Lock()
@@ -328,6 +384,7 @@ func (w *Work) launch(parent context.Context, child Child, resume bool) error {
 			req.Prompt = child.Request.Prompt
 			req.SessionID = ""
 		}
+		req.skillPrompt = child.skillPrompt
 		_, err := w.Service.Execute(ctx, req, nil)
 		job.err = err
 	}()
@@ -348,23 +405,34 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 					delete(w.jobs, id)
 				}
 				w.mu.Unlock()
+				if errors.Is(job.err, ErrExecutionInfrastructure) {
+					return job.err
+				}
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
 		child, err := w.child(ctx, id)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return childSupervisionError("load child while waiting", err)
+		}
+		if err := settledChildError(child); err != nil {
 			return err
 		}
 		switch child.Status {
 		case ChildCompleted, ChildFailed, ChildCanceled, ChildWaitingApproval:
-			if job != nil {
+			// A failed child is a settled supervision result. Its execution error
+			// is available on the child record; it must not fail the parent run.
+			if job != nil && child.Status != ChildFailed {
 				return job.err
 			}
 			return nil
 		case ChildInterrupted, ChildQueued, ChildRunning:
 			if err := w.Recover(ctx, child.ParentID); err != nil {
-				return err
+				return childSupervisionError("recover child while waiting", err)
 			}
 			w.mu.Lock()
 			next := w.jobs[id]
@@ -372,10 +440,13 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 			if next == nil {
 				current, err := w.child(ctx, id)
 				if err != nil {
-					return err
+					if errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					return childSupervisionError("reload child after recovery", err)
 				}
 				if current.Status == ChildCompleted || current.Status == ChildFailed || current.Status == ChildCanceled || current.Status == ChildWaitingApproval {
-					return nil
+					return settledChildError(current)
 				}
 				return ErrChildOwned
 			}
@@ -384,6 +455,44 @@ func (w *Work) Wait(ctx context.Context, id string) error {
 		}
 	}
 }
+
+func (w *Work) waitChildWithEvents(ctx context.Context, parent, childID string) error {
+	child, err := w.child(ctx, childID)
+	if err != nil {
+		return err
+	}
+	if child.ParentID != parent {
+		return errors.New("child does not belong to parent")
+	}
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", childID, "wait_started", "child_wait", child.attempt, 0, 0)
+	err = w.Wait(ctx, childID)
+	code := "pending"
+	if current, currentErr := w.child(ctx, childID); currentErr == nil {
+		code = safeChildWaitCode(current.Status)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		code = "wait_canceled"
+	}
+	resolutionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	w.recordDelegationLifecycleBestEffort(resolutionCtx, parent, "", childID, "wait_resolved", code, child.attempt, 0, 0)
+	return err
+}
+
+func settledChildError(child Child) error {
+	if child.Outcome.ExitCode == 4 || child.Outcome.State == "in_doubt" {
+		return agent.ErrOperationInDoubt
+	}
+	if child.Outcome.State == childInfrastructureErrorState {
+		reason := child.Error
+		if reason == "" {
+			reason = "the child result could not be committed"
+		}
+		return executionInfrastructureError("child finalization failed", errors.New(reason))
+	}
+	return nil
+}
+
 func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	w.mu.Lock()
 	job := w.jobs[parent]
@@ -393,23 +502,23 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	w.mu.Unlock()
 	children, err := w.Children(ctx, parent)
 	if err != nil {
-		return err
+		return childSupervisionError("list children while waiting", err)
 	}
 	for _, child := range children {
-		waitErr := w.Wait(ctx, child.ID)
+		waitErr := w.waitChildWithEvents(ctx, parent, child.ID)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		current, err := w.child(ctx, child.ID)
 		if err != nil {
-			return err
+			return childSupervisionError("reload child while waiting", err)
 		}
 		if current.Status == ChildRunning && errors.Is(waitErr, ErrChildOwned) {
 			return ErrChildrenPending
 		}
 		pending, err := w.pendingChildOperation(ctx, child.ID)
 		if err != nil {
-			return err
+			return childSupervisionError("inspect pending child operations", err)
 		}
 		if pending {
 			return w.pendingChildRecoveryResult(ctx, current)
@@ -417,7 +526,13 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 		if current.Outcome.ExitCode == 4 {
 			return agent.ErrOperationInDoubt
 		}
-		if current.Status == ChildCanceled && current.ExplicitCancel {
+		if current.Status == ChildCanceled && current.ExplicitCancel && !errors.Is(waitErr, ErrExecutionInfrastructure) && (waitErr == nil || errors.Is(waitErr, context.Canceled)) {
+			continue
+		}
+		if waitErr != nil {
+			return waitErr
+		}
+		if current.Status == ChildFailed {
 			continue
 		}
 		if current.Status != ChildCompleted {
@@ -429,26 +544,71 @@ func (w *Work) WaitChildren(ctx context.Context, parent string) error {
 	}
 	return ctx.Err()
 }
+
+func scheduledDelegationRecoveryError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrChildrenPending) || errors.Is(err, ErrChildOwned) {
+		return err
+	}
+	if errors.Is(err, ErrDelegationPlanConflict) {
+		return fmt.Errorf("delegation plan changed concurrently during recovery; retry resume to inspect the current plan: %w", err)
+	}
+	if errors.Is(err, errDelegationPersistence) {
+		return fmt.Errorf("%w: reconcile planned children before recovery: %w; recovery stopped, resolve the persistence error and retry resume", ErrExecutionInfrastructure, err)
+	}
+	return fmt.Errorf("reconcile planned children before recovery: %w", err)
+}
+
 func (w *Work) Recover(ctx context.Context, parent string) error {
-	children, err := w.Children(ctx, parent)
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", parent, "recovery_started", "resume_requested", 0, 0, 0)
+	err := w.recoverDelegationTree(ctx, parent)
+	code := "recovered"
 	if err != nil {
+		code = "recovery_blocked"
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			code = "recovery_canceled"
+		} else if errors.Is(err, agent.ErrOperationInDoubt) {
+			code = "uncertain_effect"
+		}
+	}
+	w.recordDelegationLifecycleBestEffort(ctx, parent, "", parent, "recovery_resolved", code, 0, 0, 0)
+	return err
+}
+
+func (w *Work) recoverDelegationTree(ctx context.Context, parent string) error {
+	children, superseded, err := w.recoveryTree(ctx, parent)
+	if err != nil {
+		return recoveryPersistenceError("inspect child tree before recovery", err)
+	}
+	if err := w.recoverTreeBlockers(ctx, children, superseded); err != nil {
+		return err
+	}
+	if w.Service != nil && w.delegationModeForRun(parent).planned() {
+		if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
+			if plan.Decision == "delegate" {
+				if _, err := w.ScheduleDelegationPlan(ctx, parent); err != nil {
+					return scheduledDelegationRecoveryError(err)
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("load delegation plan before recovery: %w", err)
+		}
+	}
+	children, superseded, err = w.recoveryTree(ctx, parent)
+	if err != nil {
+		return recoveryPersistenceError("reload child tree during recovery", err)
+	}
+	if err := w.recoverTreeBlockers(ctx, children, superseded); err != nil {
 		return err
 	}
 	for _, child := range children {
-		if child.Depth > w.MaxDepth {
-			return errors.New("persisted child exceeds current depth limit")
+		if child.ParentID != parent {
+			continue
 		}
-		if child.Status != ChildRunning {
-			pending, err := w.pendingChildOperation(ctx, child.ID)
-			if err != nil {
-				return fmt.Errorf("inspect child operation before recovery: %w", err)
-			}
-			if pending {
-				return w.pendingChildRecoveryResult(ctx, child)
-			}
+		if err := w.recoverTreeBlockers(ctx, []Child{child}, superseded); err != nil {
+			return err
 		}
-		if child.Outcome.ExitCode == 4 {
-			return agent.ErrOperationInDoubt
+		if _, archived := superseded[child.ID]; archived {
+			continue
 		}
 		if child.ExplicitCancel || child.Status == ChildCompleted || child.Status == ChildWaitingApproval || child.Status == ChildFailed || child.Status == ChildCanceled {
 			continue
@@ -564,7 +724,7 @@ func (w *Work) AgentOption() agent.Option {
 		},
 			BeforeComplete: func(ctx context.Context, _ agent.RunResult) (agent.CompletionDecision, error) {
 				id := a.Snapshot().RunID
-				if mode := w.delegationModeForRun(id); mode == delegationPlanned {
+				if mode := w.delegationModeForRun(id); mode.planned() {
 					decision, err := w.beforeDelegationComplete(ctx, a, id)
 					if err != nil || decision == agent.CompletionContinue {
 						return decision, err
@@ -704,13 +864,10 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return agent.CompletionAllow, err
 	}
-	rejected := make(map[string]bool, len(plan.RejectedHistory))
-	for _, node := range plan.RejectedHistory {
-		rejected[node.ChildID] = true
-	}
+	excluded := excludedDelegationChildIDs(plan)
 	items := []evidence{}
 	for _, child := range children {
-		if rejected[child.ID] {
+		if excluded[child.ID] {
 			continue
 		}
 		text := child.Outcome.Text
@@ -740,4 +897,28 @@ func (w *Work) completeEvidence(ctx context.Context, a *agent.Agent, id string) 
 		summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "child_evidence"},
 	))
 	return agent.CompletionContinue, nil
+}
+
+func excludedDelegationChildIDs(plan DelegationPlan) map[string]bool {
+	ids := map[string]bool{}
+	add := func(id string) {
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	for _, node := range plan.RejectedHistory {
+		add(node.ChildID)
+		for _, attempt := range node.History {
+			add(attempt.ChildID)
+		}
+	}
+	for _, node := range plan.Nodes {
+		if node.State == "abandoned" {
+			add(node.ChildID)
+		}
+		for _, attempt := range node.History {
+			add(attempt.ChildID)
+		}
+	}
+	return ids
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	operasqlite "github.com/diasYuri/opera/internal/adapters/persistence/sqlite"
 	"github.com/diasYuri/opera/internal/core"
 	config "github.com/diasYuri/opera/internal/modules/configuration"
 	execmod "github.com/diasYuri/opera/internal/modules/execution"
@@ -108,6 +109,63 @@ func TestLegacyDelegationFixtureRejectsChangedToolGeneration(t *testing.T) {
 	_, err = runtime.Service.Execute(context.Background(), execmod.Request{ID: legacyDelegationRunID}, nil)
 	if err == nil || !strings.Contains(err.Error(), "tool generation differs from checkpoint") {
 		t.Fatalf("legacy resume with a changed tool generation = %v", err)
+	}
+}
+
+func TestLegacyParentCanCompleteWhenChildFailed(t *testing.T) {
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "home"))
+	cfg := configuration(t)
+	runtime := seedLegacyDelegationFixture(t, cfg)
+	children, err := runtime.Service.Work.Children(context.Background(), legacyDelegationRunID)
+	if err != nil || len(children) != 1 {
+		closeRuntime(t, runtime)
+		t.Fatalf("legacy child fixture = %#v, %v", children, err)
+	}
+	child := children[0]
+	child.Status = execmod.ChildFailed
+	child.Error = "legacy child provider failure"
+	child.Outcome.State = "failed"
+	child.Outcome.ExitCode = 1
+	closeRuntime(t, runtime)
+	store, err := operasqlite.Open(context.Background(), filepath.Join(cfg.Paths.Data, "opera.db"), cfg.Paths.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), "children", child.ID, child); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := namedProvider{agenttest.NewScriptProvider(t,
+		agenttest.TextTurn("resumed after inspecting the failed legacy child"),
+		agenttest.TextTurn("resumed after inspecting the failed legacy child"),
+	)}
+	runtime, err = core.Open(context.Background(), cfg, core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return provider, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	metadata, err := runtime.Service.Metadata(t.Context(), legacyDelegationRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata.ToolGeneration = runtime.Extensions.PreDelegationGeneration()
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Service.Store.PutMetadata(t.Context(), "run:"+legacyDelegationRunID, encoded); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.Service.Execute(context.Background(), execmod.Request{ID: legacyDelegationRunID}, nil)
+	if err != nil || result.ExitCode != 0 || result.Text != "resumed after inspecting the failed legacy child" {
+		t.Fatalf("legacy resume with failed child = %#v, %v", result, err)
 	}
 }
 

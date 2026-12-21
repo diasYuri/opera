@@ -4,10 +4,10 @@
 
 **Blocked by:** 04 · Permitir que o pai assuma uma atribuição em uma operação
 
-**Status:** ready-for-agent
+**Status:** done
 
 Spec: [Supervisão e recuperação de subagentes](../spec.md)
 
-- [ ] A ação registra autor e motivo, é idempotente e aparece na supervisão. Distinguir abandono de aceite e cancelamento de run.
-- [ ] Dependentes respeitam as decisões do plano, com bloqueio observável quando o pré-requisito continua necessário.
-- [ ] Preservar autorização, drenagem e reconciliação de efeitos pendentes antes de substituir trabalho. Cobrir por fluxo público.
+- [x] A ação registra autor e motivo, é idempotente e aparece na supervisão. Distinguir abandono de aceite e cancelamento de run.
+- [x] Dependentes respeitam as decisões do plano, com bloqueio observável quando o pré-requisito continua necessário.
+- [x] Preservar autorização, drenagem e reconciliação de efeitos pendentes antes de substituir trabalho. Cobrir por fluxo público.

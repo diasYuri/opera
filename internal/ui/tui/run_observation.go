@@ -266,17 +266,23 @@ func (m *model) receiveRunEvent(event *app.Event) tea.Cmd {
 	}
 	if event.Sequence > 0 {
 		if event.Sequence <= m.run.lastSequence {
-			return next
+			// A delayed completion still carries authoritative state for its call.
+			// Conversation correlation rejects duplicates and terminal regressions.
+			if event.Type != "tool_completed" {
+				return next
+			}
+		} else {
+			m.run.lastSequence = event.Sequence
 		}
-		m.run.lastSequence = event.Sequence
 	}
+	refreshSnapshot := m.isUnreconciledToolCompletion(event)
 	m.openUserQuestion(event)
 	m.updateConversationEvent(event)
 	commands := []tea.Cmd{next}
-	if event.RunID == id && m.isTaskToolCompletion(event) {
+	if refreshSnapshot && event.RunID == id && m.isTaskToolCompletion(event) {
 		commands = append(commands, m.loadTaskSnapshot(id))
 	}
-	if event.RunID == id && m.isSubagentToolCompletion(event) {
+	if refreshSnapshot && event.RunID == id && m.isSubagentToolCompletion(event) {
 		commands = append(commands, m.refreshSubagents(id))
 	}
 	return tea.Batch(commands...)
@@ -284,9 +290,13 @@ func (m *model) receiveRunEvent(event *app.Event) tea.Cmd {
 
 func (m *model) stopObserving() {
 	// An interrupted stream can end before a tool result arrives.
+	runID := ""
+	if m.run.stream != nil {
+		runID = m.run.stream.RunID()
+	}
 	for i := range m.conversation.entries {
 		entry := &m.conversation.entries[i]
-		if entry.kind == conversationTool && entry.state == "Running" {
+		if entry.kind == conversationTool && entry.toolRunID == runID && entry.state == "Running" {
 			entry.state = "No result"
 		}
 	}

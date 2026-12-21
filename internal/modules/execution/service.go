@@ -31,7 +31,11 @@ type Service struct {
 	LegacyToolGenerationSource       func() string
 	WithoutContextGenerationSource   func() string
 	PreDelegationGenerationSource    func() string
+	PreTakeoverGenerationSource      func() string
 	PreContextReadGenerationSource   func() string
+	PreOptionalPlanGenerationSource  func() string
+	PreRetryGenerationSource         func() string
+	PreCloseGenerationSource         func() string
 	cursorKeyOnce                    sync.Once
 	cursorKey                        []byte
 	cursorKeyErr                     error
@@ -100,18 +104,18 @@ type RunSkills interface {
 func (s *Service) Metadata(ctx context.Context, id string) (Metadata, error) {
 	raw, err := s.Store.GetMetadata(ctx, "run:"+id)
 	if err != nil {
-		return Metadata{}, err
+		return Metadata{}, delegationPersistenceError("load run metadata", err)
 	}
 	var value Metadata
 	err = json.Unmarshal(raw, &value)
-	return value, err
+	return value, delegationPersistenceError("decode run metadata", err)
 }
 func (s *Service) saveMetadata(ctx context.Context, id string, value Metadata) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return s.Store.PutMetadata(ctx, "run:"+id, raw)
+	return delegationPersistenceError("save run metadata", s.Store.PutMetadata(ctx, "run:"+id, raw))
 }
 
 func (s *Service) Execute(ctx context.Context, request Request, emit func(Event) error) (Result, error) {
@@ -129,7 +133,7 @@ func (s *Service) executeWithClaim(ctx context.Context, request Request, deliver
 			if child, err := s.Work.child(ctx, request.ID); err == nil && child.ParentID != "" {
 				release, locked, lockErr := s.Work.tryChildProcessLock(ctx, child.ID)
 				if lockErr != nil {
-					return Result{ID: request.ID, ExitCode: 1}, lockErr
+					return Result{ID: request.ID, ExitCode: 1}, childSupervisionError("acquire child process lock", lockErr)
 				}
 				if !locked && s.Work.hasChildProcessLocker() {
 					return Result{ID: request.ID, ExitCode: 1}, ErrChildOwned
@@ -139,23 +143,26 @@ func (s *Service) executeWithClaim(ctx context.Context, request Request, deliver
 				}
 				claimed, claimErr := s.Work.claimChild(ctx, child.ID)
 				if claimErr != nil {
-					return Result{ID: request.ID, ExitCode: 1}, claimErr
+					return Result{ID: request.ID, ExitCode: 1}, childSupervisionError("claim child execution", claimErr)
 				}
 				request.childAttempt = claimed.attempt
 				request.childOwner = claimed.owner
 			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return Result{ID: request.ID, ExitCode: 1}, err
+				return Result{ID: request.ID, ExitCode: 1}, childSupervisionError("load child execution", err)
 			}
 		}
 		if request.childAttempt != 0 {
 			child, err := s.Work.child(ctx, request.ID)
 			if err != nil {
-				return Result{ID: request.ID, ExitCode: 1}, err
+				return Result{ID: request.ID, ExitCode: 1}, childSupervisionError("load claimed child execution", err)
 			}
 			if child.Status != ChildRunning || child.attempt != request.childAttempt || child.owner != request.childOwner || request.childOwner == "" {
 				return Result{ID: request.ID, ExitCode: 1}, ErrChildOwned
 			}
 			claim = child
+			if request.skillPrompt == "" {
+				request.skillPrompt = child.skillPrompt
+			}
 			s.Work.setActiveClaim(claim)
 		}
 	}
@@ -165,10 +172,17 @@ func (s *Service) executeWithClaim(ctx context.Context, request Request, deliver
 		s.Work.clearActiveClaim(claim.ID, claim.attempt, claim.owner)
 		if finishErr != nil {
 			result.ExitCode = 1
-			return result, finishErr
+			return result, childSupervisionError("finalize child execution", finishErr)
 		}
 	}
 	return result, runErr
+}
+
+func childSupervisionError(operation string, err error) error {
+	if errors.Is(err, ErrChildOwned) || errors.Is(err, ErrChildrenPending) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, agent.ErrOperationInDoubt) {
+		return err
+	}
+	return executionInfrastructureError(operation, err)
 }
 
 func (s *Service) executeForeground(ctx context.Context, request Request, emit func(context.Context, Event) error) (Result, error) {
@@ -250,7 +264,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
 			isPreRead := s.preContextRead(metadata.ToolGeneration)
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !isPreRead)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGeneration() && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
 			s.Guard.SetLegacyContextRead(id, isPreRead)
 			defer s.Guard.SetLegacyContextRead(id, false)
@@ -293,7 +307,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		}
 		if err := s.index(ctx, id, metadata, Result{State: "running", Checkpoint: state.Version}); err != nil {
 			result.ExitCode = 1
-			return result, err
+			return result, executionInfrastructureError("index running execution", err)
 		}
 		defer func() { s.Work.CancelParent(id) }()
 	}
@@ -340,7 +354,7 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 	if s.Skills != nil {
 		skillCatalog = s.Skills.SystemPromptFor(id)
 		activations := append([]string(nil), metadata.SkillActivations...)
-		activations = append(activations, s.Skills.ExplicitNames(id, request.Prompt)...)
+		activations = append(activations, s.Skills.ExplicitNames(id, request.skillActivationText(metadata))...)
 		skillInstructions = s.Skills.InstructionsForNames(id, activations)
 	}
 	builtPrompt := BuildPrompt(PromptInput{
@@ -443,9 +457,9 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 		result.State = "waiting_children"
 		result.ExitCode = 3
 		runErr = nil
-		children, e := s.Work.Children(ctx, id)
+		children, e := s.Work.approvalChildren(ctx, id)
 		if e != nil {
-			return Result{ID: id, ExitCode: 1}, e
+			return Result{ID: id, ExitCode: 1}, executionInfrastructureError("load children for pending completion", e)
 		}
 		for _, child := range children {
 			if child.Outcome.Approval != nil {
@@ -479,7 +493,7 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 	cleanupCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
 	if err := s.saveMetadata(cleanupCtx, id, metadata); err != nil {
-		return Result{ID: id, ExitCode: 1}, err
+		return Result{ID: id, ExitCode: 1}, executionInfrastructureError("persist final execution metadata", err)
 	}
 	streamErr := streamError()
 	expectedCancellation := errors.Is(streamErr, context.Canceled) && errors.Is(runErr, context.Canceled)
@@ -487,10 +501,10 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 		return Result{ID: id, ExitCode: 1}, streamErr
 	}
 	if err := s.Boundary(cleanupCtx, id); err != nil {
-		return Result{ID: id, ExitCode: 1}, err
+		return Result{ID: id, ExitCode: 1}, executionInfrastructureError("persist final execution boundary", err)
 	}
 	if err := s.index(cleanupCtx, id, metadata, result); err != nil {
-		return Result{ID: id, ExitCode: 1}, err
+		return Result{ID: id, ExitCode: 1}, executionInfrastructureError("index final execution", err)
 	}
 	completed := runErr == nil && result.ExitCode == 0 && response.Snapshot.Status == agent.RunCompleted
 	if completed && s.SessionMemory != nil && metadata.ParentID == "" {

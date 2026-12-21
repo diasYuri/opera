@@ -44,8 +44,9 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	builder.addWhen(hasTasks, "tasks", taskGuidance)
 	builder.addWhen(hasTasks && input.Worker, "worker", workerGuidance)
 	builder.addWhen(input.Child, "child", childGuidance)
-	if input.DelegationMode == delegationPlanned && input.allowsTool("subagent_plan") {
+	if input.DelegationMode.planned() && input.allowsTool("subagent_plan") {
 		builder.add("delegation-plan", delegationPlanGuidance)
+		builder.add("delegation-recovery", delegationRecoveryGuidance)
 	} else {
 		builder.addWhen(input.DelegationMode == delegationLegacy && !input.Child && input.allowsTool("subagent_spawn"), "delegation", delegationGuidance)
 	}

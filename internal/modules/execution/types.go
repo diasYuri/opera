@@ -67,6 +67,7 @@ type Request struct {
 	ParentID         string
 	ID               string
 	Prompt           string
+	skillPrompt      string
 	ImagePaths       []string
 	ContinueFrom     string
 	SessionID        string
@@ -76,6 +77,20 @@ type Request struct {
 	childAttempt     uint64
 	childOwner       string
 }
+
+func (r Request) skillActivationText(metadata Metadata) string {
+	if r.skillPrompt != "" {
+		return r.skillPrompt
+	}
+	if metadata.SkillPrompt != "" {
+		return metadata.SkillPrompt
+	}
+	if metadata.ParentID != "" || r.ParentID != "" {
+		return ""
+	}
+	return r.Prompt
+}
+
 type Result struct {
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
 	ID               string          `json:"run_id"`
@@ -104,6 +119,7 @@ type Metadata struct {
 	ContinuedFrom     string             `json:"continued_from,omitempty"`
 	ContextPaths      []string           `json:"context_paths,omitempty"`
 	InitialPrompt     string             `json:"initial_prompt,omitempty"`
+	SkillPrompt       string             `json:"skill_prompt,omitempty"`
 	Workspace         string             `json:"workspace"`
 	Provider          string             `json:"provider"`
 	Model             string             `json:"model"`

@@ -93,7 +93,11 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.LegacyToolGenerationSource = extensions.LegacyToolGeneration
 		service.WithoutContextGenerationSource = extensions.WithoutContextGeneration
 		service.PreDelegationGenerationSource = extensions.PreDelegationGeneration
+		service.PreTakeoverGenerationSource = extensions.PreTakeoverGeneration
 		service.PreContextReadGenerationSource = extensions.PreContextReadGeneration
+		service.PreOptionalPlanGenerationSource = extensions.PreOptionalPlanGeneration
+		service.PreRetryGenerationSource = extensions.PreRetryGeneration
+		service.PreCloseGenerationSource = extensions.PreCloseGeneration
 		if !opts.Management {
 			service.ModelInfo = resolveModelInfo(ctx, opts.ProviderCatalog, visionProvider, cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}

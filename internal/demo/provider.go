@@ -84,9 +84,9 @@ func (p Provider) Stream(_ context.Context, req providers.StreamRequest) (provid
 	if !found {
 		text := "OPERA_DEMO_OK"
 		if child {
-			text = "Child inspection verified"
+			text = `{"status":"ready_for_review","summary":"Child inspection verified","findings":[],"evidence":["Read AGENTS.md"]}`
 		}
-		if req.Options.ResponseFormat != nil {
+		if req.Options.ResponseFormat != nil && !child {
 			text = `{"status":"verified"}`
 		}
 		events = append(events, ai.TextDelta{Text: text})

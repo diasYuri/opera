@@ -30,7 +30,7 @@ func TestAgentsCommandReturnsSafeSupervisionProjection(t *testing.T) {
 		Decision: "delegate", Reason: "private free-form reason", Revision: 2,
 		Nodes: []execution.DelegationNode{{
 			ID: "review-cli", Objective: "private objective", Deliverable: "private deliverable",
-			Owner: "private owner", State: "review", Attempt: 2, Evidence: "private evidence",
+			Owner: "child", State: "review", Attempt: 2, Evidence: "private evidence",
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -43,12 +43,12 @@ func TestAgentsCommandReturnsSafeSupervisionProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []string{"private free-form reason", "private objective", "private deliverable", "private owner", "private evidence"} {
+	for _, private := range []string{"private free-form reason", "private objective", "private deliverable", "private evidence"} {
 		if strings.Contains(text, private) {
 			t.Fatalf("/agents exposed %q: %s", private, text)
 		}
 	}
-	for _, expected := range []string{"awaiting_parent_review", "attempt", "inspect_evidence_and_review"} {
+	for _, expected := range []string{"awaiting_parent_review", "assignment_owner", "child", "attempt", "inspect_evidence_and_review"} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("/agents omitted %q: %s", expected, text)
 		}

@@ -10,7 +10,18 @@ import (
 	"github.com/diasYuri/opera/internal/modules/records"
 )
 
+const delegationPlanCASRetries = 64
+
 var ErrDelegationPlanConflict = errors.New("delegation plan changed concurrently")
+
+var errDelegationPersistence = errors.New("delegation persistence failure")
+
+func delegationPersistenceError(operation string, err error) error {
+	if err == nil || errors.Is(err, errDelegationPersistence) || errors.Is(err, ErrDelegationPlanConflict) || errors.Is(err, records.ErrConflict) || errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", errDelegationPersistence, operation, err)
+}
 
 func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile AgentProfile) delegationAccess {
 	if s.Work == nil {
@@ -21,6 +32,18 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	}
 	if s.preDelegation(metadata.ToolGeneration) || (metadata.ToolGeneration != "" && s.LegacyToolGenerationSource != nil && metadata.ToolGeneration == s.LegacyToolGenerationSource()) {
 		return delegationLegacy
+	}
+	if s.preOptionalPlan(metadata.ToolGeneration) {
+		return delegationPlanned
+	}
+	if s.preTakeover(metadata.ToolGeneration) || s.preContextRead(metadata.ToolGeneration) {
+		return delegationPreTakeover
+	}
+	if s.preRetry(metadata.ToolGeneration) {
+		return delegationPreRetry
+	}
+	if s.preClose(metadata.ToolGeneration) {
+		return delegationPreClose
 	}
 	if metadata.ToolGeneration != s.toolGeneration() && !s.withoutContext(metadata.ToolGeneration) {
 		return delegationRestricted
@@ -55,13 +78,29 @@ func (s *Service) activeDelegationMode(ctx context.Context, runID string, metada
 func (w *Work) GetDelegationPlan(ctx context.Context, parent string) (DelegationPlan, error) {
 	doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 	if err != nil {
-		return DelegationPlan{}, err
+		return DelegationPlan{}, delegationPersistenceError("load delegation plan", err)
 	}
 	var plan DelegationPlan
 	if err := json.Unmarshal(doc.Data, &plan); err != nil {
-		return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
+		return DelegationPlan{}, delegationPersistenceError("decode delegation plan", err)
 	}
 	return plan, nil
+}
+
+func (w *Work) skillActivationPrompt(ctx context.Context, parent, childID string) (string, error) {
+	plan, err := w.GetDelegationPlan(ctx, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, node := range plan.Nodes {
+		if node.Owner == "child" && node.ChildID == childID {
+			return delegationSkillPrompt(node), nil
+		}
+	}
+	return "", nil
 }
 
 // SubmitDelegationPlan validates the entire proposal, commits one revision by
@@ -69,7 +108,7 @@ func (w *Work) GetDelegationPlan(ctx context.Context, parent string) (Delegation
 // partially admitted children.
 func (w *Work) SubmitDelegationPlan(ctx context.Context, parent string, proposed DelegationPlan) (DelegationPlan, error) {
 	mode := w.delegationModeForRun(parent)
-	if mode != delegationPlanned {
+	if !mode.planned() {
 		return DelegationPlan{}, errors.New("delegation planning is not enabled for this execution")
 	}
 	if w.Service == nil || w.Service.Workspace == "" {
@@ -146,11 +185,11 @@ func (w *Work) rootID(ctx context.Context, id string) (string, error) {
 }
 
 func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan) (DelegationPlan, error) {
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
+		return DelegationPlan{}, errors.New("delegation plans require atomic batch CAS")
 	}
-	for range 8 {
+	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, proposed.ParentID)
 		version := uint64(0)
 		var current DelegationPlan
@@ -165,21 +204,24 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 		if proposed.Revision != 0 && proposed.Revision != current.Revision {
 			return DelegationPlan{}, ErrDelegationPlanConflict
 		}
+		candidate := cloneDelegationPlanForEvents(proposed)
 		if current.Revision > 0 {
-			if current.Workspace != proposed.Workspace || current.RootID != proposed.RootID || current.ParentID != proposed.ParentID {
+			if current.Workspace != candidate.Workspace || current.RootID != candidate.RootID || current.ParentID != candidate.ParentID {
 				return DelegationPlan{}, errors.New("delegation plan identity is immutable")
 			}
-			if err := preserveDelegationNodeState(&proposed, current); err != nil {
+			if err := preserveDelegationNodeState(&candidate, current); err != nil {
 				return DelegationPlan{}, err
 			}
 		}
-		proposed.Revision = current.Revision + 1
-		if err := store.CAS(ctx, delegationPlanKind, proposed.ParentID, version, proposed); errors.Is(err, records.ErrConflict) {
+		candidate.Revision = current.Revision + 1
+		events := appendDelegationPlanDelta(current, &candidate)
+		candidate.LifecycleEvents = nil
+		if err := commitDelegationPlanWithEvents(ctx, w, store, version, current, candidate, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
-		return proposed, nil
+		return candidate, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict
 }
@@ -190,7 +232,8 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 		old[node.ID] = node
 	}
 	proposed.RejectedHistory = append([]DelegationNode(nil), current.RejectedHistory...)
-	replacements := make(map[string]int)
+	proposed.LifecycleEvents = append(json.RawMessage(nil), current.LifecycleEvents...)
+	replacements := make(map[string][]int)
 	newNodes := make(map[string]bool, len(proposed.Nodes))
 	for i := range proposed.Nodes {
 		node := &proposed.Nodes[i]
@@ -202,7 +245,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 					return fmt.Errorf("delegation node %q was rejected; choose a fresh ID", node.ID)
 				}
 			}
-			replacements[node.TaskID]++
+			replacements[node.TaskID] = append(replacements[node.TaskID], i)
 			continue
 		}
 		if committedDelegationState(prior.State) && !sameDelegationAssignment(prior, *node) {
@@ -212,13 +255,39 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.State = prior.State
 			node.ChildID = prior.ChildID
 			node.Attempt = prior.Attempt
+			node.History = append([]DelegationAttempt(nil), prior.History...)
 			node.Evidence = prior.Evidence
 			node.Rejected = prior.Rejected
+			node.DeliveryState = prior.DeliveryState
+			node.DeliveryContractVersion = prior.DeliveryContractVersion
+			node.AbandonedBy = prior.AbandonedBy
+			node.AbandonReason = prior.AbandonReason
+			node.AbandonRevision = prior.AbandonRevision
+			node.CorrectionContext = prior.CorrectionContext
+		}
+	}
+	rejectedByTask := make(map[string]int)
+	for _, prior := range current.Nodes {
+		if prior.State == "rejected" && !newNodes[prior.ID] {
+			rejectedByTask[prior.TaskID]++
 		}
 	}
 	for _, prior := range current.Nodes {
-		if prior.State == "rejected" && !newNodes[prior.ID] && replacements[prior.TaskID] > 0 {
-			replacements[prior.TaskID]--
+		if prior.State == "rejected" && !newNodes[prior.ID] {
+			candidates := replacements[prior.TaskID]
+			if rejectedByTask[prior.TaskID] != 1 || len(candidates) != 1 {
+				if prior.TaskID == "" {
+					return fmt.Errorf("rejected delegation node %q has an ambiguous replacement; the operation must contain exactly one removed rejection and one new node without a task ID", prior.ID)
+				}
+				return fmt.Errorf("rejected delegation node %q has an ambiguous replacement for task %q; keep exactly one rejected node and one new node for that task", prior.ID, prior.TaskID)
+			}
+			replacementID := proposed.Nodes[candidates[0]].ID
+			prior.SupersededBy = replacementID
+			for i := range proposed.RejectedHistory {
+				if proposed.RejectedHistory[i].SupersededBy == prior.ID {
+					proposed.RejectedHistory[i].SupersededBy = replacementID
+				}
+			}
 			proposed.RejectedHistory = append(proposed.RejectedHistory, prior)
 			continue
 		}
@@ -231,45 +300,73 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 
 func committedDelegationState(state string) bool {
 	switch state {
-	case "queued", "running", "review", "accepted", "rejected", "blocked", "blocked_approval":
+	case "queued", "running", "review", "accepted", "rejected", "abandoned", "blocked", "blocked_approval":
 		return true
 	default:
 		return false
 	}
 }
 
+func (w *Work) currentDelegationAttempt(ctx context.Context, parent string, node DelegationNode) (uint64, error) {
+	attempt := node.Attempt
+	if node.Owner != "child" || node.ChildID == "" {
+		return attempt, nil
+	}
+	child, err := w.child(ctx, node.ChildID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return attempt, nil
+		}
+		return 0, fmt.Errorf("load delegation child attempt: %w", err)
+	}
+	if child.ID != node.ChildID || child.ParentID != parent {
+		return 0, ErrDelegationPlanConflict
+	}
+	return attempt, nil
+}
+
 func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.State, right.State = "", ""
+	left.DeliveryState, right.DeliveryState = "", ""
+	left.DeliveryContractVersion, right.DeliveryContractVersion = 0, 0
 	left.ChildID, right.ChildID = "", ""
 	left.Attempt, right.Attempt = 0, 0
 	left.Evidence, right.Evidence = "", ""
 	left.Rejected, right.Rejected = "", ""
+	left.AbandonedBy, right.AbandonedBy = "", ""
+	left.AbandonReason, right.AbandonReason = "", ""
+	left.AbandonRevision, right.AbandonRevision = 0, 0
+	left.CorrectionContext, right.CorrectionContext = "", ""
+	left.History, right.History = nil, nil
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)
 	return string(a) == string(b)
 }
 
 func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update func(*DelegationPlan) error) (DelegationPlan, error) {
-	store, ok := w.Store.(versionedRecords)
+	store, ok := w.Store.(batchVersionedRecords)
 	if !ok {
-		return DelegationPlan{}, errors.New("delegation plans require a versioned record store")
+		return DelegationPlan{}, errors.New("delegation plans require atomic batch CAS")
 	}
-	for range 8 {
+	for range delegationPlanCASRetries {
 		doc, err := w.Store.Get(ctx, delegationPlanKind, parent)
 		if err != nil {
-			return DelegationPlan{}, err
+			return DelegationPlan{}, delegationPersistenceError("load delegation plan for update", err)
 		}
 		var plan DelegationPlan
 		if err := json.Unmarshal(doc.Data, &plan); err != nil {
-			return DelegationPlan{}, fmt.Errorf("decode delegation plan: %w", err)
+			return DelegationPlan{}, delegationPersistenceError("decode delegation plan for update", err)
 		}
+		before := cloneDelegationPlanForEvents(plan)
 		if err := update(&plan); err != nil {
 			return DelegationPlan{}, err
 		}
-		if err := store.CAS(ctx, delegationPlanKind, parent, doc.Version, plan); errors.Is(err, records.ErrConflict) {
+		events := appendDelegationPlanDelta(before, &plan)
+		plan.LifecycleEvents = nil
+		if err := commitDelegationPlanWithEvents(ctx, w, store, doc.Version, before, plan, events); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
-			return DelegationPlan{}, err
+			return DelegationPlan{}, delegationPersistenceError("save delegation plan", err)
 		}
 		return plan, nil
 	}

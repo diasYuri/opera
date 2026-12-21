@@ -51,6 +51,74 @@ func TestSettingsConsentIsolationAndUnsupportedGrants(t *testing.T) {
 		t.Fatal("workspace-controlled activation accepted")
 	}
 }
+
+func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	makeManager := func(excluded ...string) (*Manager, *tools.Registry) {
+		excludedNames := make(map[string]bool, len(excluded))
+		for _, name := range excluded {
+			excludedNames[name] = true
+		}
+		registry := tools.NewRegistry()
+		noop := tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			return tools.ToolResponse{}, nil
+		})
+		for _, name := range []string{"read_file", execution.SessionContextNote, execution.SessionContextReadToolName, "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close"} {
+			if excludedNames[name] {
+				continue
+			}
+			if err := registry.Add(tools.ToolDescriptor{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`)}, noop); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manager, err := New(ctx, cfg, registry, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.PreTakeoverView = func(context.Context, string, string) bool { return true }
+		manager.PreRetryView = func(context.Context, string, string) bool { return true }
+		manager.PreCloseView = func(context.Context, string, string) bool { return true }
+		manager.LegacyContextView = func(context.Context, string, string) bool { return true }
+		t.Cleanup(func() {
+			if err := manager.Close(ctx); err != nil {
+				t.Error(err)
+			}
+			if err := registry.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+		return manager, registry
+	}
+
+	current, _ := makeManager()
+	preClose, preCloseRegistry := makeManager("subagent_close")
+	preRetry, _ := makeManager("subagent_retry", "subagent_close")
+	preTakeover, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close")
+	preContextRead, _ := makeManager("subagent_takeover", "subagent_retry", "subagent_close", execution.SessionContextReadToolName)
+	if _, _, ok := preCloseRegistry.Get("subagent_takeover"); !ok {
+		t.Fatal("pre-close composition omitted subagent_takeover")
+	}
+	if _, _, ok := preCloseRegistry.Get("subagent_retry"); !ok {
+		t.Fatal("pre-close composition omitted subagent_retry")
+	}
+	if _, _, ok := preCloseRegistry.Get("subagent_close"); ok {
+		t.Fatal("pre-close composition registered subagent_close")
+	}
+	if got := current.PreCloseGeneration(); got != preClose.ToolGeneration() {
+		t.Fatalf("pre-close generation = %q, genuine pre-close composition = %q", got, preClose.ToolGeneration())
+	}
+	if got := current.PreRetryGeneration(); got != preRetry.ToolGeneration() {
+		t.Fatalf("pre-retry generation = %q, genuine pre-retry composition = %q", got, preRetry.ToolGeneration())
+	}
+	if got := current.PreTakeoverGeneration(); got != preTakeover.ToolGeneration() {
+		t.Fatalf("pre-takeover generation = %q, genuine pre-takeover composition = %q", got, preTakeover.ToolGeneration())
+	}
+	if got := current.PreContextReadGeneration(); got != preContextRead.ToolGeneration() {
+		t.Fatalf("pre-context-read generation = %q, genuine pre-context-read composition = %q", got, preContextRead.ToolGeneration())
+	}
+}
+
 func TestReloadRollbackAndSafePoint(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)

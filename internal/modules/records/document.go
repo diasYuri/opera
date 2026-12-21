@@ -20,3 +20,10 @@ type Document struct {
 	Version uint64          `json:"version"`
 	Data    json.RawMessage `json:"data"`
 }
+
+type CASWrite struct {
+	Bucket  string
+	Key     string
+	Version uint64
+	Value   any
+}

@@ -23,6 +23,9 @@ type Store struct {
 	db        *sql.DB
 	Workspace string
 	path      string
+	readOnly  bool
+	empty     bool
+	tempDir   string
 }
 type Document = records.Document
 
@@ -116,20 +119,41 @@ func (s *Store) migrate(ctx context.Context, path string) error {
 	}
 	return tx.Commit()
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	var closeErr error
+	if s.db != nil {
+		closeErr = s.db.Close()
+	}
+	if s.tempDir != "" {
+		if err := os.RemoveAll(s.tempDir); closeErr == nil {
+			closeErr = err
+		}
+		s.tempDir = ""
+	}
+	return closeErr
+}
 
 // TryChildProcessLock supplies execution with an OS lock tied to the durable
 // database location. A successful lock proves any prior owner process exited.
 func (s *Store) TryChildProcessLock(ctx context.Context, id string) (func(), bool, error) {
+	if s.readOnly {
+		return nil, false, ErrReadOnly
+	}
 	return processlock.TryAcquire(ctx, filepath.Join(filepath.Dir(s.path), "child-locks"), id)
 }
 
 func (s *Store) Get(ctx context.Context, bucket, key string) (Document, error) {
+	if s.empty {
+		return Document{Key: key}, sql.ErrNoRows
+	}
 	d := Document{Key: key}
 	err := s.db.QueryRowContext(ctx, "SELECT data,version FROM opera_documents WHERE workspace=? AND bucket=? AND key=?", s.Workspace, bucket, key).Scan(&d.Data, &d.Version)
 	return d, err
 }
 func (s *Store) List(ctx context.Context, bucket string) ([]Document, error) {
+	if s.empty {
+		return []Document{}, nil
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT key,data,version FROM opera_documents WHERE workspace=? AND bucket=? ORDER BY key", s.Workspace, bucket)
 	if err != nil {
 		return nil, err
@@ -146,6 +170,9 @@ func (s *Store) List(ctx context.Context, bucket string) ([]Document, error) {
 	return out, rows.Err()
 }
 func (s *Store) Put(ctx context.Context, bucket, key string, value any) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -154,6 +181,9 @@ func (s *Store) Put(ctx context.Context, bucket, key string, value any) error {
 	return err
 }
 func (s *Store) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -172,4 +202,51 @@ func (s *Store) CAS(ctx context.Context, bucket, key string, version uint64, val
 		return records.ErrConflict
 	}
 	return err
+}
+
+func (s *Store) CASBatch(ctx context.Context, writes []records.CASWrite) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	if len(writes) == 0 {
+		return nil
+	}
+	type encodedWrite struct {
+		bucket  string
+		key     string
+		version uint64
+		raw     []byte
+	}
+	encoded := make([]encodedWrite, 0, len(writes))
+	for _, write := range writes {
+		raw, err := json.Marshal(write.Value)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, encodedWrite{bucket: write.Bucket, key: write.Key, version: write.Version, raw: raw})
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, write := range encoded {
+		var res sql.Result
+		if write.version == 0 {
+			res, err = tx.ExecContext(ctx, "INSERT INTO opera_documents(workspace,bucket,key,data,version) VALUES(?,?,?,?,1) ON CONFLICT(workspace,bucket,key) DO NOTHING", s.Workspace, write.bucket, write.key, write.raw)
+		} else {
+			res, err = tx.ExecContext(ctx, "UPDATE opera_documents SET data=?,version=version+1 WHERE workspace=? AND bucket=? AND key=? AND version=?", write.raw, s.Workspace, write.bucket, write.key, write.version)
+		}
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return records.ErrConflict
+		}
+	}
+	return tx.Commit()
 }

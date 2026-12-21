@@ -13,10 +13,12 @@ import (
 	"testing"
 
 	"github.com/diasYuri/opera/internal/modules/configuration"
+	"github.com/diasYuri/opera/internal/modules/execution"
 	"github.com/diasYuri/y/pkg/component"
 	"github.com/diasYuri/y/pkg/providers"
 	"github.com/diasYuri/y/pkg/providers/providertest"
 	yruntime "github.com/diasYuri/y/pkg/runtime"
+	"github.com/diasYuri/y/pkg/tools"
 )
 
 func TestDefaultCompositionContracts(t *testing.T) {
@@ -59,11 +61,44 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b" {
+			if got := r.Extensions.ToolGeneration(); got != "7a0dfbbc34247c25c34387c22ff60ef4a4a65b9bafdcc2321a1faf43b7e667fa" {
 				t.Errorf("default tool generation = %s", got)
+			}
+			if got := r.Extensions.PreTakeoverGeneration(); got != "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b" {
+				t.Errorf("pre-takeover tool generation = %s", got)
 			}
 			if got := r.Extensions.PreContextReadGeneration(); got != "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a" {
 				t.Errorf("pre-context-read tool generation = %s", got)
+			}
+			currentTools := r.Extensions.Registry.List()
+			for _, historical := range []struct {
+				name     string
+				removed  map[string]bool
+				wantHash string
+			}{
+				{name: "pre-takeover", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true}, wantHash: "26ea0ffb0543cb83fa5774719f2d8f1d0a3d5f94a6149f759d78e593f5b4be8b"},
+				{name: "pre-context-read", removed: map[string]bool{"subagent_takeover": true, "subagent_retry": true, "subagent_close": true, execution.SessionContextReadToolName: true}, wantHash: "73867a81692a6d5d56a4338c959e4ab976785584d2d86a6bbfda153f2ef0b52a"},
+				{name: "pre-close", removed: map[string]bool{"subagent_close": true}, wantHash: "c27f37def10f104b5867befe4b61ccc6583c2afd3cb98eb6ad59f832953b1667"},
+			} {
+				priorTools := slices.DeleteFunc(slices.Clone(currentTools), func(tool tools.ToolDescriptor) bool { return historical.removed[tool.Name] })
+				for i := range priorTools {
+					if priorTools[i].Name == "subagent_plan" {
+						priorTools[i].InputSchema = json.RawMessage(historicalSubagentPlanSchema)
+					}
+				}
+				for name := range historical.removed {
+					if slices.ContainsFunc(priorTools, func(tool tools.ToolDescriptor) bool { return tool.Name == name }) {
+						t.Fatalf("%s registry still contains %s", historical.name, name)
+					}
+				}
+				raw, err := json.Marshal(priorTools)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := fmt.Sprintf("%x", sha256.Sum256(append(raw, []byte(r.Extensions.Digest())...)))
+				if got != historical.wantHash {
+					t.Errorf("%s historical composition generation = %s, want %s", historical.name, got, historical.wantHash)
+				}
 			}
 			if got := r.Extensions.PreDelegationGeneration(); got != "398165de3f2d4bfd53bd5746e44eb145257ca1adb85bb504a91d8e481b459ab0" {
 				t.Errorf("pre-delegation tool generation = %s", got)
@@ -72,6 +107,23 @@ func TestDefaultCompositionContracts(t *testing.T) {
 				t.Errorf("legacy tool generation = %s", got)
 			}
 		})
+	}
+}
+
+func TestInspectionCompositionDoesNotCreateSQLiteDatabase(t *testing.T) {
+	cfg := compositionConfig(t)
+	path := filepath.Join(cfg.Paths.Data, "opera.db")
+	runtime, err := Open(t.Context(), cfg, Options{Profile: ProfileInspection, Offline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := runtime.Close(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("inspection composition created SQLite database: %v", err)
 	}
 }
 

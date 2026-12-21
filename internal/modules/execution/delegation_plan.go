@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -18,11 +19,19 @@ const (
 	delegationLegacy
 	delegationRestricted
 	delegationBoardOnly
+	delegationPreTakeover
+	delegationPreRetry
+	delegationPreClose
 )
 const (
-	delegationPlanKind = "delegation_plans"
-	maxDelegationNodes = 32
+	delegationPlanKind      = "delegation_plans"
+	maxDelegationNodes      = 32
+	maxDelegationScopeBytes = 4 * 1024
 )
+
+func (mode delegationAccess) planned() bool {
+	return mode == delegationPlanned || mode == delegationPreTakeover || mode == delegationPreRetry || mode == delegationPreClose
+}
 
 // DelegationPlan is one parent's versioned decision and work graph. The plan
 // is persisted separately from child run records so acceptance remains an
@@ -36,23 +45,46 @@ type DelegationPlan struct {
 	Reason          string           `json:"reason,omitempty"`
 	Nodes           []DelegationNode `json:"nodes,omitempty"`
 	RejectedHistory []DelegationNode `json:"rejected_history,omitempty"`
+	LifecycleEvents json.RawMessage  `json:"lifecycle_events,omitempty"`
 }
 
 type DelegationNode struct {
-	ID               string                `json:"id"`
-	TaskID           string                `json:"task_id,omitempty"`
-	Objective        string                `json:"objective"`
-	Deliverable      string                `json:"deliverable"`
-	Owner            string                `json:"owner"` // "parent" or "child".
-	DependsOn        []string              `json:"depends_on,omitempty"`
-	ReadScope        []string              `json:"read_scope,omitempty"`
-	WriteScope       []string              `json:"write_scope,omitempty"`
-	State            string                `json:"state,omitempty"`
-	ChildID          string                `json:"child_id,omitempty"`
-	Attempt          uint64                `json:"attempt,omitempty"`
-	Evidence         string                `json:"evidence,omitempty"`
-	Rejected         string                `json:"rejected,omitempty"`
-	ContextReadGrant *ContextReadRootGrant `json:"context_read_grant,omitempty"`
+	ID                      string                `json:"id"`
+	TaskID                  string                `json:"task_id,omitempty"`
+	Objective               string                `json:"objective"`
+	Deliverable             string                `json:"deliverable"`
+	Owner                   string                `json:"owner"` // "parent" or "child".
+	Optional                bool                  `json:"optional,omitempty"`
+	DependsOn               []string              `json:"depends_on,omitempty"`
+	ReadScope               []string              `json:"read_scope,omitempty"`
+	WriteScope              []string              `json:"write_scope,omitempty"`
+	State                   string                `json:"state,omitempty"`
+	DeliveryState           string                `json:"delivery_state,omitempty"`
+	DeliveryContractVersion uint8                 `json:"delivery_contract_version,omitempty"`
+	ChildID                 string                `json:"child_id,omitempty"`
+	Attempt                 uint64                `json:"attempt,omitempty"`
+	History                 []DelegationAttempt   `json:"history,omitempty"`
+	Evidence                string                `json:"evidence,omitempty"`
+	Rejected                string                `json:"rejected,omitempty"`
+	AbandonedBy             string                `json:"abandoned_by,omitempty"`
+	AbandonReason           string                `json:"abandon_reason,omitempty"`
+	AbandonRevision         uint64                `json:"abandon_revision,omitempty"`
+	CorrectionContext       string                `json:"correction_context,omitempty"`
+	SupersededBy            string                `json:"superseded_by,omitempty"`
+	ContextReadGrant        *ContextReadRootGrant `json:"context_read_grant,omitempty"`
+}
+
+type DelegationAttempt struct {
+	Attempt           uint64 `json:"attempt"`
+	Owner             string `json:"owner"`
+	State             string `json:"state"`
+	DeliveryState     string `json:"delivery_state,omitempty"`
+	ChildID           string `json:"child_id,omitempty"`
+	Evidence          string `json:"evidence,omitempty"`
+	Rejected          string `json:"rejected,omitempty"`
+	CorrectionContext string `json:"correction_context,omitempty"`
+	TakeoverRevision  uint64 `json:"takeover_revision,omitempty"`
+	RetryRevision     uint64 `json:"retry_revision,omitempty"`
 }
 
 // ValidateDelegationPlan checks the complete proposed graph before it can be
@@ -100,10 +132,16 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 		if node.ContextReadGrant != nil {
 			return fmt.Errorf("delegation node %q cannot specify context_read_grant", node.ID)
 		}
+		scopeBytes := 0
 		for _, scope := range append(append([]string(nil), node.ReadScope...), node.WriteScope...) {
-			if _, err := normalizeDelegationScope(workspace, scope); err != nil {
+			normalized, err := normalizeDelegationScope(workspace, scope)
+			if err != nil {
 				return fmt.Errorf("delegation node %q has an invalid scope: %w", node.ID, err)
 			}
+			scopeBytes += len(normalized) + 2
+		}
+		if scopeBytes > maxDelegationScopeBytes {
+			return fmt.Errorf("delegation node %q declared scopes exceed %d bytes", node.ID, maxDelegationScopeBytes)
 		}
 	}
 	for _, node := range plan.Nodes {
@@ -174,10 +212,18 @@ func normalizeDelegationPlan(plan DelegationPlan, workspace string) (DelegationP
 		copyPlan.Nodes[i].ReadScope = normalizeScopes(workspace, plan.Nodes[i].ReadScope)
 		copyPlan.Nodes[i].WriteScope = normalizeScopes(workspace, plan.Nodes[i].WriteScope)
 		copyPlan.Nodes[i].State = "pending"
+		copyPlan.Nodes[i].DeliveryState = ""
+		copyPlan.Nodes[i].DeliveryContractVersion = 0
+		if copyPlan.Nodes[i].Owner == "child" {
+			copyPlan.Nodes[i].DeliveryContractVersion = 1
+		}
 		copyPlan.Nodes[i].ChildID = ""
 		copyPlan.Nodes[i].Attempt = 0
 		copyPlan.Nodes[i].Evidence = ""
 		copyPlan.Nodes[i].Rejected = ""
+		copyPlan.Nodes[i].CorrectionContext = ""
+		copyPlan.Nodes[i].History = nil
+		copyPlan.Nodes[i].SupersededBy = ""
 	}
 	copyPlan.Workspace = workspace
 	return copyPlan, nil

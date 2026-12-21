@@ -2,9 +2,12 @@ package execution
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -18,6 +21,7 @@ type SupervisionSnapshot struct {
 	RunID       string                  `json:"run_id"`
 	Plan        *SupervisionPlan        `json:"plan,omitempty"`
 	Assignments []SupervisionAssignment `json:"assignments"`
+	NoProgress  *NoProgressDiagnostic   `json:"no_progress,omitempty"`
 }
 
 type SupervisionPlan struct {
@@ -29,16 +33,27 @@ type SupervisionPlan struct {
 }
 
 type SupervisionAssignment struct {
-	Elapsed    *time.Duration     `json:"-"` // Local display only. Keep the supervision wire format stable.
-	NodeID     string             `json:"node_id,omitempty"`
-	RunID      string             `json:"run_id,omitempty"`
-	State      string             `json:"state"`
-	Reason     string             `json:"reason"`
-	Attempt    uint64             `json:"attempt"`
-	Evidence   EvidenceProjection `json:"evidence"`
-	NextAction string             `json:"next_action"`
-	RetryAt    *time.Time         `json:"retry_at,omitempty"`
-	Legacy     bool               `json:"legacy,omitempty"`
+	Elapsed         *time.Duration     `json:"-"`
+	NodeID          string             `json:"node_id,omitempty"`
+	RunID           string             `json:"run_id,omitempty"`
+	AssignmentOwner string             `json:"assignment_owner,omitempty"`
+	Optional        bool               `json:"optional,omitempty"`
+	State           string             `json:"state"`
+	RunState        string             `json:"run_state,omitempty"`
+	DeliveryState   string             `json:"delivery_state,omitempty"`
+	ReviewDecision  string             `json:"review_decision,omitempty"`
+	Archived        bool               `json:"archived,omitempty"`
+	CurrentNodeID   string             `json:"current_node_id,omitempty"`
+	CurrentAttempt  uint64             `json:"current_attempt,omitempty"`
+	CurrentOwner    string             `json:"current_owner,omitempty"`
+	AbandonedBy     string             `json:"abandoned_by,omitempty"`
+	AbandonReason   string             `json:"abandon_reason,omitempty"`
+	Reason          string             `json:"reason"`
+	Attempt         uint64             `json:"attempt"`
+	Evidence        EvidenceProjection `json:"evidence"`
+	NextAction      string             `json:"next_action"`
+	RetryAt         *time.Time         `json:"retry_at,omitempty"`
+	Legacy          bool               `json:"legacy,omitempty"`
 }
 
 type EvidenceProjection struct {
@@ -54,6 +69,11 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 	if w == nil || w.Store == nil {
 		return view, nil
 	}
+	diagnostic, err := w.delegationNoProgress(ctx, parent)
+	if err != nil {
+		return view, err
+	}
+	view.NoProgress = diagnostic
 	plan, planErr := w.GetDelegationPlan(ctx, parent)
 	if planErr != nil && !errors.Is(planErr, sql.ErrNoRows) {
 		return view, planErr
@@ -74,14 +94,78 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 			Reason:   safePlanReason(plan.Decision),
 			Revision: plan.Revision,
 		}
+		activeAssignments := make([]SupervisionAssignment, 0, len(plan.Nodes))
+		byNode := make(map[string]SupervisionAssignment, len(plan.Nodes))
 		for _, node := range plan.Nodes {
 			child, hasChild := byID[node.ChildID]
 			if hasChild {
 				usedChildren[child.ID] = true
 			}
-			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), now)
-			view.Assignments = append(view.Assignments, assignment)
+			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
+			if assignment.NextAction == "takeover_preferred_or_change_retry_strategy" {
+				readiness, readinessErr := w.takeoverChildReadiness(ctx, parent, node, child, hasChild)
+				if readinessErr != nil {
+					return view, fmt.Errorf("check takeover eligibility for delegation node %q: %w", node.ID, readinessErr)
+				}
+				switch readiness {
+				case takeoverChildIneligible:
+					assignment.Reason = "takeover_unavailable"
+					assignment.NextAction = "review_or_replan"
+				case takeoverChildMissing:
+					assignment.Reason = "child_record_missing"
+					assignment.NextAction = "review_or_replan"
+				case takeoverChildActive:
+					switch child.Status {
+					case ChildQueued:
+						assignment.Reason = "child_queued"
+						assignment.NextAction = "wait_for_child_start"
+					case ChildRunning:
+						assignment.Reason = "child_running"
+						assignment.NextAction = "monitor_child"
+					case ChildWaitingApproval:
+						assignment.Reason = "approval_required"
+						assignment.NextAction = "resolve_child_approval"
+					case ChildInterrupted:
+						assignment.Reason = "execution_interrupted"
+						assignment.NextAction = "resume_parent_explicitly"
+					default:
+						assignment.Reason = "child_not_settled"
+						assignment.NextAction = "review_or_replan"
+					}
+				case takeoverChildEffectUncertain:
+					assignment.Reason = "uncertain_effect"
+					assignment.NextAction = "reconcile_uncertain_effect"
+				}
+			}
+			activeAssignments = append(activeAssignments, assignment)
+			byNode[node.ID] = assignment
 		}
+		for _, archived := range plan.RejectedHistory {
+			child, hasChild := byID[archived.ChildID]
+			if hasChild {
+				usedChildren[child.ID] = true
+			}
+			current, hasCurrent := currentDelegationAttempt(plan, archived)
+			currentAssignment, hasCurrentAssignment := byNode[current.ID]
+			view.Assignments = append(view.Assignments, projectArchivedRejection(archived, child, hasChild, current, hasCurrent && hasCurrentAssignment, currentAssignment, now))
+			for _, prior := range archived.History {
+				priorChild, hasPriorChild := byID[prior.ChildID]
+				if hasPriorChild {
+					usedChildren[priorChild.ID] = true
+				}
+				view.Assignments = append(view.Assignments, projectArchivedAttempt(archived, current, hasCurrent && hasCurrentAssignment, prior, priorChild, hasPriorChild, now))
+			}
+		}
+		for _, node := range plan.Nodes {
+			for _, archived := range node.History {
+				child, hasChild := byID[archived.ChildID]
+				if hasChild {
+					usedChildren[child.ID] = true
+				}
+				view.Assignments = append(view.Assignments, projectArchivedAttempt(node, node, true, archived, child, hasChild, now))
+			}
+		}
+		view.Assignments = append(view.Assignments, activeAssignments...)
 		view.Plan.State, view.Plan.NextAction = projectPlanState(plan.Decision, view.Assignments)
 	}
 	for _, child := range children {
@@ -89,6 +173,9 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 			continue
 		}
 		view.Assignments = append(view.Assignments, projectLegacyChild(child, now))
+	}
+	if view.NoProgress != nil {
+		view.NoProgress.AvailableActions = preferredNoProgressActions(noProgressActionsForAssignments(view.Assignments), view.NoProgress.NextAction)
 	}
 	return view, nil
 }
@@ -125,44 +212,286 @@ func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
 	return true
 }
 
-func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted bool, now time.Time) SupervisionAssignment {
+func hasAbandonedDependency(node DelegationNode, nodes []DelegationNode) bool {
+	byID := make(map[string]DelegationNode, len(nodes))
+	for _, candidate := range nodes {
+		byID[candidate.ID] = candidate
+	}
+	visited := make(map[string]bool, len(nodes))
+	var reachesAbandoned func(string) bool
+	reachesAbandoned = func(id string) bool {
+		if visited[id] {
+			return false
+		}
+		visited[id] = true
+		dependency, ok := byID[id]
+		if !ok {
+			return false
+		}
+		if dependency.State == "abandoned" {
+			return true
+		}
+		for _, ancestorID := range dependency.DependsOn {
+			if reachesAbandoned(ancestorID) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, dependencyID := range node.DependsOn {
+		if reachesAbandoned(dependencyID) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dependenciesAccepted, dependencyAbandoned bool, now time.Time) SupervisionAssignment {
 	state := node.State
-	if hasChild && (state == "" || state == "pending") {
+	if hasChild && (state == "" || state == "pending" || state == "queued" || state == "running" || state == "blocked_approval") {
 		state = childPlanState(child.Status)
 	}
-	attempt := node.Attempt
-	if hasChild && child.attempt > attempt {
-		attempt = child.attempt
+	if state == "pending" && dependencyAbandoned {
+		state = "blocked_dependency"
 	}
+	attempt := node.Attempt
 	if hasChild && attempt == 0 {
 		attempt = 1
 	}
+	childDelivery := ""
+	if hasChild {
+		childDelivery = classifyChildDelivery(child, node.DeliveryContractVersion)
+	} else if node.Owner == "child" && node.DeliveryContractVersion > 0 && state == "review" {
+		childDelivery = "invalid"
+	}
 	assignment := SupervisionAssignment{
-		NodeID:  node.ID,
-		State:   state,
-		Attempt: attempt,
+		NodeID:          node.ID,
+		AssignmentOwner: node.Owner,
+		Optional:        node.Optional,
+		State:           state,
+		DeliveryState:   deliveryStateForPlanState(state),
+		AbandonedBy:     node.AbandonedBy,
+		AbandonReason:   node.AbandonReason,
+		Attempt:         attempt,
+	}
+	if node.Owner == "child" && node.DeliveryContractVersion > 0 && state == "review" {
+		assignment.DeliveryState = "invalid"
+	} else if node.DeliveryState != "" {
+		assignment.DeliveryState = node.DeliveryState
 	}
 	if hasChild {
 		assignment.RunID = child.ID
+		assignment.RunState = string(child.Status)
 		assignment.Elapsed = childElapsed(child, now)
-		if !child.retryAt.IsZero() {
+		if child.Status != ChildCanceled && !child.retryAt.IsZero() {
 			retryAt := child.retryAt
 			assignment.RetryAt = &retryAt
 		}
-		assignment.Evidence = childEvidence(child)
+		assignment.Evidence = childEvidenceForState(child, childDelivery)
+		if node.State != "accepted" && node.State != "rejected" {
+			assignment.DeliveryState = childDelivery
+		}
 	}
-	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, now)
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, hasChild, dependenciesAccepted, node.Optional, now)
+	if node.Owner == "parent" && state == "rejected" {
+		assignment.Reason = "parent_attempt_rejected"
+		assignment.NextAction = "review_or_replan"
+	}
+	if state != "abandoned" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
+		if !requiredRecoveryAction(assignment.NextAction) {
+			switch childDelivery {
+			case "partial":
+				assignment.Reason = "partial_delivery"
+				assignment.NextAction = "inspect_evidence_and_review"
+			case "invalid":
+				assignment.Reason = "invalid_delivery"
+				assignment.NextAction = "reject_or_replan"
+			case "refused":
+				assignment.Reason = "provider_refusal"
+				assignment.NextAction = "reject_or_replan"
+			case "blocked", "failure", "canceled":
+				assignment.Reason = "delivery_" + childDelivery
+				assignment.NextAction = "review_or_replan"
+			}
+		}
+	}
+	takeoverEligible := takeoverAssignmentEligible(node)
+	if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && invalidDeliveryCount(node, assignment.DeliveryState) >= 2 {
+		assignment.Reason = "repeated_invalid_delivery"
+		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
+	} else if takeoverEligible && !requiredRecoveryAction(assignment.NextAction) && node.State == "rejected" && rejectedDeliveryCount(node) >= 2 {
+		assignment.Reason = "repeated_rejection"
+		assignment.NextAction = "takeover_preferred_or_change_retry_strategy"
+	}
 	if node.Owner == "parent" && state == "running" {
 		assignment.Reason = "parent_work_active"
 		assignment.NextAction = "continue_parent_work"
 	}
-	if node.State == "accepted" && strings.TrimSpace(node.Evidence) != "" {
-		assignment.Evidence = EvidenceProjection{Available: true, Kind: "parent_review"}
+	if node.State == "accepted" {
+		assignment.ReviewDecision = "accepted"
+		if strings.TrimSpace(node.Evidence) != "" {
+			assignment.Evidence = EvidenceProjection{Available: true, Kind: "parent_review"}
+		}
 	}
 	if node.State == "rejected" && strings.TrimSpace(node.Rejected) != "" && !assignment.Evidence.Available {
 		assignment.Evidence = EvidenceProjection{Available: true, Kind: "review_recorded"}
 	}
+	if node.State == "rejected" {
+		assignment.ReviewDecision = "rejected"
+	}
 	return assignment
+}
+
+func invalidDeliveryCount(node DelegationNode, currentDelivery string) int {
+	count := 0
+	for _, attempt := range node.History {
+		if attempt.DeliveryState == "invalid" {
+			count++
+		}
+	}
+	if node.Owner == "child" && currentDelivery == "invalid" {
+		count++
+	}
+	return count
+}
+
+func rejectedDeliveryCount(node DelegationNode) int {
+	count := 0
+	for _, attempt := range node.History {
+		if attempt.State == "rejected" {
+			count++
+		}
+	}
+	if node.State == "rejected" {
+		count++
+	}
+	return count
+}
+
+func requiredRecoveryAction(action string) bool {
+	switch action {
+	case "resolve_child_approval", "reconcile_uncertain_effect", "wait_for_retry", "resume_parent_explicitly":
+		return true
+	default:
+		return false
+	}
+}
+
+func projectArchivedRejection(node DelegationNode, child Child, hasChild bool, current DelegationNode, hasCurrent bool, currentAssignment SupervisionAssignment, now time.Time) SupervisionAssignment {
+	deliveryState := node.DeliveryState
+	if deliveryState == "" {
+		deliveryState = deliveryStateForPlanState(node.State)
+	}
+	assignment := SupervisionAssignment{
+		NodeID:          node.ID,
+		AssignmentOwner: node.Owner,
+		State:           "rejected",
+		DeliveryState:   deliveryState,
+		ReviewDecision:  "rejected",
+		Archived:        true,
+		Attempt:         node.Attempt,
+		Reason:          "rejected_archived",
+		NextAction:      "inspect_history_and_current_attempt",
+		Evidence:        EvidenceProjection{Available: strings.TrimSpace(node.Rejected) != "", Kind: "review_recorded"},
+	}
+	if hasChild {
+		assignment.RunID = child.ID
+		assignment.RunState = string(child.Status)
+		assignment.Elapsed = childElapsed(child, now)
+		assignment.Evidence = childEvidence(child)
+		if node.DeliveryState == "" {
+			assignment.DeliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
+			assignment.Evidence = childEvidenceForState(child, assignment.DeliveryState)
+		}
+		if assignment.Attempt == 0 {
+			assignment.Attempt = 1
+		}
+	}
+	if hasCurrent {
+		assignment.CurrentNodeID = current.ID
+		assignment.CurrentAttempt = current.Attempt
+		assignment.CurrentOwner = currentAssignment.AssignmentOwner
+		if currentAssignment.Attempt > assignment.CurrentAttempt {
+			assignment.CurrentAttempt = currentAssignment.Attempt
+		}
+	}
+	return assignment
+}
+
+func projectArchivedAttempt(node, current DelegationNode, hasCurrent bool, prior DelegationAttempt, child Child, hasChild bool, now time.Time) SupervisionAssignment {
+	deliveryState := prior.DeliveryState
+	if deliveryState == "" {
+		if hasChild {
+			deliveryState = classifyChildDelivery(child, node.DeliveryContractVersion)
+		} else {
+			deliveryState = deliveryStateForPlanState(prior.State)
+		}
+	}
+	assignment := SupervisionAssignment{
+		NodeID:          node.ID,
+		AssignmentOwner: prior.Owner,
+		State:           prior.State,
+		DeliveryState:   deliveryState,
+		ReviewDecision:  reviewDecisionForState(prior.State),
+		Archived:        true,
+		Reason:          "attempt_archived",
+		Attempt:         prior.Attempt,
+		NextAction:      "inspect_history_and_current_attempt",
+		Evidence:        EvidenceProjection{Available: strings.TrimSpace(prior.Evidence+prior.Rejected) != "", Kind: "review_recorded"},
+	}
+	if hasCurrent {
+		assignment.CurrentNodeID = current.ID
+		assignment.CurrentAttempt = current.Attempt
+		assignment.CurrentOwner = current.Owner
+	}
+	if hasChild {
+		if assignment.Attempt == 0 {
+			assignment.Attempt = 1
+		}
+		assignment.RunID = child.ID
+		assignment.RunState = string(child.Status)
+		assignment.Elapsed = childElapsed(child, now)
+		if prior.DeliveryState == "" {
+			assignment.Evidence = childEvidenceForState(child, deliveryState)
+		} else {
+			assignment.Evidence = childEvidence(child)
+		}
+	}
+	return assignment
+}
+
+func deliveryStateForPlanState(state string) string {
+	switch state {
+	case "accepted":
+		return "ready_for_review"
+	case "abandoned":
+		return "abandoned"
+	case "blocked_dependency":
+		return "blocked"
+	case "rejected":
+		return "ready_for_review"
+	case "review":
+		return "ready_for_review"
+	case "pending":
+		return "pending"
+	case "queued", "running":
+		return "in_progress"
+	case "blocked", "blocked_approval", "interrupted", "canceled":
+		return "blocked"
+	default:
+		return "unknown"
+	}
+}
+
+func childDeliveryState(child Child) string {
+	return classifyChildDelivery(child, child.DeliveryContractVersion)
+}
+
+func reviewDecisionForState(state string) string {
+	if state == "accepted" || state == "rejected" {
+		return state
+	}
+	return ""
 }
 
 func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
@@ -172,13 +501,14 @@ func projectLegacyChild(child Child, now time.Time) SupervisionAssignment {
 	}
 	state := childPlanState(child.Status)
 	assignment := SupervisionAssignment{
-		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
+		Elapsed: childElapsed(child, now), RunID: child.ID, State: state, RunState: string(child.Status), AssignmentOwner: "child",
+		DeliveryState: childDeliveryState(child), Attempt: attempt, Evidence: childEvidence(child), Legacy: true,
 	}
-	if !child.retryAt.IsZero() {
+	if child.Status != ChildCanceled && !child.retryAt.IsZero() {
 		retryAt := child.retryAt
 		assignment.RetryAt = &retryAt
 	}
-	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, true, true, now)
+	assignment.Reason, assignment.NextAction = assignmentReasonAction(state, child, true, true, false, now)
 	return assignment
 }
 
@@ -219,7 +549,27 @@ func childPlanState(status ChildStatus) string {
 }
 
 func childEvidence(child Child) EvidenceProjection {
-	if child.Outcome.State == "" && child.Outcome.Checkpoint == 0 && len(child.LegacyResult) == 0 {
+	return childEvidenceForState(child, childDeliveryState(child))
+}
+
+func childEvidenceForState(child Child, deliveryState string) EvidenceProjection {
+	switch deliveryState {
+	case "refused":
+		return EvidenceProjection{Available: true, Kind: "provider_signal", Checkpoint: child.Outcome.Checkpoint}
+	case "invalid":
+		return EvidenceProjection{Available: true, Kind: "invalid_delivery", Checkpoint: child.Outcome.Checkpoint}
+	case "blocked":
+		if child.Status == ChildCompleted {
+			return EvidenceProjection{Available: true, Kind: "delivery_blocker", Checkpoint: child.Outcome.Checkpoint}
+		}
+	case "failure":
+		if child.Error != "" {
+			return EvidenceProjection{Available: true, Kind: "execution_error", Checkpoint: child.Outcome.Checkpoint}
+		}
+	case "canceled":
+		return EvidenceProjection{Available: true, Kind: "run_state", Checkpoint: child.Outcome.Checkpoint}
+	}
+	if child.Outcome.State == "" && child.Outcome.Checkpoint == 0 && child.Outcome.Text == "" && len(child.Outcome.StructuredOutput) == 0 && len(child.LegacyResult) == 0 {
 		return EvidenceProjection{}
 	}
 	kind := "execution_outcome"
@@ -229,7 +579,16 @@ func childEvidence(child Child) EvidenceProjection {
 	return EvidenceProjection{Available: true, Kind: kind, Checkpoint: child.Outcome.Checkpoint}
 }
 
-func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted bool, now time.Time) (string, string) {
+func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted, optional bool, now time.Time) (string, string) {
+	if state == "abandoned" {
+		return "assignment_abandoned", "inspect_abandonment"
+	}
+	if state == "blocked_dependency" {
+		if optional {
+			return "required_dependency_abandoned", "revise_or_close_assignment"
+		}
+		return "required_dependency_abandoned", "revise_plan"
+	}
 	if hasChild {
 		switch child.Outcome.State {
 		case "in_doubt":
@@ -242,7 +601,7 @@ func assignmentReasonAction(state string, child Child, hasChild, dependenciesAcc
 		if child.ExplicitCancel {
 			return "explicitly_canceled", "review_or_replan"
 		}
-		if !child.retryAt.IsZero() && child.retryAt.After(now) {
+		if child.Status != ChildCanceled && !child.retryAt.IsZero() && child.retryAt.After(now) {
 			return "retry_scheduled", "wait_for_retry"
 		}
 	}
@@ -263,7 +622,7 @@ func assignmentReasonAction(state string, child Child, hasChild, dependenciesAcc
 	case "accepted":
 		return "accepted_by_parent", "continue_dependent_work"
 	case "rejected":
-		return "returned_by_parent", "revise_plan"
+		return "returned_by_parent", "request_correction_retry_or_takeover"
 	case "blocked_approval":
 		return "approval_required", "resolve_child_approval"
 	case "blocked":
@@ -284,23 +643,45 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 	if decision != "delegate" {
 		return "unknown", "inspect_supervision_state"
 	}
-	if len(assignments) == 0 {
+	activeCount := 0
+	for _, assignment := range assignments {
+		if !assignment.Archived {
+			activeCount++
+		}
+	}
+	if activeCount == 0 {
 		return "planned", "inspect_supervision_state"
 	}
 	for _, assignment := range assignments {
-		if assignment.State == "blocked" || assignment.State == "blocked_approval" || assignment.State == "rejected" || assignment.State == "interrupted" || assignment.State == "canceled" {
+		if !assignment.Archived && (assignment.State == "blocked" || assignment.State == "blocked_dependency" || assignment.State == "blocked_approval" || assignment.State == "rejected" || assignment.State == "interrupted" || assignment.State == "canceled") {
 			return "blocked", assignment.NextAction
 		}
 	}
 	for _, assignment := range assignments {
-		if assignment.State == "review" {
-			return "review", "inspect_evidence_and_review"
+		if !assignment.Archived && assignment.State == "review" && (assignment.DeliveryState == "invalid" || assignment.DeliveryState == "refused") {
+			return "review", assignment.NextAction
 		}
 	}
 	for _, assignment := range assignments {
+		if !assignment.Archived && assignment.State == "review" {
+			return "review", "inspect_evidence_and_review"
+		}
+	}
+	anyAbandoned := false
+	for _, assignment := range assignments {
+		if assignment.Archived {
+			continue
+		}
+		if assignment.State == "abandoned" {
+			anyAbandoned = true
+			continue
+		}
 		if assignment.State != "accepted" {
 			return "in_progress", assignment.NextAction
 		}
+	}
+	if anyAbandoned {
+		return "closed", "inspect_abandonment"
 	}
 	return "accepted", "continue_dependent_work"
 }
@@ -328,7 +709,7 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if call, ok := child.(map[string]any); ok {
 						if name, ok := call["name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"name": name}
+							typed[key] = map[string]any{"id": safeToolCallID(call["id"]), "name": name}
 							continue
 						}
 					}
@@ -336,7 +717,11 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if result, ok := child.(map[string]any); ok {
 						if name, ok := result["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"tool_name": name, "is_error": result["is_error"] == true}
+							typed[key] = map[string]any{
+								"tool_call_id": safeToolCallID(result["tool_call_id"]),
+								"tool_name":    name,
+								"is_error":     result["is_error"] == true,
+							}
 							continue
 						}
 					}
@@ -344,7 +729,7 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 					if progress, ok := child.(map[string]any); ok {
 						if name, ok := progress["tool_name"].(string); ok && strings.HasPrefix(name, "subagent_") {
 							tools[name] = true
-							typed[key] = map[string]any{"tool_name": name}
+							typed[key] = map[string]any{"tool_call_id": safeToolCallID(progress["tool_call_id"]), "tool_name": name}
 							continue
 						}
 					}
@@ -384,6 +769,15 @@ func safeEventPayload(payload json.RawMessage) (json.RawMessage, []string) {
 	return encoded, used
 }
 
+func safeToolCallID(value any) string {
+	id, _ := value.(string)
+	if id == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(id))
+	return "subagent-call-" + hex.EncodeToString(digest[:16])
+}
+
 func privateOwnershipField(key string) bool {
 	key = strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
 	switch key {
@@ -418,10 +812,11 @@ func sanitizeMessageToolCalls(value any, tools map[string]bool) any {
 			continue
 		}
 		tools[name] = true
+		id := safeToolCallID(call["id"])
 		if _, nested := call["function"]; nested {
-			copyCalls = append(copyCalls, map[string]any{"function": map[string]any{"name": name}})
+			copyCalls = append(copyCalls, map[string]any{"id": id, "function": map[string]any{"name": name}})
 		} else {
-			copyCalls = append(copyCalls, map[string]any{"name": name})
+			copyCalls = append(copyCalls, map[string]any{"id": id, "name": name})
 		}
 	}
 	return copyCalls
@@ -445,7 +840,7 @@ func safeEventEnvelope(event agent.EventEnvelope) (agent.EventEnvelope, []string
 func isSupervisionMutation(names []string) bool {
 	for _, name := range names {
 		switch name {
-		case "subagent_plan", "subagent_review", "subagent_spawn", "subagent_wait", "subagent_cancel":
+		case "subagent_plan", "subagent_review", "subagent_takeover", "subagent_retry", "subagent_close", "subagent_spawn", "subagent_wait", "subagent_cancel":
 			return true
 		}
 	}

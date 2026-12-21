@@ -21,15 +21,24 @@ type versionedRecords interface {
 	CAS(context.Context, string, string, uint64, any) error
 }
 
+type batchVersionedRecords interface {
+	versionedRecords
+	CASBatch(context.Context, []records.CASWrite) error
+}
+
 func (w *Work) casChild(ctx context.Context, child Child, version uint64) error {
 	store, ok := w.Store.(versionedRecords)
 	if !ok {
 		return errors.New("child admission requires a versioned record store")
 	}
-	return store.CAS(ctx, "children", child.ID, version, storedChild{Child: child})
+	return delegationPersistenceError("save child assignment", store.CAS(ctx, "children", child.ID, version, storedChild{Child: child}))
 }
 
 func (w *Work) admitChild(ctx context.Context, parent, name, prompt, taskID string, depth int, idempotencyKey string) (Child, bool, error) {
+	return w.admitChildWithSkillPrompt(ctx, parent, name, prompt, "", taskID, depth, idempotencyKey)
+}
+
+func (w *Work) admitChildWithSkillPrompt(ctx context.Context, parent, name, prompt, skillPrompt, taskID string, depth int, idempotencyKey string) (Child, bool, error) {
 	child := Child{
 		ID:                   newOwnerToken(),
 		ParentID:             parent,
@@ -42,6 +51,7 @@ func (w *Work) admitChild(ctx context.Context, parent, name, prompt, taskID stri
 		TaskID:               taskID,
 		admissionFingerprint: childAdmissionFingerprint(parent, name, prompt, taskID),
 		nodeID:               taskID,
+		skillPrompt:          skillPrompt,
 	}
 	if idempotencyKey != "" {
 		child.ID = childIDForAdmission(parent, idempotencyKey)
@@ -88,6 +98,10 @@ func (w *Work) claimChild(ctx context.Context, id string) (Child, error) {
 		child.StartedAt = time.Now().UTC()
 		child.FinishedAt = time.Time{}
 		child.retryAt = time.Time{}
+		child.DeliveryState = ""
+		child.Error = ""
+		child.LegacyResult = nil
+		child.Outcome = Result{ID: child.ID, SessionID: child.Outcome.SessionID, State: "running", Checkpoint: child.Outcome.Checkpoint}
 		if err := w.casChild(ctx, child, doc.Version); errors.Is(err, records.ErrConflict) {
 			continue
 		} else if err != nil {
@@ -104,11 +118,11 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 	for range 8 {
 		doc, err := w.Store.Get(ctx, "children", child.ID)
 		if err != nil {
-			return err
+			return executionInfrastructureError("load child record for finalization", err)
 		}
 		var current Child
 		if err := json.Unmarshal(doc.Data, &current); err != nil {
-			return err
+			return executionInfrastructureError("decode child record for finalization", err)
 		}
 		if current.attempt != child.attempt {
 			return ErrChildOwned
@@ -138,6 +152,9 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 				current.Status = ChildFailed
 				current.Outcome.State = "in_doubt"
 				current.Outcome.ExitCode = 4
+			case errors.Is(runErr, ErrExecutionInfrastructure):
+				current.Status = ChildFailed
+				current.Outcome.State = childInfrastructureErrorState
 			case errors.Is(runErr, context.Canceled), errors.Is(runErr, context.DeadlineExceeded), result.ExitCode == 130:
 				current.Status = ChildInterrupted
 			case runErr != nil:
@@ -149,7 +166,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 					current.Outcome.ExitCode = 4
 					current.Error = retryErr.Error()
 				} else if retryErr != nil {
-					return retryErr
+					return executionInfrastructureError("inspect child recovery checkpoint", retryErr)
 				} else if retryable && current.retryCount < maxAutomaticChildRetries {
 					current.Status = ChildInterrupted
 					current.retryCount++
@@ -169,11 +186,12 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 			default:
 				current.Status = ChildFailed
 			}
+			current.DeliveryState = classifyDelivery(result, current.Status, runErr, current.DeliveryContractVersion)
 			current.owner = ""
 			if err := w.casChild(ctx, current, doc.Version); errors.Is(err, records.ErrConflict) {
 				continue
 			} else if err != nil {
-				return err
+				return executionInfrastructureError("persist child finalization", err)
 			}
 			return nil
 		}
@@ -184,7 +202,7 @@ func (w *Work) finishClaim(child Child, result Result, runErr error) error {
 		}
 		return ErrChildOwned
 	}
-	return records.ErrConflict
+	return executionInfrastructureError("finalize child after repeated record conflicts", records.ErrConflict)
 }
 
 func newOwnerToken() string {
@@ -226,9 +244,11 @@ func (w *Work) CancelChild(ctx context.Context, parent, id string) error {
 		if child.Status != ChildCanceled {
 			child.ExplicitCancel = true
 			child.Status = ChildCanceled
-			child.Outcome.Approval = nil
-			child.Outcome.ExitCode = 130
-			child.Outcome.State = "canceled"
+			child.DeliveryState = "canceled"
+			child.retryAt = time.Time{}
+			child.Error = ""
+			child.LegacyResult = nil
+			child.Outcome = Result{ID: child.ID, SessionID: child.Outcome.SessionID, State: "canceled", ExitCode: 130, Checkpoint: child.Outcome.Checkpoint}
 			child.FinishedAt = time.Now().UTC()
 			if err := w.casChild(ctx, child, doc.Version); errors.Is(err, records.ErrConflict) {
 				continue

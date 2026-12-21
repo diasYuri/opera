@@ -63,7 +63,7 @@ func TestGallerySmallParallelWork(t *testing.T) {
 func TestGalleryInspectionAndSessionTree(t *testing.T) {
 	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true)
 	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","reason":"delegation_selected","revision":1,"state":"in_progress","next_action":"monitor_child"},"assignments":[{"node_id":"inspect","run_id":"child","state":"running","reason":"child_running","attempt":1,"evidence":{"available":false},"next_action":"monitor_child"}]}`)
-	if !m.overlay.selecting || !strings.Contains(m.View().Content, "child_running") {
+	if !m.overlay.selecting || !strings.Contains(m.View().Content, "child running") {
 		t.Fatal(m.View().Content)
 	}
 	next, _ := m.selectCurrent()

@@ -11,7 +11,7 @@ Execution:
   retry <run-id>                       Explicit retry with uncertain-effect protection
   compact <run-id>                     Compact a completed checkpoint
   sessions list [offset] [limit]       List latest runs per session
-  sessions events|operations|decisions|output|supervision <run-id>
+  sessions events|operations|decisions|output|supervision|delegation-events <run-id>
                                       Filter and export durable diagnostics
   sessions inspect|export <run-id>      Inspect/export redacted durable records
   sessions branch <run-id> [version]   Branch a completed current/archived checkpoint
@@ -64,9 +64,9 @@ Flags (accepted before or after a command):
   --format <format>          Event transport: text (default) or jsonl
   --response-format <kind>   Model content: text or json_object
   --response-schema <path>   Bounded portable JSON Schema for model content
-  --event-type <type>        Filter sessions events/decisions
+  --event-type <type>        Filter sessions events/decisions/delegation-events
   --tool <name>              Filter inspected operations/events
-  --operation-id <id>        Filter operation/tool-call ID; select archived output
+  --operation-id <id>        Filter operation/tool-call or delegation plan/node/run ID; select archived output
   --after <cursor>           Event sequence or operation offset
   --limit <count>            Inspection page size (1..1000)
   --store <store>            keyring (default) or file (unencrypted, user-only)

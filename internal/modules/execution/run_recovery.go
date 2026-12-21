@@ -21,6 +21,22 @@ func (s *Service) preContextRead(generation string) bool {
 	return generation != "" && s.PreContextReadGenerationSource != nil && generation == s.PreContextReadGenerationSource()
 }
 
+func (s *Service) preTakeover(generation string) bool {
+	return generation != "" && s.PreTakeoverGenerationSource != nil && generation == s.PreTakeoverGenerationSource()
+}
+
+func (s *Service) preClose(generation string) bool {
+	return generation != "" && s.PreCloseGenerationSource != nil && generation == s.PreCloseGenerationSource()
+}
+
+func (s *Service) preOptionalPlan(generation string) bool {
+	return generation != "" && s.PreOptionalPlanGenerationSource != nil && generation == s.PreOptionalPlanGenerationSource()
+}
+
+func (s *Service) preRetry(generation string) bool {
+	return generation != "" && s.PreRetryGenerationSource != nil && generation == s.PreRetryGenerationSource()
+}
+
 func (s *Service) withoutContext(generation string) bool {
 	return generation != "" && s.WithoutContextGenerationSource != nil && generation == s.WithoutContextGenerationSource()
 }
@@ -34,6 +50,10 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		if metadata.ToolGeneration != "" && metadata.ToolGeneration != s.toolGeneration() &&
 			!s.preDelegation(metadata.ToolGeneration) &&
 			!s.preContextRead(metadata.ToolGeneration) &&
+			!s.preTakeover(metadata.ToolGeneration) &&
+			!s.preOptionalPlan(metadata.ToolGeneration) &&
+			!s.preRetry(metadata.ToolGeneration) &&
+			!s.preClose(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
 			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")
@@ -50,6 +70,22 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 				metadata.SkillGeneration = skills.Digest
 				if err := s.saveMetadata(ctx, id, metadata); err != nil {
 					return agent.Snapshot{}, metadata, false, fmt.Errorf("pin built-in skills for resumed execution: %w", err)
+				}
+			}
+		}
+		if metadata.SkillPrompt == "" {
+			if request.skillPrompt != "" {
+				metadata.SkillPrompt = request.skillPrompt
+			} else if metadata.ParentID != "" && s.Work != nil {
+				assignmentPrompt, err := s.Work.skillActivationPrompt(ctx, metadata.ParentID, id)
+				if err != nil {
+					return agent.Snapshot{}, metadata, false, fmt.Errorf("load child assignment for skill activation: %w", err)
+				}
+				metadata.SkillPrompt = assignmentPrompt
+			}
+			if metadata.SkillPrompt != "" {
+				if err := s.saveMetadata(ctx, id, metadata); err != nil {
+					return agent.Snapshot{}, metadata, false, fmt.Errorf("persist child skill activation prompt: %w", err)
 				}
 			}
 		}
@@ -84,7 +120,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 	}
 	skillActivations := []string(nil)
 	if s.Skills != nil {
-		skillActivations = s.Skills.ExplicitNames(id, request.Prompt)
+		skillActivations = s.Skills.ExplicitNames(id, request.skillActivationText(Metadata{}))
 	}
 	mode, err := ResolveRuntimeMode(request.RuntimeMode)
 	if err != nil {
@@ -94,7 +130,7 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 	if err != nil {
 		return agent.Snapshot{}, Metadata{}, false, err
 	}
-	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
+	metadata := Metadata{ResponseFormat: s.ResponseFormat, Management: request.Management, ToolGeneration: s.toolGeneration(), SkillGeneration: skillGeneration, SkillActivations: skillActivations, Worker: request.Worker, ParentID: request.ParentID, RuntimeMode: mode.ID, RuntimeModeDigest: mode.Digest(), AgentProfile: profile.ID, ProfileDigest: profile.Digest(), ContextPaths: s.currentContextPaths(), InitialPrompt: request.Prompt, SkillPrompt: request.skillPrompt, Workspace: s.Workspace, Provider: s.Provider, Model: s.Model, SessionID: request.SessionID, HarnessVersion: HarnessVersion}
 	if metadata.SessionID == "" {
 		metadata.SessionID = id
 	}
@@ -129,10 +165,10 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 		metadata.SessionID = prior.SessionID
 	}
 	if err := s.saveMetadata(ctx, id, metadata); err != nil {
-		return state, metadata, true, err
+		return state, metadata, true, executionInfrastructureError("persist initial execution metadata", err)
 	}
 	if err := s.index(ctx, id, metadata, Result{State: "created"}); err != nil {
-		return state, metadata, true, err
+		return state, metadata, true, executionInfrastructureError("index created execution", err)
 	}
 	return state, metadata, true, nil
 }

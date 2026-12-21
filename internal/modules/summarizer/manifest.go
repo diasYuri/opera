@@ -92,6 +92,7 @@ func (r RuleEntry) CanonicalReplacedBy() string {
 // active task layer.
 type TaskHistoryEntry struct {
 	TaskID    string    `json:"task_id,omitempty"`
+	NodeID    string    `json:"node_id,omitempty"`
 	Objective string    `json:"objective"`
 	Status    string    `json:"status,omitempty"`
 	Outcome   string    `json:"outcome,omitempty"`
@@ -102,24 +103,33 @@ type TaskHistoryEntry struct {
 }
 
 // TaskState holds the derived current task state for Layer 3b.
+type RejectedAttemptIdentity struct {
+	TaskID    string `json:"task_id,omitempty"`
+	NodeID    string `json:"node_id,omitempty"`
+	Attempt   int    `json:"attempt,omitempty"`
+	Objective string `json:"objective,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 type TaskState struct {
-	TaskID               string             `json:"task_id,omitempty"`
-	Objective            string             `json:"objective,omitempty"`
-	AcceptanceCriteria   []string           `json:"acceptance_criteria,omitempty"`
-	Status               string             `json:"status,omitempty"`
-	Attempt              int                `json:"attempt,omitempty"`
-	RecentActions        []string           `json:"recent_actions,omitempty"`
-	Uncertainty          string             `json:"uncertainty,omitempty"`
-	FailureOrUncertainty string             `json:"failure_or_uncertainty,omitempty"`
-	ConfirmedDecisions   []string           `json:"confirmed_decisions,omitempty"`
-	AcceptedOutcomes     []string           `json:"accepted_outcomes,omitempty"`
-	RejectedAttempts     []string           `json:"rejected_attempts,omitempty"`
-	NextStep             string             `json:"next_step,omitempty"`
-	EvidenceRefs         []string           `json:"evidence_refs,omitempty"`
-	History              []TaskHistoryEntry `json:"history,omitempty"`
-	WorkRevision         uint64             `json:"work_revision,omitempty"`
-	UpdatedRevision      int64              `json:"updated_revision,omitempty"`
-	UpdatedAt            time.Time          `json:"updated_at,omitempty"`
+	TaskID                  string                    `json:"task_id,omitempty"`
+	Objective               string                    `json:"objective,omitempty"`
+	AcceptanceCriteria      []string                  `json:"acceptance_criteria,omitempty"`
+	Status                  string                    `json:"status,omitempty"`
+	Attempt                 int                       `json:"attempt,omitempty"`
+	RecentActions           []string                  `json:"recent_actions,omitempty"`
+	Uncertainty             string                    `json:"uncertainty,omitempty"`
+	FailureOrUncertainty    string                    `json:"failure_or_uncertainty,omitempty"`
+	ConfirmedDecisions      []string                  `json:"confirmed_decisions,omitempty"`
+	AcceptedOutcomes        []string                  `json:"accepted_outcomes,omitempty"`
+	RejectedAttempts        []string                  `json:"rejected_attempts,omitempty"`
+	ObservedRejectedHistory []RejectedAttemptIdentity `json:"observed_rejected_history,omitempty"`
+	NextStep                string                    `json:"next_step,omitempty"`
+	EvidenceRefs            []string                  `json:"evidence_refs,omitempty"`
+	History                 []TaskHistoryEntry        `json:"history,omitempty"`
+	WorkRevision            uint64                    `json:"work_revision,omitempty"`
+	UpdatedRevision         int64                     `json:"updated_revision,omitempty"`
+	UpdatedAt               time.Time                 `json:"updated_at,omitempty"`
 }
 
 // CanonicalFailureOrUncertainty returns the active failure/uncertainty text

@@ -42,16 +42,56 @@ func TestSupervisionRendersBelowComposer(t *testing.T) {
 func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
-	m.width, m.height = 80, 24
+	m.width, m.height = 120, 40
 	m.composer.editor.SetValue("/agents")
 	m.composer.editor.Focus()
 	report := execution.SupervisionSnapshot{
 		RunID: "root-run",
 		Plan:  &execution.SupervisionPlan{Decision: "delegate", Reason: "delegation_selected", Revision: 2, State: "review", NextAction: "inspect_evidence_and_review"},
-		Assignments: []execution.SupervisionAssignment{{
-			NodeID: "review-cli", RunID: "child-run", State: "review", Reason: "awaiting_parent_review", Attempt: 2,
-			Evidence: execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
-		}},
+		Assignments: []execution.SupervisionAssignment{
+			{
+				NodeID: "optional", AssignmentOwner: "parent", State: "abandoned", DeliveryState: "abandoned",
+				AbandonedBy: "root-run", AbandonReason: "No longer needed", Reason: "assignment_abandoned", NextAction: "inspect_abandonment",
+			},
+			{
+				NodeID: "dependent", AssignmentOwner: "child", State: "blocked_dependency", DeliveryState: "blocked",
+				Reason: "required_dependency_abandoned", NextAction: "revise_plan",
+			},
+			{
+				NodeID: "dependent-chain", AssignmentOwner: "child", State: "blocked_dependency", DeliveryState: "blocked",
+				Reason: "required_dependency_abandoned", NextAction: "revise_plan",
+			},
+			{
+				NodeID: "optional-dependent", AssignmentOwner: "child", Optional: true, State: "blocked_dependency", DeliveryState: "blocked",
+				Reason: "required_dependency_abandoned", NextAction: "revise_or_close_assignment",
+			},
+			{
+				NodeID: "old-review", RunID: "old-run", AssignmentOwner: "child", State: "rejected", RunState: "completed", DeliveryState: "ready_for_review", ReviewDecision: "rejected", Archived: true,
+				CurrentNodeID: "retry-review", CurrentAttempt: 2, CurrentOwner: "child", Reason: "rejected_archived", Attempt: 1,
+				Evidence: execution.EvidenceProjection{Available: true, Kind: "review_recorded"}, NextAction: "inspect_history_and_current_attempt",
+			},
+			{
+				NodeID: "takeover", RunID: "old-child-run", AssignmentOwner: "child", State: "blocked", RunState: "failed", DeliveryState: "refused", Archived: true,
+				CurrentNodeID: "takeover", CurrentAttempt: 2, CurrentOwner: "parent", Attempt: 1, NextAction: "inspect_history_and_current_attempt",
+			},
+			{
+				NodeID: "takeover", AssignmentOwner: "parent", State: "running", Reason: "parent_work_active", Attempt: 2,
+				NextAction: "continue_parent_work",
+			},
+			{
+				NodeID: "retry-review", RunID: "child-run", AssignmentOwner: "child", State: "accepted", RunState: "completed", DeliveryState: "ready_for_review", ReviewDecision: "accepted", Reason: "accepted_by_parent", Attempt: 2,
+				Evidence: execution.EvidenceProjection{Available: true, Kind: "parent_review"}, NextAction: "continue_dependent_work",
+			},
+			{
+				NodeID: "review-cli", RunID: "review-run", AssignmentOwner: "child", State: "review", RunState: "completed", DeliveryState: "partial", Reason: "awaiting_parent_review", Attempt: 2,
+				ReviewDecision: "",
+				Evidence:       execution.EvidenceProjection{Available: true, Kind: "child_result", Checkpoint: 8}, NextAction: "inspect_evidence_and_review",
+			},
+			{
+				NodeID: "retry-ready", RunID: "retry-run", AssignmentOwner: "child", State: "rejected", RunState: "completed", DeliveryState: "rejected", Attempt: 1,
+				NextAction: "request_correction_retry_or_takeover",
+			},
+		},
 	}
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -62,12 +102,12 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		t.Fatal("agents view did not open as a keyboard selector or scheduled motion")
 	}
 	view := ansi.Strip(m.View().Content)
-	for _, want := range []string{"awaiting_parent_review", "attempt 2", "evidence available", "inspect_evidence_and_review"} {
+	for _, want := range []string{"optional · abandoned", "abandoned by root-run", "No longer needed", "dependent · blocked_dependency", "dependent-chain · blocked_dependency", "optional-dependent · blocked_dependency", "required dependency abandoned", "next: revise plan", "next: revise or close", "old-review · rejected → retry-review #2", "run completed", "delivery ready_for_review", "owner child", "takeover · running", "owner parent", "attempt 2", "takeover · blocked → takeover #2", "run failed", "delivery refused", "attempt 1", "retry-review · accepted", "delivery partial", "evidence", "next: review", "retry-ready · rejected"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("safe supervision field %q missing from accessible view:\n%s", want, view)
 		}
 	}
-	if strings.Contains(view, "\x1b[") || strings.Contains(view, "prompt") || strings.Contains(view, "owner") {
+	if strings.Contains(view, "\x1b[") || strings.Contains(view, "prompt") || strings.Contains(view, "process_owner") {
 		t.Fatalf("agents view contains styling or private fields: %q", view)
 	}
 	if next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape}); next.(model).overlay.selecting {
@@ -85,6 +125,34 @@ func TestAgentsInspectionKeepsSafeStateAccessibleAndRestoresFocus(t *testing.T) 
 		if ansi.StringWidth(line) > m.width {
 			t.Fatalf("resized agents view exceeds terminal width: %q", line)
 		}
+	}
+}
+
+func TestCorrectionRetryActionIsReadableInAgentsView(t *testing.T) {
+	if got := compactSupervisionAction("request_correction_retry_or_takeover"); got != "retry or take over" {
+		t.Fatalf("correction retry action = %q", got)
+	}
+	if got := compactSupervisionAction("takeover_preferred_or_change_retry_strategy"); got != "take over preferred" {
+		t.Fatalf("repeated rejection action = %q", got)
+	}
+}
+
+func TestNoProgressDiagnosticIsVisibleInAgentsView(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width, m.height = 160, 24
+	m.showReport("agents", `{"run_id":"root","plan":{"decision":"delegate","state":"blocked","next_action":"review_or_replan"},"assignments":[],"no_progress":{"kind":"repeated_error","count":2,"threshold":2,"next_action":"inspect_current_supervision_and_change_strategy","available_actions":["inspect_current_supervision_and_change_strategy","continue_parent_work"]}}`)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "repeated error") || !strings.Contains(view, "inspect and change strategy") || !strings.Contains(view, "actions: inspect_current_supervision_and_change_strategy, continue_parent_work") {
+		t.Fatalf("no-progress recovery diagnostic missing from agents view:\n%s", view)
+	}
+}
+
+func TestNoProgressDiagnosticRemainsReadableWithoutColor(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.showReport("agents", `{"run_id":"root","assignments":[],"no_progress":{"kind":"equivalent_replanning","count":3,"threshold":3,"next_action":"change_strategy_or_continue_useful_work"}}`)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "No progress detected") || !strings.Contains(view, "change strategy or continue") {
+		t.Fatalf("no-progress action is not textually readable:\n%s", view)
 	}
 }
 
@@ -137,6 +205,34 @@ func TestSubagentTimerUnits(t *testing.T) {
 		if got := subagentTimer(palette{}, &d); got != want {
 			t.Errorf("%ds: got %q, want %q", seconds, got, want)
 		}
+	}
+}
+
+func TestSubagentRowsShowRunDeliveryAndParentReviewSeparately(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
+	m.width, m.height = 100, 24
+	m.subagents = []SubagentItem{{
+		ID: "child", Name: "review", Owner: "child", Status: "review", RunState: "completed",
+		DeliveryState: "partial", Attempt: 2,
+	}}
+
+	view := ansi.Strip(m.subagentListView(4))
+	for _, want := range []string{"Run completed", "delivery partial", "awaiting parent review", "attempt 2"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("subagent row omitted %q: %q", want, view)
+		}
+	}
+}
+
+func TestParentOwnedAssignmentShowsOwnerAndAttempt(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width = 60
+	m.run.stream = testRunStream{id: "root"}
+	m.subagents = []SubagentItem{{Name: "repair", Owner: "parent", Status: "running", Attempt: 2}}
+	view := ansi.Strip(m.subagentListView(4))
+	if !strings.Contains(view, "Parent owns assignment · attempt 2") || strings.Contains(view, "1 running") {
+		t.Fatalf("parent-owned assignment lost its owner or attempt: %q", view)
 	}
 }
 
