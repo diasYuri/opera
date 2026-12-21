@@ -151,7 +151,7 @@ func TestDelegationEventsAllowlistStoredMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0].Sequence != 1 || events[0].PlanID != plan.ParentID || events[0].PlanRevision != plan.Revision || events[0].RunID != plan.ParentID || events[0].NodeID != "" || events[0].Attempt != 0 {
+	if len(events) != 1 || events[0].Sequence != 90 || events[0].PlanID != plan.ParentID || events[0].PlanRevision != plan.Revision || events[0].RunID != plan.ParentID || events[0].NodeID != "" || events[0].Attempt != 0 {
 		t.Fatalf("stored event metadata was not sanitized: %+v", events)
 	}
 	raw, err := json.Marshal(events)

@@ -14,6 +14,180 @@ import (
 	"github.com/diasYuri/y/pkg/tools"
 )
 
+func TestPlanTransitionReturnsLifecycleAppendFailure(t *testing.T) {
+	ctx := context.Background()
+	store := &failingLifecycleRecords{delegationMemoryRecords: newDelegationMemoryRecords()}
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{{ID: "node", Owner: "child", State: "review", Attempt: 1}}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	if err := work.ensureDelegationEventTrail(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	store.failTrail = true
+	store.failErr = errors.New("event trail write unavailable")
+	if _, err := work.updateDelegationPlan(ctx, "root", func(current *DelegationPlan) error {
+		current.Nodes[0].State = "accepted"
+		current.Nodes[0].Evidence = "verified"
+		return nil
+	}); !errors.Is(err, store.failErr) {
+		t.Fatalf("accepted transition hid lifecycle append failure: %v", err)
+	}
+	committed, err := work.GetDelegationPlan(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.Nodes[0].State != "accepted" {
+		t.Fatalf("test did not reach a committed accepted transition: %+v", committed.Nodes[0])
+	}
+}
+
+func TestLegacyEventInitializationPreservesReportedCursor(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := json.RawMessage(`{"parent_id":"root","root_id":"root","workspace":"/workspace","revision":2,"decision":"delegate","nodes":[],"lifecycle_events":[{"sequence":1,"plan_id":"root","plan_revision":2,"run_id":"root","type":"unsupported_legacy_type","code":"legacy_code"},{"sequence":2,"plan_id":"root","plan_revision":2,"run_id":"root","type":"plan_decided","code":"decision_delegate"}]}`)
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	if err := work.recordDelegationLifecycleEvent(ctx, "root", "", "root", "recovery_started", "resume_requested", 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	service := inspectionTestService(store, work)
+	raw, err := service.InspectRecords(ctx, "root", "delegation-events", InspectFilter{After: 2, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []DelegationLifecycleEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "recovery_started" && event.Sequence > 2 {
+			return
+		}
+	}
+	t.Fatalf("new event did not advance the reported legacy cursor: %s", raw)
+}
+
+func TestCanceledSQLiteChildWaitPersistsResolution(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	path := t.TempDir() + "/records.db"
+	store, err := sqlite.Open(context.Background(), path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{{ID: "node", Owner: "child", State: "running", ChildID: "child-run", Attempt: 1}}}
+	if err := store.Put(context.Background(), delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(context.Background(), "children", "child-run", Child{ID: "child-run", ParentID: "root", Status: ChildRunning}); err != nil {
+		t.Fatal(err)
+	}
+	waitStore := &cancelOnWaitStartStore{Store: store, cancel: cancel}
+	work := NewWork(waitStore, 1, 1)
+	if err := work.ensureDelegationEventTrail(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	err = work.waitChildWithEvents(ctx, "root", "child-run")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait returned %v", err)
+	}
+	events, err := work.DelegationEvents(context.Background(), "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started, resolved bool
+	for _, event := range events {
+		started = started || event.Type == "wait_started" && event.RunID == "child-run"
+		resolved = resolved || event.Type == "wait_resolved" && event.Code == "wait_canceled" && event.RunID == "child-run"
+	}
+	if !started || !resolved {
+		t.Fatalf("canceled SQLite wait left an unmatched lifecycle start: %+v", events)
+	}
+}
+
+func TestReplannedBlockedDependentKeepsLifecycleIdentity(t *testing.T) {
+	ctx := context.Background()
+	store := newDelegationMemoryRecords()
+	plan := DelegationPlan{ParentID: "root", Revision: 1, Decision: "delegate", Nodes: []DelegationNode{
+		{ID: "optional", Owner: "parent", Optional: true, State: "pending", Attempt: 1},
+		{ID: "dependent", Owner: "child", State: "pending", Attempt: 1, DependsOn: []string{"optional"}},
+	}}
+	if err := store.Put(ctx, delegationPlanKind, "root", plan); err != nil {
+		t.Fatal(err)
+	}
+	work := NewWork(store, 1, 1)
+	service := &Service{Workspace: t.TempDir(), Store: &supervisorExecutionStore{}, Guard: &Guard{}}
+	service.Guard.SetDelegationMode("root", delegationPlanned)
+	work.Service = service
+	if _, err := work.CloseDelegationNode(ctx, "root", "optional", 1, 1, "No longer needed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work.updateDelegationPlan(ctx, "root", func(current *DelegationPlan) error {
+		current.Nodes = current.Nodes[:1]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := work.DelegationEvents(ctx, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blockedNode string
+	var revised DelegationLifecycleEvent
+	for _, event := range events {
+		if event.Type == "assignment_blocked" && event.Code == "dependency_abandoned" {
+			blockedNode = event.NodeID
+		}
+		if event.Type == "assignment_resolved" && event.Code == "dependency_revised" {
+			revised = event
+		}
+	}
+	if blockedNode != "dependent" || revised.NodeID != blockedNode {
+		t.Fatalf("revised dependency lost blocked identity: blocked=%q revised=%+v events=%+v", blockedNode, revised, events)
+	}
+}
+
+type failingLifecycleRecords struct {
+	*delegationMemoryRecords
+	failTrail bool
+	failErr   error
+}
+
+func (s *failingLifecycleRecords) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	if s.failTrail && bucket == delegationEventTrailKind {
+		return s.failErr
+	}
+	return s.delegationMemoryRecords.CAS(ctx, bucket, key, version, value)
+}
+
+type cancelOnWaitStartStore struct {
+	*sqlite.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnWaitStartStore) CAS(ctx context.Context, bucket, key string, version uint64, value any) error {
+	err := s.Store.CAS(ctx, bucket, key, version, value)
+	if err != nil || bucket != delegationEventTrailKind {
+		return err
+	}
+	trail, ok := value.(delegationEventTrail)
+	if !ok {
+		return nil
+	}
+	for _, raw := range trail.Events {
+		var event DelegationLifecycleEvent
+		if json.Unmarshal(raw, &event) == nil && event.Type == "wait_started" {
+			s.cancel()
+			break
+		}
+	}
+	return nil
+}
+
 func TestMalformedLifecycleRowDoesNotBreakPlanOrInspection(t *testing.T) {
 	ctx := context.Background()
 	store := newDelegationMemoryRecords()

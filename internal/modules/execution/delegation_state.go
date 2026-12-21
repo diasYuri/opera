@@ -220,7 +220,9 @@ func (w *Work) reviseDelegationPlan(ctx context.Context, proposed DelegationPlan
 		} else if err != nil {
 			return DelegationPlan{}, err
 		}
-		persistPlanDelegationEventsBestEffort(ctx, w, current, proposed, events)
+		if err := persistPlanDelegationEvents(ctx, w, current, proposed, events); err != nil {
+			return DelegationPlan{}, err
+		}
 		return proposed, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict
@@ -368,7 +370,9 @@ func (w *Work) updateDelegationPlan(ctx context.Context, parent string, update f
 		} else if err != nil {
 			return DelegationPlan{}, delegationPersistenceError("save delegation plan", err)
 		}
-		persistPlanDelegationEventsBestEffort(ctx, w, before, plan, events)
+		if err := persistPlanDelegationEvents(ctx, w, before, plan, events); err != nil {
+			return DelegationPlan{}, err
+		}
 		return plan, nil
 	}
 	return DelegationPlan{}, ErrDelegationPlanConflict

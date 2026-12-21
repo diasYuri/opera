@@ -84,11 +84,7 @@ func decodeLegacyDelegationEvents(plan DelegationPlan) ([]DelegationLifecycleEve
 	if err := json.Unmarshal(plan.LifecycleEvents, &rows); err != nil {
 		return nil, []DelegationLifecycleEvent{malformedDelegationEvent(plan)}
 	}
-	events, malformed := decodeDelegationEventRows(rows)
-	for i := range events {
-		events[i].Sequence = uint64(i + 1)
-	}
-	return events, malformed
+	return decodeDelegationEventRows(rows)
 }
 
 func decodeDelegationEventRows(rows []json.RawMessage) ([]DelegationLifecycleEvent, []DelegationLifecycleEvent) {
@@ -163,7 +159,7 @@ func sanitizeDelegationLifecycleEvents(plan DelegationPlan, events []DelegationL
 		if event.PlanRevision == 0 || event.PlanRevision > plan.Revision {
 			event.PlanRevision = plan.Revision
 		}
-		if !nodeIDs[event.NodeID] {
+		if !nodeIDs[event.NodeID] && !preserveResolvedDependencyIdentity(event) {
 			event.NodeID = ""
 		}
 		if !nodeIDs[event.ReplacementNodeID] {
@@ -179,6 +175,14 @@ func sanitizeDelegationLifecycleEvents(plan DelegationPlan, events []DelegationL
 		safe = append(safe, event)
 	}
 	return safe
+}
+
+func preserveResolvedDependencyIdentity(event DelegationLifecycleEvent) bool {
+	if event.NodeID == "" || !validDelegationID(event.NodeID) {
+		return false
+	}
+	return event.Type == "assignment_blocked" && event.Code == "dependency_abandoned" ||
+		event.Type == "assignment_resolved" && (event.Code == "dependency_revised" || event.Code == "dependency_unblocked" || event.Code == "dependency_closed")
 }
 
 func safeDelegationEventCode(eventType, code string) (string, bool) {
@@ -678,11 +682,15 @@ func (w *Work) ensureDelegationEventTrail(ctx context.Context, plan DelegationPl
 		if err == nil {
 			version = doc.Version
 		}
-		trail := delegationEventTrail{}
+		trail := delegationEventTrail{NextSequence: maxLegacyDelegationEventSequence(plan.LifecycleEvents)}
 		rows := make([]json.RawMessage, 0, len(legacy))
 		for _, event := range legacy {
-			trail.NextSequence++
-			event.Sequence = trail.NextSequence
+			if event.Sequence == 0 {
+				trail.NextSequence++
+				event.Sequence = trail.NextSequence
+			} else if event.Sequence > trail.NextSequence {
+				trail.NextSequence = event.Sequence
+			}
 			event.PlanID = plan.ParentID
 			raw, marshalErr := json.Marshal(event)
 			if marshalErr != nil {
@@ -705,16 +713,54 @@ func (w *Work) ensureDelegationEventTrail(ctx context.Context, plan DelegationPl
 	return ErrDelegationPlanConflict
 }
 
+func maxLegacyDelegationEventSequence(raw json.RawMessage) uint64 {
+	var rows []json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil {
+		return 0
+	}
+	var highest uint64
+	for _, row := range rows {
+		var event struct {
+			Sequence uint64 `json:"sequence"`
+		}
+		if json.Unmarshal(row, &event) == nil && event.Sequence > highest {
+			highest = event.Sequence
+		}
+	}
+	return highest
+}
+
 func (w *Work) recordDelegationLifecycleBestEffort(ctx context.Context, parent, nodeID, runID, eventType, code string, attempt uint64, count, threshold int) {
 	_ = w.recordDelegationLifecycleEvent(ctx, parent, nodeID, runID, eventType, code, attempt, count, threshold)
 }
 
-func persistPlanDelegationEventsBestEffort(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) {
+func persistPlanDelegationEvents(ctx context.Context, work *Work, before, after DelegationPlan, events []DelegationLifecycleEvent) error {
 	if err := work.ensureDelegationEventTrail(ctx, before); err != nil {
-		return
+		return err
 	}
-	safe := sanitizeDelegationLifecycleEvents(after, events)
+	identity := after
+	known := make(map[string]bool, len(after.Nodes)+len(after.RejectedHistory))
+	for _, node := range after.Nodes {
+		known[node.ID] = true
+	}
+	for _, node := range after.RejectedHistory {
+		known[node.ID] = true
+	}
+	for _, node := range before.Nodes {
+		if !known[node.ID] {
+			identity.Nodes = append(identity.Nodes, node)
+			known[node.ID] = true
+		}
+	}
+	for _, node := range before.RejectedHistory {
+		if !known[node.ID] {
+			identity.RejectedHistory = append(identity.RejectedHistory, node)
+			known[node.ID] = true
+		}
+	}
+	safe := sanitizeDelegationLifecycleEvents(identity, events)
 	if len(safe) > 0 {
-		_ = work.appendDelegationLifecycleEvents(ctx, after.ParentID, safe)
+		return work.appendDelegationLifecycleEvents(ctx, after.ParentID, safe)
 	}
+	return nil
 }

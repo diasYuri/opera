@@ -44,8 +44,54 @@ func TestHelpListsDelegationEventsInspection(t *testing.T) {
 	if code := f.app.Run([]string{"--help"}); code != 0 {
 		t.Fatalf("help returned %d: %s", code, f.err.String())
 	}
-	if !strings.Contains(f.out.String(), "delegation-events <run-id>") {
-		t.Fatalf("help omitted delegation-events inspection: %s", f.out.String())
+	for _, want := range []string{"delegation-events <run-id>", "Filter sessions events/decisions/delegation-events", "Filter operation/tool-call or delegation plan/node/run ID"} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Fatalf("help omitted %q: %s", want, f.out.String())
+		}
+	}
+}
+
+func TestSessionsBranchCompletedRunUsesWritableComposition(t *testing.T) {
+	f := newFixture(t)
+	var calls atomic.Int32
+	cat, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
+		return countingCLIProvider{ScriptProvider: agenttest.NewScriptProvider(t, agenttest.TextTurn("completed source run")), calls: &calls}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.ProviderCatalog = cat
+	f.app.OpenStore = func(string, string) (credentials.Store, error) {
+		return &extensionSecrets{value: "fixture-credential"}, nil
+	}
+	if code := f.app.Run([]string{"run", "seed completed source", "--provider=custom-cli", "--model=scripted", "--format=jsonl"}); code != 0 {
+		t.Fatalf("seed run failed with code %d: %s", code, f.err.String())
+	}
+	var result execution.Result
+	for _, line := range strings.Split(strings.TrimSpace(f.out.String()), "\n") {
+		var event struct {
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type == "execution.result" {
+			if err := json.Unmarshal(event.Data, &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if result.ID == "" || result.ExitCode != 0 {
+		t.Fatalf("seed run did not complete: %+v", result)
+	}
+	f.out.Reset()
+	f.err.Reset()
+	if code := f.app.Run([]string{"sessions", "branch", result.ID, "--format=jsonl"}); code != 0 {
+		t.Fatalf("sessions branch failed with code %d: %s", code, f.err.String())
+	}
+	if !strings.Contains(f.out.String(), `"type":"sessions.branch"`) || !strings.Contains(f.out.String(), `"run_id":`) {
+		t.Fatalf("sessions branch omitted its result: %s", f.out.String())
 	}
 }
 

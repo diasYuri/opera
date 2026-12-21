@@ -81,6 +81,13 @@ func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	query := u.Query()
 	query.Set("mode", "ro")
 	query.Add("_pragma", "busy_timeout(5000)")
+	immutable, err := immutableInspectionDatabase(path)
+	if err != nil {
+		return nil, err
+	}
+	if immutable {
+		query.Set("immutable", "1")
+	}
 	u.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -91,6 +98,19 @@ func openInspectionDatabase(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func immutableInspectionDatabase(path string) (bool, error) {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_, err := os.Stat(path + suffix)
+		if err == nil {
+			return false, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (s *ReadOnlyExecutionStore) Close() error {

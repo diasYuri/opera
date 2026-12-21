@@ -131,6 +131,118 @@ func TestInspectionStoresAreReadOnlyAndDoNotCreateFiles(t *testing.T) {
 		t.Fatal("read-only inspection changed SQLite file contents")
 	}
 }
+
+func TestReadOnlyInspectionDoesNotCreateWALSidecars(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "wal.db")
+	writable, err := ysqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writable.PutMetadata(ctx, "run:wal", []byte(`{"workspace":"workspace"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writable.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if journal != "wal" {
+		t.Fatalf("journal mode = %q, want wal", journal)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("closed WAL database retained %s before inspection: %v", suffix, err)
+		}
+	}
+	inspection, err := OpenExecutionReadOnly(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspection.GetMetadata(ctx, "run:wal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspection.Close(); err != nil {
+		t.Fatal(err)
+	}
+	records, err := OpenReadOnly(ctx, path, "workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := records.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read-only inspection created %s sidecar: %v", suffix, err)
+		}
+	}
+}
+
+func TestReadOnlyInspectionReadsExistingWAL(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "active-wal.db")
+	initial, err := ysqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.PutMetadata(ctx, "run:initial", []byte(`{"workspace":"workspace"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	walConnection, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = walConnection.Close() }()
+	var journal string
+	if err := walConnection.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if journal != "wal" {
+		t.Fatalf("journal mode = %q, want wal", journal)
+	}
+	active, err := ysqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte(`{"workspace":"workspace","latest":true}`)
+	if err := active.PutMetadata(ctx, "run:latest", want); err != nil {
+		t.Fatal(err)
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	walInfo, err := os.Stat(path + "-wal")
+	if err != nil || walInfo.Size() == 0 {
+		t.Fatalf("test did not retain a non-empty WAL file: info=%v err=%v", walInfo, err)
+	}
+	inspection, err := OpenExecutionReadOnly(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := inspection.GetMetadata(ctx, "run:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("inspection ignored existing WAL contents: got %s want %s", got, want)
+	}
+	if err := inspection.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestCorruptDatabaseFailsBeforeUse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "broken.db")
 	if err := os.WriteFile(path, []byte("not sqlite"), 0600); err != nil {
