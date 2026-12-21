@@ -111,6 +111,15 @@ func (s *Service) Active() bool {
 // persisted safe-point check and a change. A management tool can apply its
 // change from the sole active run identified by exceptRun.
 func (s *Service) AtReconfigurationPoint(ctx context.Context, exceptRun string, apply func() error) error {
+	return s.AtIdlePoint(exceptRun, func() error {
+		if err := s.CheckReconfiguration(ctx, exceptRun); err != nil {
+			return err
+		}
+		return apply()
+	})
+}
+
+func (s *Service) AtIdlePoint(exceptRun string, apply func() error) error {
 	s.activeMu.Lock()
 	_, own := s.active[exceptRun]
 	if s.closed || s.reconfiguring || len(s.active) > 1 || (len(s.active) == 1 && !own) {
@@ -124,9 +133,6 @@ func (s *Service) AtReconfigurationPoint(ctx context.Context, exceptRun string, 
 		s.reconfiguring = false
 		s.activeMu.Unlock()
 	}()
-	if err := s.CheckReconfiguration(ctx, exceptRun); err != nil {
-		return err
-	}
 	return apply()
 }
 

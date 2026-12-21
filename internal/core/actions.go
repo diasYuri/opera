@@ -176,7 +176,7 @@ func (r *Runtime) Command(ctx context.Context, text string) (string, error) {
 			}
 		}
 		opts.verifyThinking = opts.ProviderFactory == nil
-		if err := r.Service.AtReconfigurationPoint(ctx, "", func() error {
+		if err := r.Service.AtIdlePoint("", func() error {
 			next, err := Open(ctx, cfg, opts)
 			if err != nil {
 				return err

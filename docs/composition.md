@@ -136,7 +136,9 @@ precisa do mesmo nível de confiança que o próprio Opera.
 
 O `runtime.Harness` publicado é estático. Uma troca interativa de modelo ou
 thinking prepara outro Harness no ponto ocioso e mantém o anterior se a
-ativação do candidato falhar. O novo Harness reabre os recursos de startup.
+ativação do candidato falhar. Aprovações pendentes permanecem duráveis e não
+bloqueiam essa troca; retomar o checkpoint antigo ainda exige seu provider e
+modelo registrados. O novo Harness reabre os recursos de startup.
 Um adapter que não suporte aquisições simultâneas pode exigir fechar a sessão
 e iniciar outra. Quando a troca já foi aplicada, um erro de fechamento do
 anterior é reportado como erro de limpeza pós-troca.
