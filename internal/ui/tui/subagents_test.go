@@ -189,7 +189,7 @@ func TestSubagentListFitsRowAndColumnLimits(t *testing.T) {
 				t.Fatalf("overflow: %q", line)
 			}
 		}
-		if rows == 3 && (!strings.Contains(view, "one") || !strings.Contains(view, "Working") || !strings.Contains(view, "+2 more")) {
+		if rows == 3 && (!strings.Contains(view, "one") || strings.Contains(view, "Working") || !strings.Contains(view, "+2 more")) {
 			t.Fatalf("compact list: %q", view)
 		}
 	}
@@ -208,7 +208,7 @@ func TestSubagentTimerUnits(t *testing.T) {
 	}
 }
 
-func TestSubagentRowsShowRunDeliveryAndParentReviewSeparately(t *testing.T) {
+func TestSubagentRowsKeepSupervisionDetailsInInspector(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
 	m.width, m.height = 100, 24
@@ -218,21 +218,19 @@ func TestSubagentRowsShowRunDeliveryAndParentReviewSeparately(t *testing.T) {
 	}}
 
 	view := ansi.Strip(m.subagentListView(4))
-	for _, want := range []string{"Run completed", "delivery partial", "awaiting parent review", "attempt 2"} {
-		if !strings.Contains(view, want) {
-			t.Fatalf("subagent row omitted %q: %q", want, view)
-		}
+	if view != "Subagents · 1 open\n  review  — · Awaiting review" {
+		t.Fatalf("unexpected review row: %q", view)
 	}
 }
 
-func TestParentOwnedAssignmentShowsOwnerAndAttempt(t *testing.T) {
+func TestParentOwnedAssignmentShowsOwner(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.width = 60
 	m.run.stream = testRunStream{id: "root"}
 	m.subagents = []SubagentItem{{Name: "repair", Owner: "parent", Status: "running", Attempt: 2}}
 	view := ansi.Strip(m.subagentListView(4))
-	if !strings.Contains(view, "Parent owns assignment · attempt 2") || strings.Contains(view, "1 running") {
-		t.Fatalf("parent-owned assignment lost its owner or attempt: %q", view)
+	if !strings.Contains(view, "Parent owns assignment") || strings.Contains(view, "1 running") {
+		t.Fatalf("parent-owned assignment lost its owner: %q", view)
 	}
 }
 
@@ -248,17 +246,32 @@ func TestSubagentActivityFollowsChildEventsAcrossSnapshots(t *testing.T) {
 	send("a", 1, "thinking_delta", `{"thinking_delta":"private"}`)
 	send("b", 1, "tool_started", `{"tool_call":{"name":"bash","arguments":{"command":"private"}}}`)
 	short, long := 10*time.Second, 80*time.Second
-	items := []SubagentItem{{ID: "a", Name: "実行", Status: "running", Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
+	items := []SubagentItem{{ID: "a", Name: "実行", Status: "running", RunState: "running", DeliveryState: "in_progress", Owner: "child", Attempt: 1, Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
 	next, _ := m.Update(subagentSnapshotMsg{runID: "root", generation: m.subagentGeneration, items: items})
 	m = next.(model)
-	want := "Subagents · 2 running\n  実行  ·    10s · Reading stream.go\n  tests · 1m 20s · Running command"
+	want := "Subagents · 2 running\n  実行      10s · Reading stream.go\n  tests  1m 20s · Running command"
 	if got := ansi.Strip(m.subagentListView(9)); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 	send("a", 3, "tool_completed", "{}")
+	if got := ansi.Strip(m.subagentListView(9)); !strings.Contains(got, "実行      10s\n") {
+		t.Fatalf("stale or generic activity: %q", got)
+	}
 	send("a", 4, "text_delta", `{"text_delta":"private"}`)
 	got := m.subagentListView(9)
 	if !strings.Contains(got, "Writing response") || strings.Contains(got, "private") || strings.Contains(got, "stream.go") {
 		t.Fatal(got)
+	}
+}
+
+func TestNarrowSubagentRowsPrioritizeApproval(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
+	m.width = 34
+	elapsed := 80 * time.Second
+	m.subagents = []SubagentItem{{Name: "scan-source-long", Status: "blocked_approval", Elapsed: &elapsed}}
+	view := ansi.Strip(m.subagentListView(2))
+	if !strings.Contains(view, "Awaiting approval") || strings.Contains(view, "1m 20s") {
+		t.Fatalf("approval obscured: %q", view)
 	}
 }

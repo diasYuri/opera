@@ -113,7 +113,7 @@ func (r *runObservation) observeChild(event *execution.Event, payload eventPaylo
 	case "tool_started":
 		a.text = childToolLabel(payload)
 	case "tool_completed", "message_started", "message_completed", "agent_started":
-		a.text = "Working"
+		a.text = ""
 	case "agent_completed", "agent_settled", "completed":
 		a.text = "Finished"
 	default:
@@ -191,7 +191,7 @@ func (m model) agentRows(rows int, header bool) string {
 		timer string
 	}
 	var open []rowData
-	running, nameWidth, timerWidth := 0, 0, 6
+	running, nameWidth, timerWidth := 0, 0, 0
 	for _, item := range m.subagents {
 		if item.Archived {
 			continue
@@ -232,54 +232,52 @@ func (m model) agentRows(rows int, header bool) string {
 	if visible < len(open) && rows > 1 {
 		visible--
 	}
-	// Keep room for a useful activity label when a node ID is long.
-	nameWidth = min(nameWidth, max(4, width-timerWidth-8-12), max(4, width/3))
+	nameWidth = min(nameWidth, max(4, width/2), max(4, width-timerWidth-4))
 	for _, item := range open[:visible] {
-		name := ansi.Truncate(item.Name, nameWidth, "…")
-		label := activityPreview(item.Status)
-		switch item.Status {
-		case "running":
-			if item.Owner == "parent" {
-				label = "Parent owns assignment"
-				if item.Attempt > 0 {
-					label += fmt.Sprintf(" · attempt %d", item.Attempt)
-				}
-				break
-			}
-			label = "Working"
-			if current := m.run.childActivity[item.ID].text; current != "" {
-				label = current
-			}
-		case "review":
-			label = "Awaiting review"
-		case "blocked_approval":
-			label = "Awaiting approval"
+		label := m.subagentLabel(item.SubagentItem, t)
+		labelWidth := 0
+		if item.Status != "running" || item.Owner == "parent" {
+			labelWidth = 3 + ansi.StringWidth(label)
 		}
-		if item.RunState != "" {
-			label = "Run " + activityPreview(item.RunState)
+		name := ansi.Truncate(item.Name, min(nameWidth, max(4, width-2-labelWidth)), "…")
+		row := "  " + t.text.Bold(true).Render(name)
+		timerEnd := 2 + nameWidth + 2 + timerWidth
+		if timerEnd+labelWidth <= width {
+			padding := timerEnd - ansi.StringWidth(row) - ansi.StringWidth(item.timer)
+			row += strings.Repeat(" ", padding) + item.timer
 		}
-		if item.DeliveryState != "" {
-			label += " · delivery " + activityPreview(item.DeliveryState)
+		if label != "" && width-ansi.StringWidth(row) >= 7 {
+			row += sep + label
 		}
-		if item.ReviewDecision != "" {
-			label += " · parent " + activityPreview(item.ReviewDecision)
-		} else if item.Status == "review" {
-			label += " · awaiting parent review"
-		}
-		if label == "" {
-			label = "unknown"
-		}
-		if item.Owner == "child" && item.Attempt > 0 {
-			label += fmt.Sprintf(" · attempt %d", item.Attempt)
-		}
-		row := "  " + t.text.Bold(true).Render(name) + strings.Repeat(" ", nameWidth-ansi.StringWidth(name))
-		if width >= nameWidth+timerWidth+8+6 {
-			row += sep + strings.Repeat(" ", timerWidth-ansi.StringWidth(item.timer)) + item.timer
-		}
-		lines = append(lines, ansi.Truncate(row+sep+label, width, "…"))
+		lines = append(lines, ansi.Truncate(row, width, "…"))
 	}
 	if visible < len(open) && visible < rows {
 		lines = append(lines, t.muted.Render(ansi.Truncate(fmt.Sprintf("  +%d more", len(open)-visible), width, "…")))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m model) subagentLabel(item SubagentItem, t palette) string {
+	switch item.Status {
+	case "running":
+		if item.Owner == "parent" {
+			return t.muted.Render("Parent owns assignment")
+		}
+		return t.muted.Render(m.run.childActivity[item.ID].text)
+	case "review":
+		return t.muted.Render("Awaiting review")
+	case "blocked_approval":
+		return t.warning.Render("Awaiting approval")
+	case "blocked_dependency":
+		return t.warning.Render("Waiting on dependency")
+	case "blocked", "failed", "interrupted":
+		if item.RunState == "failed" || item.Status == "failed" {
+			return t.error.Render("Failed")
+		}
+		return t.warning.Render(item.Status)
+	case "":
+		return t.muted.Render("unknown")
+	default:
+		return t.muted.Render(activityPreview(item.Status))
+	}
 }
