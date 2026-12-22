@@ -22,8 +22,10 @@ import (
 type ForkSummaryResult struct {
 	RunID            string `json:"run_id"`
 	SourceRunID      string `json:"source_run_id"`
+	SourceSessionID  string `json:"source_session_id,omitempty"`
 	SessionID        string `json:"session_id"`
 	Summarized       bool   `json:"summarized"`
+	ContextTokens    int64  `json:"context_tokens,omitempty"`
 	NoEligiblePrefix bool   `json:"no_eligible_prefix,omitempty"`
 	ReusedSummary    bool   `json:"reused_summary,omitempty"`
 	PrefixCount      int    `json:"prefix_count,omitempty"`

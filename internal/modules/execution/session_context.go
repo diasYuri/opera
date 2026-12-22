@@ -87,10 +87,11 @@ func (s *Service) RegisterContextTools(registry *tools.Registry) error {
 // ContextUsage is a local input estimate for the foreground conversation.
 // It is transient and independent of provider billing.
 type ContextUsage struct {
-	InputTokens    int64  `json:"input_tokens"`
-	ContextTokens  int64  `json:"context_tokens"`
-	Estimated      bool   `json:"estimated"`
-	CounterVersion string `json:"counter_version,omitempty"`
+	InputTokens              int64  `json:"input_tokens"`
+	ContextTokens            int64  `json:"context_tokens"`
+	OperationalContextTokens int64  `json:"-"`
+	Estimated                bool   `json:"estimated"`
+	CounterVersion           string `json:"counter_version,omitempty"`
 }
 
 // CheckpointUsage estimates the projected transcript while no live request
@@ -98,12 +99,18 @@ type ContextUsage struct {
 func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metadata, raw []ai.Message) ContextUsage {
 	policy := summarizer.DefaultBudgetPolicy()
 	counter := summarizer.NewLocalCounter(s.ModelInfo.ID, policy)
+	request := providers.StreamRequest{Model: s.ModelInfo}
+	operationalContextTokens := summarizer.Measure(request, s.ModelInfo, s.effectiveConfiguredLimit(s.ModelInfo)).OperationalContextTokens()
 
 	if s.ContextArchive != nil && metadata.SessionID != "" {
 		owner, err := s.contextOwner(ctx, metadata)
 		if err == nil {
-			manifest, entries, scopeLabel, _, sharedMem, resolveErr := s.resolveRequestManifest(ctx, id, metadata, owner, raw)
+			manifest, entries, scopeLabel, lineageCompatible, sharedMem, resolveErr := s.resolveRequestManifest(ctx, id, metadata, owner, raw)
 			if resolveErr == nil && manifest != nil {
+				seedMarkdown := ""
+				if sharedMem.SeedMarkdown != "" && (lineageCompatible || metadata.ParentID != "") {
+					seedMarkdown = sharedMem.SeedMarkdown
+				}
 				readAllowed := s.Guard == nil || s.Guard.IsContextReadAllowed(id)
 				ledger, _ := s.loadEffectiveNoteLedger(ctx, owner.SessionID)
 				var activeNotes []summarizer.NoteRecord
@@ -113,16 +120,17 @@ func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metad
 				applyCut := readAllowed && manifest.Boundary.PrefixCount > 0
 				projected, _ := assembleProjectedMessages(
 					raw, nil, manifest, entries, activeNotes, nil,
-					summarizer.ModeFull, applyCut, readAllowed, scopeLabel, counter,
+					summarizer.ModeFull, applyCut, readAllowed, scopeLabel, counter, seedMarkdown,
 				)
 				var total int64
 				for _, msg := range projected {
 					total += counter.CountMessage(msg)
 				}
 				return ContextUsage{
-					InputTokens:    total,
-					Estimated:      !counter.Spec().Exact,
-					CounterVersion: formatCounterVersion(counter.Spec()),
+					InputTokens:              total,
+					OperationalContextTokens: operationalContextTokens,
+					Estimated:                !counter.Spec().Exact,
+					CounterVersion:           formatCounterVersion(counter.Spec()),
 				}
 			}
 			if resolveErr == nil && isLegacyCompactedTranscript(raw, sharedMem) {
@@ -143,9 +151,10 @@ func (s *Service) CheckpointUsage(ctx context.Context, id string, metadata Metad
 		raw = withSharedContext(contextMessages(raw, memory), extra)
 	}
 	return ContextUsage{
-		InputTokens:    providers.EstimateTokens(ai.Context{Messages: raw}),
-		Estimated:      true,
-		CounterVersion: defaultContextCounterVersion,
+		InputTokens:              providers.EstimateTokens(ai.Context{Messages: raw}),
+		OperationalContextTokens: operationalContextTokens,
+		Estimated:                true,
+		CounterVersion:           defaultContextCounterVersion,
 	}
 }
 
@@ -321,9 +330,13 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 	var pendingWarning *ContextWarning
 
 	for urgentAttempts := 0; ; urgentAttempts++ {
-		manifest, entries, scopeLabel, _, sharedMem, err := s.resolveRequestManifest(ctx, run, metadata, owner, durable)
+		manifest, entries, scopeLabel, lineageCompatible, sharedMem, err := s.resolveRequestManifest(ctx, run, metadata, owner, durable)
 		if err != nil {
 			return err
+		}
+		seedMarkdown := ""
+		if sharedMem.SeedMarkdown != "" && (lineageCompatible || metadata.ParentID != "") {
+			seedMarkdown = sharedMem.SeedMarkdown
 		}
 
 		// Dual-read legacy fallback when no Context Mode manifest exists yet
@@ -364,7 +377,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		// Assemble and measure with ModeFull first.
 		projected, stats := assembleProjectedMessages(
 			durable, hookResources, manifest, entries, activeNotes, queryTerms,
-			summarizer.ModeFull, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+			summarizer.ModeFull, applyPrefixCut, readToolAllowed, scopeLabel, counter, seedMarkdown,
 		)
 		outgoing, meas, err := observation.measureHydrated(
 			ctx, projected, classCtx, modelSpec, configuredLimit, counter, policy, stats.Tokens, 0, false, false,
@@ -376,7 +389,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		fixedOverhead := computeFixedOverhead(outgoing, durable, classCtx, counter)
 		_, minStats := assembleProjectedMessages(
 			durable, hookResources, manifest, entries, activeNotes, queryTerms,
-			summarizer.ModeMinimal, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+			summarizer.ModeMinimal, applyPrefixCut, readToolAllowed, scopeLabel, counter, seedMarkdown,
 		)
 		minOverhead := minStats.Tokens
 
@@ -404,7 +417,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		if applyPrefixCut && manifest.Boundary.RewrittenMarker == "" && manifest.Boundary.PrefixCount > idealSel.PrefixCount && idealSel.Reason != summarizer.CutBlocked && !idealSel.Reduced {
 			widerProjected, widerStats := assembleProjectedMessages(
 				durable, hookResources, manifest, entries, activeNotes, queryTerms,
-				summarizer.ModeFull, false, readToolAllowed, scopeLabel, counter,
+				summarizer.ModeFull, false, readToolAllowed, scopeLabel, counter, seedMarkdown,
 			)
 			widerOutgoing, widerMeas, widerErr := observation.measureHydrated(
 				ctx, widerProjected, classCtx, modelSpec, configuredLimit, counter, policy, widerStats.Tokens, minOverhead, false, false,
@@ -440,7 +453,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 				trimmedManifest.SegmentIDs = trimmedSegIDs
 				partialProjected, partialStats := assembleProjectedMessages(
 					durable, hookResources, &trimmedManifest, trimmedEntries, activeNotes, queryTerms,
-					summarizer.ModeFull, true, readToolAllowed, scopeLabel, counter,
+					summarizer.ModeFull, true, readToolAllowed, scopeLabel, counter, seedMarkdown,
 				)
 				partialOutgoing, partialMeas, partialErr := observation.measureHydrated(
 					ctx, partialProjected, classCtx, modelSpec, configuredLimit, counter, policy, partialStats.Tokens, minOverhead, false, false,
@@ -467,7 +480,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 			for _, shedMode := range []summarizer.ProjectionMode{summarizer.ModeCompact, summarizer.ModeMinimal} {
 				shedProjected, shedStats := assembleProjectedMessages(
 					durable, hookResources, manifest, entries, activeNotes, queryTerms,
-					shedMode, applyPrefixCut, readToolAllowed, scopeLabel, counter,
+					shedMode, applyPrefixCut, readToolAllowed, scopeLabel, counter, seedMarkdown,
 				)
 				shedOutgoing, shedMeas, shedErr := observation.measureHydrated(
 					ctx, shedProjected, classCtx, modelSpec, configuredLimit, counter, policy, shedStats.Tokens, minOverhead, false, false,
@@ -940,11 +953,13 @@ func (s *Service) requestContext(ctx context.Context, run string, key backstageK
 		return local, "", err
 	}
 	if key.child != "" {
+		local.SeedMarkdown = shared.SeedMarkdown
 		return local, shared.Markdown, nil
 	}
 	if !canPublishContext(shared.HeadRun, run, metadata.ContinuedFrom) {
 		return local, "", nil
 	}
+	local.SeedMarkdown = shared.SeedMarkdown
 	if local.Coverage(raw).Count > 0 {
 		if local.Base != shared.ContentID() {
 			return local, shared.Markdown, nil
@@ -954,29 +969,27 @@ func (s *Service) requestContext(ctx context.Context, run string, key backstageK
 	// Shared coverage can be inherited by a continuation. The private record
 	// keeps its own CAS version and can advance without changing session memory.
 	return summarizer.Context{
-		Markdown: shared.Markdown, Projection: shared.Projection, Rewritten: shared.Rewritten,
+		Markdown: shared.Markdown, SeedMarkdown: shared.SeedMarkdown,
+		Projection: shared.Projection, Rewritten: shared.Rewritten,
 		Version: local.Version, Base: shared.ContentID(),
 	}, "", nil
 }
 
 func contextMessages(outgoing []ai.Message, memory summarizer.Context) []ai.Message {
-	if memory.Markdown == "" {
-		return outgoing
-	}
-	if coverage := memory.Coverage(outgoing); coverage.Count > 0 {
-		return coverage.Apply(outgoing, memory.Markdown)
-	}
-	// A digest mismatch makes the summary ineligible for this history.
-	if memory.Projection.Count != 0 || memory.Rewritten.Count != 0 {
-		return outgoing
-	}
-	if len(outgoing) > 0 {
-		previous, ok := summarizer.SummaryMarkdown(outgoing[0])
-		if ok && strings.HasPrefix(memory.Markdown, previous) {
-			outgoing = outgoing[1:]
+	if memory.Markdown != "" {
+		if coverage := memory.Coverage(outgoing); coverage.Count > 0 {
+			outgoing = coverage.Apply(outgoing, memory.Markdown)
+		} else if memory.Projection.Count == 0 && memory.Rewritten.Count == 0 {
+			if len(outgoing) > 0 {
+				previous, ok := summarizer.SummaryMarkdown(outgoing[0])
+				if ok && strings.HasPrefix(memory.Markdown, previous) {
+					outgoing = outgoing[1:]
+				}
+			}
+			outgoing = withSharedContext(outgoing, memory.Markdown)
 		}
 	}
-	return withSharedContext(outgoing, memory.Markdown)
+	return withSharedContext(outgoing, memory.SeedMarkdown)
 }
 
 func withSharedContext(messages []ai.Message, markdown string) []ai.Message {
@@ -1107,11 +1120,13 @@ func (s *Service) finishContext(ctx context.Context, run string, metadata Metada
 
 func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run string, raw []ai.Message, observation contextObservation) error {
 	session := key.session
+	var seedMarkdown string
 	if s.SessionMemory != nil {
 		shared, err := s.SessionMemory.Read(ctx, session)
 		if err != nil || shared.HeadRun != run {
 			return err
 		}
+		seedMarkdown = shared.SeedMarkdown
 	}
 
 	rootScope := summarizer.ContextScope{
@@ -1166,7 +1181,7 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 	applyCut := observation.readToolAllowed && activeManifest != nil && activeManifest.Boundary.PrefixCount > 0
 	projected, stats := assembleProjectedMessages(
 		raw, nil, activeManifest, activeEntries, activeNotes, nil,
-		summarizer.ModeFull, applyCut, observation.readToolAllowed, scopeLabel, counter,
+		summarizer.ModeFull, applyCut, observation.readToolAllowed, scopeLabel, counter, seedMarkdown,
 	)
 	outgoing, meas, err := observation.measureHydrated(
 		ctx, projected, classCtx, modelSpec, configuredLimit, counter, policy, stats.Tokens, 0, true, false,
@@ -1294,7 +1309,7 @@ func (s *Service) settleContextMode(ctx context.Context, key backstageKey, run s
 		}
 		compactedMsgs, compactedStats := assembleProjectedMessages(
 			raw, nil, published, pubEntries, remaining, nil,
-			summarizer.ModeFull, observation.readToolAllowed, observation.readToolAllowed, "root_shared", counter,
+			summarizer.ModeFull, observation.readToolAllowed, observation.readToolAllowed, "root_shared", counter, seedMarkdown,
 		)
 		if _, compactedMeas, measErr := observation.measureHydrated(
 			ctx, compactedMsgs, classCtx, modelSpec, configuredLimit, counter, policy, compactedStats.Tokens, 0, true, false,
