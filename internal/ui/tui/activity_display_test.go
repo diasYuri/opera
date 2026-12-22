@@ -11,6 +11,20 @@ import (
 	"github.com/diasYuri/opera/internal/modules/execution"
 )
 
+func TestDirectShellResultVisibleInEveryActivityMode(t *testing.T) {
+	for _, mode := range []string{"auto", "full", "hidden"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+			m.conversation.display = mode
+			next, _ := m.Update(shellResultMsg{command: "printf output", output: "shell output\nsecond line"})
+			got := next.(model).renderConversation()
+			if !strings.Contains(got, "shell output") || !strings.Contains(got, "second line") {
+				t.Fatalf("shell output missing from history: %q", got)
+			}
+		})
+	}
+}
+
 func TestActivityDisplayProjectsTheSameRunInThreeModes(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)

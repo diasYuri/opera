@@ -155,7 +155,8 @@ func (m model) updateSessionNavigation(message sessionNavigationResult) (tea.Mod
 			m.previous = msg.id
 			m.resume = app.Request{ID: msg.id}
 			m.retryPrevious = true
-			return m, m.loadSession(msg.id, 0, branchReady)
+			m.status = "Fork ready · parent context is hidden and the conversation is empty"
+			return m, m.composer.editor.Focus()
 		}
 		m.status = "Started a new session"
 		return m, m.composer.editor.Focus()
@@ -184,7 +185,7 @@ func (m *model) changeSession(text, commandName string) tea.Cmd {
 	}
 	ctx, generation := m.navigation.begin(m.ctx, false)
 	if commandName == "/fork" {
-		m.status = "Summarizing the current session…"
+		m.status = "Preparing compact hidden context…"
 		return func() tea.Msg {
 			branch, err := lifecycle.ForkSession(ctx, id)
 			return sessionLifecycleMsg{sessionActionResult: sessionActionResult{generation, err}, command: commandName, id: branch}

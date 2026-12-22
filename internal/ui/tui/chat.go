@@ -52,6 +52,7 @@ type model struct {
 	imageProtocol          imageProtocol
 	streamBuffer           *strings.Builder
 	queuedMessages         []string
+	resumeAfterCancel      *pendingResumeMessage
 	attachments            []AttachmentPreview
 	pastedImages           []string
 	activeImagePaths       []string
@@ -106,6 +107,10 @@ type clipboardImageMsg struct {
 	data []byte
 	err  error
 }
+type clipboardTextMsg struct {
+	text string
+	err  error
+}
 type pastedImageSavedMsg struct {
 	path string
 	err  error
@@ -144,15 +149,28 @@ type ProviderModelChooser interface {
 }
 type recentSessionMsg SessionSummary
 type panelMsg struct {
-	usage         app.ContextUsage
 	text          string
 	err           error
 	title         string
 	runGeneration uint64
 }
+type compactMsg struct {
+	usage    app.ContextUsage
+	hasUsage bool
+	err      error
+}
 type Commander interface {
 	Command(context.Context, string) (string, error)
 }
+
+func belowCompactionThreshold(usage app.ContextUsage) bool {
+	contextTokens := usage.OperationalContextTokens
+	if contextTokens <= 0 {
+		contextTokens = usage.ContextTokens
+	}
+	return contextTokens > 0 && (usage.CounterVersion != "" || usage.InputTokens > 0) && usage.InputTokens < contextTokens*3/5
+}
+
 type ShellExecutor interface {
 	RunShell(context.Context, string) (string, error)
 }
@@ -460,15 +478,24 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			title = "Session details"
 		}
 		if msg.err == nil {
-			if title == "compact" {
-				m.resetUsage()
-				m.footer.usage = msg.usage
-			}
 			m.showReport(title, msg.text)
 		} else {
 			m.lastError = msg.err.Error()
 			m.openPanel("Error details", m.lastError)
 		}
+		return m, nil
+	case compactMsg:
+		m.actionPending = false
+		if msg.err != nil {
+			m.lastError = msg.err.Error()
+			m.status = summarizeError(msg.err.Error())
+			return m, nil
+		}
+		m.lastError = ""
+		if msg.hasUsage {
+			m.footer.usage = msg.usage
+		}
+		m.status = "Context compacted"
 		return m, nil
 	case shellResultMsg:
 		m.actionPending = false
@@ -487,7 +514,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastError = ""
 			m.status = "Ready"
 		}
-		m.appendEntry(conversationEntry{id: id, kind: conversationTool, toolID: id, toolName: "bash", arguments: msg.command, text: output, state: state, failed: msg.err != nil})
+		m.appendEntry(conversationEntry{id: id, kind: conversationShell, text: output, state: state, failed: msg.err != nil})
 		m.refreshConversation()
 		m.resize()
 		return m, m.composer.editor.Focus()
@@ -499,6 +526,16 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, savePastedImage(m.workspaceRoot, msg.data)
+	case clipboardTextMsg:
+		if msg.err != nil {
+			m.status = "Clipboard has no supported text or image"
+			return m, nil
+		}
+		m.composer.editor.InsertString(msg.text)
+		m.styleEditor()
+		m.sizeEditor()
+		m.status = "Pasted clipboard text"
+		return m, nil
 	case pastedImageSavedMsg:
 		if msg.err != nil {
 			m.lastError = msg.err.Error()
@@ -570,8 +607,8 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyPressMsg:
-		if msg.String() == "super+v" || msg.String() == "meta+v" {
-			return m, m.readClipboardImage()
+		if (msg.String() == "super+v" || msg.String() == "meta+v" || msg.String() == "ctrl+shift+v") && m.login == nil && !m.overlay.selecting && !m.overlay.panelOpen && m.question == nil && m.approvalForm == nil {
+			return m, m.readClipboardPaste()
 		}
 		keys := m.keyBindings()
 		if m.login != nil && m.loginPrompt != nil {
@@ -829,6 +866,10 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if text == "" {
 				return m, nil
 			}
+			if m.run.canceling && m.resumeAfterCancel != nil {
+				m.status = "A message is already queued to resume this execution"
+				return m, nil
+			}
 			m.composer.editor.Reset()
 			m.styleEditor()
 			m.sizeEditor()
@@ -840,7 +881,7 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if strings.HasPrefix(text, "!") {
 				command := strings.TrimSpace(strings.TrimPrefix(text, "!"))
 				if command == "" {
-					m.status = "Usage: !<bash command>"
+					m.status = "Usage: !<shell command>"
 					return m, m.composer.editor.Focus()
 				}
 				if m.run.stream != nil || m.approval != nil {
@@ -955,13 +996,59 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, m.start(app.Request{ID: m.previous})
 			}
-			if commandName == "/usage" || commandName == "/compact" || commandName == "/tasks" || commandName == "/agents" {
+			if commandName == "/compact" {
 				if m.previous == "" && m.run.stream == nil {
 					m.status = "No session yet"
 					return m, nil
 				}
-				if m.run.stream != nil && commandName == "/compact" {
+				if m.run.stream != nil {
 					m.status = "Compaction requires idle execution"
+					return m, nil
+				}
+				commander, ok := m.service.(Commander)
+				if !ok {
+					m.status = "Compaction is unavailable in this session"
+					return m, nil
+				}
+				m.actionPending = true
+				m.lastError = ""
+				m.status = "Checking context…"
+				id, ctx := m.previous, m.ctx
+				operationalContextTokens := m.footer.usage.OperationalContextTokens
+				if operationalContextTokens <= 0 {
+					operationalContextTokens = m.footer.usage.ContextTokens
+				}
+				browser, canReadUsage := m.service.(interface {
+					ReadSession(context.Context, string, uint64) (SessionView, error)
+				})
+				return m, func() tea.Msg {
+					if canReadUsage {
+						view, err := browser.ReadSession(ctx, id, 0)
+						usage := view.Usage
+						if usage.OperationalContextTokens <= 0 {
+							usage.OperationalContextTokens = operationalContextTokens
+						}
+						if err == nil && belowCompactionThreshold(usage) {
+							return compactMsg{usage: usage, hasUsage: true}
+						}
+					}
+					_, err := commander.Command(ctx, "/compact "+id)
+					result := compactMsg{err: err}
+					if err == nil && canReadUsage {
+						if view, readErr := browser.ReadSession(ctx, id, 0); readErr == nil {
+							result.usage = view.Usage
+							if result.usage.OperationalContextTokens <= 0 {
+								result.usage.OperationalContextTokens = operationalContextTokens
+							}
+							result.hasUsage = true
+						}
+					}
+					return result
+				}
+			}
+			if commandName == "/usage" || commandName == "/tasks" || commandName == "/agents" {
+				if m.previous == "" && m.run.stream == nil {
+					m.status = "No session yet"
 					return m, nil
 				}
 				if commander, ok := m.service.(Commander); ok {
@@ -975,11 +1062,6 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 					return m, func() tea.Msg {
 						v, e := commander.Command(m.ctx, commandName+" "+id)
 						result := panelMsg{text: v, err: e, title: strings.TrimPrefix(commandName, "/"), runGeneration: generation}
-						if browser, ok := m.service.(SessionBrowser); ok && e == nil && commandName == "/compact" {
-							if view, err := browser.ReadSession(m.ctx, id, 0); err == nil {
-								result.usage = view.Usage
-							}
-						}
 						return result
 					}
 				}
@@ -1063,6 +1145,9 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				shown := "🖼 " + path + "\n" + prompt
 				if m.run.stream != nil {
+					if m.run.canceling {
+						return m, m.queueResumeAfterCancel(prompt, shown, []string{path})
+					}
 					imageService, supported := m.service.(ImageFollowUp)
 					if !supported {
 						m.status = "Image follow-up is unavailable"
@@ -1087,6 +1172,15 @@ func (m model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				})
 			}
 			if m.run.stream != nil {
+				if m.run.canceling {
+					paths := append([]string(nil), m.pastedImages...)
+					m.pastedImages = nil
+					shown := text
+					if len(paths) > 0 {
+						shown = fmt.Sprintf("🖼 ×%d\n%s", len(paths), text)
+					}
+					return m, m.queueResumeAfterCancel(text, shown, paths)
+				}
 				if len(m.pastedImages) > 0 {
 					imageService, supported := m.service.(ImageFollowUp)
 					if !supported {

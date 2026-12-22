@@ -51,6 +51,7 @@ const (
 	conversationAssistant conversationKind = "assistant"
 	conversationThinking  conversationKind = "thinking"
 	conversationTool      conversationKind = "tool"
+	conversationShell     conversationKind = "shell"
 	conversationError     conversationKind = "error"
 	conversationSystem    conversationKind = "system"
 	conversationVisual    conversationKind = "visual-event"
@@ -701,6 +702,9 @@ func (m model) renderEntry(entry conversationEntry) string {
 		}
 		body = toolBody(entry, m.conversationWidth(), m.toolDetailsExpanded)
 		return "\n" + t.muted.Render("  "+label) + "\n" + lipgloss.NewStyle().PaddingLeft(4).Render(stateStyle.Render(body))
+	case conversationShell:
+		body = ansi.Hardwrap(safeText(entry.text), max(1, m.conversationWidth()-4), true)
+		return "\n" + t.muted.Render("  Shell · "+entry.state) + "\n" + lipgloss.NewStyle().PaddingLeft(4).Render(body)
 	case conversationError:
 		label = m.extensionRendererLabel("error", "Opera · error")
 		body = ansi.Hardwrap(safeText(summarizeError(entry.text)), max(1, m.conversationWidth()-2), true)

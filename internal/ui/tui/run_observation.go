@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type runObservation struct {
 	started      time.Time
 	generation   uint64
 	opening      bool
+	canceling    bool
 	stream       RunStream
 	ctx          context.Context
 	stop         context.CancelFunc
@@ -38,6 +40,12 @@ type runObservation struct {
 	lastSequence uint64
 	controls     int
 	terminal     *runUpdateMsg
+}
+
+type pendingResumeMessage struct {
+	text       string
+	shown      string
+	imagePaths []string
 }
 
 type runOpened struct {
@@ -75,6 +83,7 @@ func (r *runObservation) prepare(parent context.Context) {
 	r.started = time.Now()
 	r.generation++
 	r.opening = true
+	r.canceling = false
 	r.ctx, r.stop = context.WithCancel(parent)
 }
 
@@ -86,6 +95,7 @@ func (r *runObservation) detach() {
 	r.stream = nil
 	r.ctx, r.stop, r.events = nil, nil, nil
 	r.opening = false
+	r.canceling = false
 	r.lastSequence = 0
 	r.controls, r.terminal = 0, nil
 }
@@ -102,9 +112,11 @@ func (r runObservation) next() tea.Cmd {
 	}
 }
 
-func (r runObservation) cancelRun() tea.Cmd {
+func (r *runObservation) cancelRun() tea.Cmd {
+	r.canceling = true
+	stream := r.stream
 	return func() tea.Msg {
-		r.stream.Cancel()
+		stream.Cancel()
 		return nil
 	}
 }
@@ -321,7 +333,53 @@ func (m *model) interruptRun(err error) tea.Cmd {
 	if m.quitting {
 		return tea.Quit
 	}
-	return nil
+	return m.resumePendingMessage(nil)
+}
+
+func (m *model) queueResumeAfterCancel(prompt, shown string, imagePaths []string) tea.Cmd {
+	if m.run.stream == nil || !m.run.canceling {
+		return nil
+	}
+	m.resumeAfterCancel = &pendingResumeMessage{
+		text:       prompt,
+		shown:      shown,
+		imagePaths: append([]string(nil), imagePaths...),
+	}
+	m.status = "Message queued to resume after cancellation"
+	return m.composer.editor.Focus()
+}
+
+func (m *model) resumePendingMessage(result *app.Result) tea.Cmd {
+	pending := m.resumeAfterCancel
+	if pending == nil {
+		return nil
+	}
+	m.resumeAfterCancel = nil
+	canResume := m.retryPrevious
+	if result != nil && result.State == "completed" && result.ExitCode == 0 {
+		canResume = true
+	}
+	if (result != nil && result.ExitCode == 4) || m.approval != nil {
+		canResume = false
+	}
+	if !canResume {
+		m.composer.editor.SetValue(pending.text)
+		m.pastedImages = append([]string(nil), pending.imagePaths...)
+		m.styleEditor()
+		m.sizeEditor()
+		if m.approval == nil && (result == nil || result.ExitCode != 4) {
+			m.status = "Execution settled; message is ready to send"
+		}
+		if m.approval != nil {
+			return nil
+		}
+		return m.composer.editor.Focus()
+	}
+	request := m.chatRequest(pending.text)
+	request.ImagePaths = append([]string(nil), pending.imagePaths...)
+	m.activeImagePaths = append(m.activeImagePaths, request.ImagePaths...)
+	m.appendUser(pending.shown, "You")
+	return m.start(request)
 }
 
 func completionLabel(started, finished time.Time) string {
@@ -334,13 +392,16 @@ func completionLabel(started, finished time.Time) string {
 }
 
 func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
+	if errors.Is(runErr, context.Canceled) && result.ExitCode == 130 && (result.State == "aborted" || result.State == "cancelled" || result.State == "canceled") {
+		runErr = nil
+	}
 	started, finished := m.run.started, time.Now()
 	m.stopObserving()
 	removePastedImages(m.activeImagePaths, m.workspaceRoot)
 	m.activeImagePaths = nil
 	if result.State != "" {
 		m.previous = result.ID
-		m.retryPrevious = result.Approval == nil && (result.ExitCode == 4 || (result.State == "failed" || result.State == "recoverable") && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled") && result.ExitCode == 130)
+		m.retryPrevious = result.Approval == nil && (result.ExitCode == 4 || (result.State == "failed" || result.State == "recoverable") && result.ExitCode == 1 || (result.State == "cancelled" || result.State == "canceled" || result.State == "aborted") && result.ExitCode == 130)
 	}
 	m.code = result.ExitCode
 	m.approval = result.Approval
@@ -417,6 +478,9 @@ func (m *model) finishRun(result *app.Result, runErr error) tea.Cmd {
 		if cmd := m.openApproval(); cmd != nil {
 			commands = append(commands, cmd)
 		}
+	}
+	if cmd := m.resumePendingMessage(result); cmd != nil {
+		commands = append(commands, cmd)
 	}
 	m.resize()
 	if m.quitting {

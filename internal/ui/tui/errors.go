@@ -44,7 +44,7 @@ func stateLabel(state string) string {
 		return "Completed"
 	case "failed":
 		return "Failed"
-	case "cancelled", "canceled":
+	case "cancelled", "canceled", "aborted":
 		return "Cancelled · /retry to resume"
 	case "awaiting_approval", "waiting_approval":
 		return "Approval required"

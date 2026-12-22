@@ -150,7 +150,7 @@ func (m *model) styleEditor() {
 	if strings.HasPrefix(strings.TrimSpace(m.composer.editor.Value()), "!") {
 		textStyle, promptStyle = t.warning, t.warning
 	}
-	state := textarea.StyleState{Base: t.composer, Text: textStyle, Placeholder: t.muted, Prompt: promptStyle, EndOfBuffer: t.muted}
+	state := textarea.StyleState{Base: t.composer, Text: textStyle, CursorLine: textStyle, Placeholder: t.muted, Prompt: promptStyle, EndOfBuffer: t.muted}
 	styles := textarea.Styles{Focused: state, Blurred: state}
 	// A steady virtual cursor keeps idle chat free of redraw timers.
 	styles.Cursor.Blink = false

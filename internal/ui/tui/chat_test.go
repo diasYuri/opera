@@ -111,11 +111,50 @@ func TestCtrlCCancelsExecutionAndWaitsForCancelledResult(t *testing.T) {
 		t.Fatal("UI settled before the executor returned its cancellation result")
 	}
 
-	update := execution.Update{Result: &execution.Result{ID: executionStream.RunID(), State: "cancelled", ExitCode: 130}}
+	update := execution.Update{
+		Result: &execution.Result{ID: executionStream.RunID(), State: "aborted", ExitCode: 130},
+		Error:  context.Canceled,
+	}
 	nextModel, _ = m.terminalUpdate(update)
 	m = nextModel.(model)
-	if m.run.stream != nil || m.status != "Cancelled · /retry to resume" || !m.retryPrevious {
+	if m.run.stream != nil || m.status != "Cancelled · /retry to resume" || !m.retryPrevious || m.lastError != "" {
 		t.Fatalf("cancelled result did not restore the resumable chat state: status=%q retry=%v", m.status, m.retryPrevious)
+	}
+	request := m.chatRequest("continue with a new message")
+	if request.ID != executionStream.RunID() || request.ContinueFrom != "" || request.Prompt != "continue with a new message" {
+		t.Fatalf("new message did not resume the aborted execution: %+v", request)
+	}
+}
+
+func TestMessageDuringCancellationResumesAfterAbortSettles(t *testing.T) {
+	executor := &requestCaptureExecutor{}
+	m := newModel(t.Context(), executor, execution.Request{}, true)
+	m.run.prepare(m.ctx)
+	m.run.stream = testRunStream{id: "cancel-run"}
+	m.run.opening = false
+
+	next, cancel := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(model)
+	if cancel == nil || !m.run.canceling {
+		t.Fatal("Esc did not mark the execution as cancelling")
+	}
+	cancel()
+	m.composer.editor.SetValue("continue after stopping")
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(model)
+	if m.resumeAfterCancel == nil || m.resumeAfterCancel.text != "continue after stopping" || m.run.stream == nil {
+		t.Fatal("message was not held for the cancellation boundary")
+	}
+
+	cmd := m.finishRun(&execution.Result{ID: "cancel-run", State: "aborted", ExitCode: 130}, context.Canceled)
+	if !m.run.opening || cmd == nil {
+		t.Fatal("the submitted message did not start a resumed execution after cancellation")
+	}
+	if _, ok := cmd().(runOpened); !ok {
+		t.Fatal("resume command did not open the next execution")
+	}
+	if executor.request.ID != "cancel-run" || executor.request.ContinueFrom != "" || executor.request.Prompt != "continue after stopping" {
+		t.Fatalf("queued message did not resume the canceled execution: %+v", executor.request)
 	}
 }
 
@@ -443,6 +482,84 @@ func TestCompactionWarningStaysInHistory(t *testing.T) {
 	cancel()
 	if cmd() != nil {
 		t.Fatal("warning listener survived chat cancellation")
+	}
+}
+
+type compactionCommandExecutor struct {
+	terminalExecutor
+	usage       execution.ContextUsage
+	commandErr  error
+	commandText string
+	commandCall int
+	readCalls   int
+}
+
+func (e *compactionCommandExecutor) Command(_ context.Context, text string) (string, error) {
+	e.commandCall++
+	e.commandText = text
+	return "", e.commandErr
+}
+
+func (e *compactionCommandExecutor) ReadSession(context.Context, string, uint64) (SessionView, error) {
+	e.readCalls++
+	return SessionView{Usage: e.usage}, nil
+}
+
+func TestCompactCommandStaysInChatAndSkipsBelowThreshold(t *testing.T) {
+	tests := []struct {
+		name        string
+		inputTokens int64
+		commandErr  error
+		wantCalls   int
+		wantStatus  string
+	}{
+		{name: "below threshold", inputTokens: 38_399, wantStatus: "Context compacted"},
+		{name: "at threshold", inputTokens: 38_400, wantCalls: 1, wantStatus: "Context compacted"},
+		{name: "failure", inputTokens: 38_400, commandErr: errors.New("compaction failed"), wantCalls: 1, wantStatus: "compaction failed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			executor := &compactionCommandExecutor{
+				usage: execution.ContextUsage{
+					InputTokens:              test.inputTokens,
+					ContextTokens:            200_000,
+					OperationalContextTokens: 64_000,
+					CounterVersion:           "test-counter",
+				},
+				commandErr: test.commandErr,
+			}
+			m := newModel(context.Background(), executor, execution.Request{}, true)
+			m.previous = "run-1"
+			m.composer.editor.SetValue("/compact")
+
+			next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			m = next.(model)
+			if cmd == nil || !m.actionPending || m.overlay.panelOpen || m.overlay.selecting {
+				t.Fatal("compact command did not stay in the chat while starting")
+			}
+
+			next, _ = m.Update(cmd())
+			m = next.(model)
+			if m.overlay.panelOpen || m.overlay.selecting || m.actionPending {
+				t.Fatal("compact command opened a screen or remained pending")
+			}
+			if executor.commandCall != test.wantCalls {
+				t.Fatalf("compact command calls = %d, want %d", executor.commandCall, test.wantCalls)
+			}
+			if test.wantCalls > 0 && executor.commandText != "/compact run-1" {
+				t.Fatalf("compact command = %q", executor.commandText)
+			}
+			wantReads := 1
+			if test.wantCalls > 0 && test.commandErr == nil {
+				wantReads++
+			}
+			if executor.readCalls != wantReads {
+				t.Fatalf("session reads = %d, want %d", executor.readCalls, wantReads)
+			}
+			if !strings.Contains(m.status, test.wantStatus) {
+				t.Fatalf("status = %q, want it to contain %q", m.status, test.wantStatus)
+			}
+		})
 	}
 }
 

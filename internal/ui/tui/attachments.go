@@ -38,6 +38,10 @@ type ClipboardImageProvider interface {
 	ReadClipboardImage(context.Context) ([]byte, error)
 }
 
+type ClipboardTextProvider interface {
+	ReadClipboardText(context.Context) (string, error)
+}
+
 type attachmentPreviewsMsg struct {
 	items []AttachmentPreview
 	err   error
@@ -78,20 +82,30 @@ func (m model) loadAttachmentPreviews() tea.Cmd {
 	}
 }
 
-func (m model) readClipboardImage() tea.Cmd {
-	provider, ok := m.service.(ClipboardImageProvider)
-	if !ok {
-		return func() tea.Msg { return clipboardImageMsg{err: fmt.Errorf("image clipboard is unavailable")} }
+func (m model) readClipboardPaste() tea.Cmd {
+	imageProvider, canReadImage := m.service.(ClipboardImageProvider)
+	textProvider, canReadText := m.service.(ClipboardTextProvider)
+	if !canReadImage && !canReadText {
+		return func() tea.Msg { return clipboardTextMsg{err: fmt.Errorf("clipboard is unavailable")} }
 	}
 	return func() tea.Msg {
-		data, err := provider.ReadClipboardImage(m.ctx)
-		if err != nil || len(data) == 0 || len(data) > 16<<20 {
-			return clipboardImageMsg{err: fmt.Errorf("no supported image found in clipboard")}
+		if canReadText {
+			text, err := textProvider.ReadClipboardText(m.ctx)
+			if err == nil && text != "" && len(text) <= 16<<20 {
+				if cleaned := safeText(text); cleaned != "" {
+					return clipboardTextMsg{text: cleaned}
+				}
+			}
 		}
-		if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
-			return clipboardImageMsg{err: fmt.Errorf("clipboard image is not a valid PNG")}
+		if canReadImage {
+			data, err := imageProvider.ReadClipboardImage(m.ctx)
+			if err == nil && len(data) > 0 && len(data) <= 16<<20 {
+				if _, err := png.DecodeConfig(bytes.NewReader(data)); err == nil {
+					return clipboardImageMsg{data: data}
+				}
+			}
 		}
-		return clipboardImageMsg{data: data}
+		return clipboardTextMsg{err: fmt.Errorf("clipboard has no supported text or image")}
 	}
 }
 
