@@ -72,6 +72,57 @@ func configuration(t *testing.T) config.Resolved {
 	return cfg
 }
 
+func TestScopeCalibrationUsesNormalTurnsWithConversationHistory(t *testing.T) {
+	provider := agenttest.NewScriptProvider(t,
+		agenttest.TextTurn("The queue buffers pending writes."),
+		agenttest.TextTurn("The scope now includes a review of the queue."),
+	)
+	runtime, err := core.Open(t.Context(), configuration(t), core.Options{ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+		return namedProvider{provider}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeRuntime(t, runtime)
+
+	first, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Para que serve a fila?"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runtime.Service.Execute(t.Context(), execmod.Request{
+		Prompt:       "Agora faça uma revisão profunda dela.",
+		ContinueFrom: first.ID,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requests := provider.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("provider calls = %d, want one per user request", len(requests))
+	}
+	for i, request := range requests {
+		prompt := request.Context.SystemPrompt
+		if strings.Count(prompt, "# Scope calibration\n") != 1 ||
+			!strings.Contains(prompt, "verify bounded work with focused checks") ||
+			!strings.Contains(prompt, "load deep-work with skill_load") {
+			t.Fatalf("provider turn %d lacks scope calibration guidance", i+1)
+		}
+	}
+	var history strings.Builder
+	for _, message := range requests[1].Context.Messages {
+		for _, block := range message.Content {
+			history.WriteString(block.Text)
+			history.WriteByte('\n')
+		}
+	}
+	for _, expected := range []string{"Para que serve a fila?", "The queue buffers pending writes.", "Agora faça uma revisão profunda dela."} {
+		if !strings.Contains(history.String(), expected) {
+			t.Errorf("follow-up request lacks %q", expected)
+		}
+	}
+}
+
 type cancellableProvider struct {
 	*providertest.FakeProvider
 	entered chan struct{}

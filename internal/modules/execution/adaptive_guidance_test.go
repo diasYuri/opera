@@ -3,7 +3,6 @@ package execution
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -157,26 +156,6 @@ func TestApplyOperationFeedbackPreservesPromptContent(t *testing.T) {
 	}
 }
 
-func TestClearlyBoundedTaskGuidanceIsSelective(t *testing.T) {
-	if guidance := simpleTaskGuidance("What does the cache setting control?"); !strings.Contains(guidance, "retained context") {
-		t.Fatalf("simple request missing adaptive scope guidance: %q", guidance)
-	}
-	if guidance := simpleTaskGuidance("Update internal/ui/cli/chat.go to fix the label."); guidance == "" {
-		t.Fatal("single-file bounded change did not receive scope guidance")
-	}
-	for _, task := range []string{
-		"",
-		"Inspect the provider and then add tests for retry, update docs, and verify the full suite.",
-		"Audit every package\nthen summarize findings",
-		"Fix the label. Then review all translations.",
-		"Review alpha, beta, and gamma.",
-	} {
-		if guidance := simpleTaskGuidance(task); guidance != "" {
-			t.Errorf("complex/empty request received bounded-task guidance: %q", guidance)
-		}
-	}
-}
-
 func TestWorkAgentOptionPassesRepeatedFailureGuidanceToProvider(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -219,46 +198,6 @@ func TestPrepareAgentRequestStopsOnCancellation(t *testing.T) {
 	}
 	if request.Context.SystemPrompt != "base" {
 		t.Fatalf("canceled request prompt changed: %q", request.Context.SystemPrompt)
-	}
-}
-
-func TestBuildPromptAddsScopeCalibrationForBoundedRequest(t *testing.T) {
-	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
-	profile, _ := ResolveAgentProfile(AgentProfileDefault)
-	input := PromptInput{RuntimeMode: mode, AgentProfile: profile, Task: "Fix the typo in the displayed label."}
-	built := BuildPrompt(input)
-	if !strings.Contains(built.SystemPrompt, "# Scope calibration") || !strings.Contains(built.SystemPrompt, "stop when the answer or change is backed") {
-		t.Fatalf("bounded request missing scope guidance: %s", built.SystemPrompt)
-	}
-	if !slices.ContainsFunc(built.Sections, func(s PromptSection) bool { return s.ID == "scope-calibration" }) {
-		t.Fatalf("scope-calibration section missing from BuiltPrompt.Sections: %+v", built.Sections)
-	}
-	for _, task := range []string{
-		"Corrija a linha modificada no ponteiro de preview.",
-		"Fix the typo in the displayed label.",
-	} {
-		if !clearlyBoundedTask(task) {
-			t.Fatalf("clearlyBoundedTask(%q) = false, want true", task)
-		}
-	}
-	for _, task := range []string{
-		"Audit?",
-		"Check all.",
-		"Inspect the provider and then add tests for retry, update docs, and verify the full suite.",
-	} {
-		if clearlyBoundedTask(task) {
-			t.Fatalf("clearlyBoundedTask(%q) = true, want false", task)
-		}
-	}
-	broadInput := input
-	broadInput.WorkContract = broadInvestigationContractV1
-	if prompt := BuildPrompt(broadInput).SystemPrompt; strings.Contains(prompt, "# Scope calibration") {
-		t.Fatalf("broad investigation received simple-task scope guidance: %s", prompt)
-	}
-	childInput := input
-	childInput.Child = true
-	if prompt := BuildPrompt(childInput).SystemPrompt; strings.Contains(prompt, "# Scope calibration") {
-		t.Fatalf("child request received simple-task scope guidance: %s", prompt)
 	}
 }
 

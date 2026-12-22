@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/diasYuri/y/pkg/agent"
 	taskmanager "github.com/diasYuri/y/pkg/extensions/task-manager"
@@ -41,44 +40,6 @@ type investigationHit struct {
 	Operation  string `json:"operation_id"`
 	Digest     string `json:"source_digest,omitempty"`
 	FileDigest string `json:"file_digest,omitempty"`
-}
-
-func investigationContract(prompt string) string {
-	words := strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool { return !unicode.IsLetter(r) })
-	has := func(values ...string) bool {
-		return slices.ContainsFunc(words, func(word string) bool { return slices.Contains(values, word) })
-	}
-	intent := strings.ToLower(prompt)
-	seek := has("encontre", "encontrar", "ache", "achar", "localize", "localizar", "procure", "procurar", "busque", "buscar", "pesquise", "pesquisar", "find", "locate", "search", "grep") || strings.Contains(intent, "onde está") || strings.Contains(intent, "onde fica") || strings.Contains(intent, "where is") || strings.Contains(intent, "where's")
-	repo := has("codebase", "repositório", "repositorio", "repository", "repo", "workspace", "código", "codigo")
-	if seek && repo {
-		if hasInvestigationMutationIntent(words) {
-			return ""
-		}
-		if has("investigue", "investigar", "investigate", "auditoria", "auditar", "audit", "todos", "todas", "cada", "all", "every", "everywhere", "throughout", "across", "entire", "used", "uses", "usage", "usages", "usado", "usada", "usam", "usos", "utilizado", "utilizada", "referenciado", "referenciada", "exhaustivo", "exhaustive", "abrangente", "completo", "completa", "bugs", "errors", "erros", "falhas", "problemas", "vulnerabilidades", "vulnerabilities", "defects", "defeitos", "findings", "ocorrencias", "ocorrências", "references", "referencias", "referências", "inventory", "inventario", "inventário", "catalog", "catalogue", "catalogo", "catálogo", "survey", "varra", "mapeie", "mapear", "list", "liste", "listar") {
-			return broadInvestigationContractV1
-		}
-		if strings.Contains(intent, "onde está") || strings.Contains(intent, "onde fica") || strings.Contains(intent, "where is") || strings.Contains(intent, "where's") ||
-			has("the", "a", "an", "this", "that", "one", "o", "um", "uma", "este", "esta", "esse", "essa", "meu", "minha", "meus", "minhas") {
-			return pointInvestigationContractV1
-		}
-		return investigationContractV1
-	}
-	return ""
-}
-
-func hasInvestigationMutationIntent(words []string) bool {
-	for i, word := range words {
-		if word == "update" && i > 0 && slices.Contains([]string{"and", "to", "then", "please"}, words[i-1]) {
-			return true
-		}
-	}
-	return slices.ContainsFunc(words, func(word string) bool {
-		return slices.Contains([]string{
-			"add", "change", "clean", "cleanup", "create", "deprecate", "delete", "edit", "fix", "implement", "migrate", "modify", "move", "prune", "purge", "refactor", "repair", "remove", "rename", "replace", "write",
-			"adicione", "adicionar", "altere", "alterar", "apague", "apagar", "crie", "criar", "corrija", "corrigir", "desative", "desativar", "descontinue", "descontinuar", "deprecie", "depreciar", "edite", "editar", "implemente", "implementar", "limpa", "limpar", "limpe", "migre", "migrar", "modifique", "modificar", "mova", "mover", "purgue", "purgar", "refatore", "refatorar", "repare", "reparar", "remova", "remover", "renomeie", "renomear", "retire", "retirar", "substitua", "substituir", "atualize", "atualizar", "escreva", "escrever",
-		}, word)
-	})
 }
 
 func isInvestigationContract(contract string) bool {

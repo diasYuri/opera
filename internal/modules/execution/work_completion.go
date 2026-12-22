@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	contextdata "github.com/diasYuri/opera/internal/modules/context"
 	"github.com/diasYuri/opera/internal/modules/summarizer"
@@ -121,32 +120,6 @@ func workCriterionByID(work *WorkCompletion, id string) *WorkCriterion {
 	}
 	return nil
 }
-func substantialWorkContract(prompt string) string {
-	intent := strings.ToLower(prompt)
-	words := strings.FieldsFunc(intent, func(r rune) bool { return !unicode.IsLetter(r) })
-	scope := slices.ContainsFunc(words, func(word string) bool {
-		return slices.Contains([]string{"substancial", "substantial", "complexo", "complexa", "complex", "amplo", "ampla", "crosscutting", "migration", "migração", "multi", "multiplataforma", "integral", "todos", "todas", "grande"}, word)
-	})
-	scope = scope || requiresIndependentWorkReview(prompt) || len(requestedOutcomes(prompt)) > 1 ||
-		strings.Contains(intent, "de ponta a ponta") || strings.Contains(intent, "end-to-end") ||
-		strings.Contains(intent, "modo profundo") || strings.Contains(intent, "deep work")
-	if !scope {
-		return ""
-	}
-	has := func(v ...string) bool {
-		return slices.ContainsFunc(words, func(word string) bool { return slices.Contains(v, word) })
-	}
-	switch {
-	case has("corrija", "corrigir", "conserte", "consertar", "fix", "repair", "resolva", "resolver"):
-		return correctionContractV1
-	case has("implemente", "implementar", "migre", "migrar", "refatore", "refatorar", "implement", "migrate", "refactor"):
-		return implementationContractV1
-	case has("investigue", "investigar", "diagnostique", "diagnosticar", "investigate", "diagnose"):
-		return diagnosisContractV1
-	}
-	return ""
-}
-
 func writableWorkContract(contract string) bool {
 	return contract == correctionContractV1 || contract == implementationContractV1
 }

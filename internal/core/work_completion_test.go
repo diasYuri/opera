@@ -47,7 +47,7 @@ func TestSubstantialCorrectionRequiresObservedWork(t *testing.T) {
 		agenttest.TextTurn("Corrigi e verifiquei o resultado."),
 	)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Corrija o defeito substancial no cálculo."}, nil)
+	result, err := executeLegacyWork(t, ctx, runtime, "Corrija o defeito substancial no cálculo.", "correction.v1", false)
 	if err != nil || result.State != "completed" || result.Completion == nil || !strings.Contains(result.Text, "Corrigi e verifiquei") {
 		t.Fatalf("run = %+v, %v", result, err)
 	}
@@ -105,7 +105,7 @@ func TestRepeatedWorkToolsYieldRecoverableState(t *testing.T) {
 	}
 	runtime := open(t, cfg, turns...)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Corrija o defeito complexo."}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Corrija o defeito complexo.", "correction.v1", false)
 	if err == nil || !strings.Contains(err.Error(), "repeated tool calls") || result.State != "recoverable" || result.Completion == nil {
 		t.Fatalf("work cycle did not produce recoverable criteria: %+v, %v", result, err)
 	}
@@ -121,7 +121,7 @@ func TestTaskAncestorCannotCompleteWithoutWorkEvidence(t *testing.T) {
 		agenttest.TextTurn("The task name is enough."),
 	)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Corrija o erro complexo."}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Corrija o erro complexo.", "correction.v1", false)
 	if err == nil || result.State != "recoverable" || result.Completion == nil || result.Completion.VerifiedCount() != 0 {
 		t.Fatalf("unverified work was not left open: %+v, %v", result, err)
 	}
@@ -148,7 +148,7 @@ func TestAuditPagesProgressWithoutToolCycle(t *testing.T) {
 	turns = append(turns, agenttest.TextTurn("Review pending."), agenttest.TextTurn("Still pending."), agenttest.TextTurn("No verifier yet."))
 	runtime := open(t, cfg, turns...)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Revise todo o repositório."}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Revise todo o repositório.", "audit.v1", true)
 	if err == nil || !strings.Contains(err.Error(), "independent_review") || result.State != "recoverable" || result.Completion == nil || result.Completion.VerifiedCount() != 1 {
 		t.Fatalf("progressing reads did not preserve coverage: %+v, %v", result, err)
 	}
@@ -159,7 +159,7 @@ func TestWorkBudgetExhaustionReportsOpenCriteria(t *testing.T) {
 	cfg.Values["limits.worker_tokens"] = config.Value{Value: 1, Source: "test"}
 	runtime := open(t, cfg)
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Implemente a migração complexa."}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Implemente a migração complexa.", "implementation.v1", false)
 	if err == nil || !strings.Contains(err.Error(), "budget exhausted") || result.State != "recoverable" || result.Completion == nil || result.Completion.VerifiedCount() != 0 {
 		t.Fatalf("work budget did not report incomplete criteria: %+v, %v", result, err)
 	}
@@ -186,7 +186,7 @@ func TestOpenWorkCriteriaSurviveExplicitResume(t *testing.T) {
 		agenttest.TextTurn("The same explanation should be enough."),
 		agenttest.TextTurn("Nothing else is needed."),
 	)
-	stalled, err := first.Service.Execute(ctx, execmod.Request{Prompt: "Corrija o problema complexo no resultado."}, nil)
+	stalled, err := executeLegacyWork(t, ctx, first, "Corrija o problema complexo no resultado.", "correction.v1", false)
 	closeRuntime(t, first)
 	if err == nil || stalled.State != "recoverable" || stalled.Completion == nil || stalled.Completion.Criteria[0].Operation == "" || stalled.Completion.Criteria[2].Remaining == "" {
 		t.Fatalf("stalled run = %+v, %v", stalled, err)
@@ -225,7 +225,7 @@ func TestWorkPlanPreservesRefinementsAndComparesChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Corrija o defeito complexo.\n- Preserve a compatibilidade do valor calculado."}, nil)
+	result, err := executeLegacyWork(t, ctx, runtime, "Corrija o defeito complexo.\n- Preserve a compatibilidade do valor calculado.", "correction.v1", false)
 	if err != nil || result.State != "completed" || result.Completion == nil {
 		t.Fatalf("run = %+v, %v; tool outcomes: %s", result, err, runToolErrors(ctx, runtime, result.ID))
 	}
@@ -341,7 +341,7 @@ func TestAuditRejectsFourSamplesAndResumesToVerifiedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial, err := first.Service.Execute(ctx, execmod.Request{Prompt: "Analise todo o codebase."}, nil)
+	initial, err := executeLegacyWork(t, ctx, first, "Analise todo o codebase.", "audit.v1", true)
 	if err == nil || initial.State != "recoverable" || initial.Completion == nil || len(initial.Completion.Criteria) != 5 {
 		t.Fatalf("sampled audit = %+v; %v; tool outcomes: %s", initial, err, runToolErrors(ctx, first, initial.ID))
 	}
@@ -602,7 +602,7 @@ func TestIndependentPersistenceReviewRequiresCorrection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "Implemente a nova persistência."}, nil)
+	result, err := executeLegacyWork(t, ctx, runtime, "Implemente a nova persistência.", "implementation.v1", true)
 	if err != nil || result.State != "completed" || result.Completion == nil {
 		t.Fatalf("run = %+v; %v; tool outcomes: %s", result, err, runToolErrors(ctx, runtime, result.ID))
 	}
@@ -695,7 +695,7 @@ func TestDelegatedCorrectionRequiresCurrentEvidenceAndIntegratedCheck(t *testing
 		t.Fatal(err)
 	}
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), execmod.Request{Prompt: "Corrija o defeito complexo de ponta a ponta."}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Corrija o defeito complexo de ponta a ponta.", "correction.v1", false)
 	if err != nil || result.State != "completed" || result.Completion == nil || result.Completion.VerifiedCount() != 3 {
 		t.Fatalf("delegated result = %+v, %v; tools: %s", result, err, runToolErrors(t.Context(), runtime, result.ID))
 	}
@@ -762,4 +762,17 @@ func (p *delegatedCorrectionProvider) Stream(ctx context.Context, request provid
 	default:
 		return fakeEvents(ctx, request, ai.TextDelta{Text: "The integrated entrypoint passes."})
 	}
+}
+
+func executeLegacyWork(t *testing.T, ctx context.Context, runtime *core.Runtime, prompt, contract string, independent bool) (execmod.Result, error) {
+	t.Helper()
+	const id = "legacy-work"
+	service := runtime.Service
+	mustPutMetadata(t, ctx, service, id, execmod.Metadata{
+		SessionID: id, InitialPrompt: prompt, Workspace: service.Workspace, Provider: service.Provider, Model: service.Model,
+		HarnessVersion: execmod.HarnessVersion, ToolGeneration: service.WorkToolGenerationSource(),
+		WorkContract: contract, IndependentReview: independent,
+		SkillGeneration: service.Skills.CatalogFor(id).Digest,
+	})
+	return service.Execute(ctx, execmod.Request{ID: id}, nil)
 }

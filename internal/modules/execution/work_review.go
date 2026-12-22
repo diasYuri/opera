@@ -152,16 +152,6 @@ func (w *Work) requiresWorkReview(ctx context.Context, id string, metadata Metad
 	return false, nil
 }
 
-func requiresIndependentWorkReview(prompt string) bool {
-	prompt = strings.ToLower(prompt)
-	for _, term := range []string{"public contract", "contrato público", "persistence", "persistência", "efeitos duráveis", "durable effects", "schema migration", "migração do schema"} {
-		if strings.Contains(prompt, term) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) workReviewMark(ctx context.Context, runID string, metadata Metadata) (string, error) {
 	var inventory auditInventory
 	var findings []AuditFinding

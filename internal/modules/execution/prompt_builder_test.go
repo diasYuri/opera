@@ -295,7 +295,7 @@ func TestBuildPromptChildEliminatesParentConflictsAndActivatesAdversarialReview(
 		"# Delivery\n",
 		"# Tasks\n",
 		"# Delegation\n",
-		"Plan independent assignments before substantial work.",
+		"split work into independent assignments whenever the task allows it",
 		"# Independent review\n",
 	} {
 		if strings.Contains(nestedChild.SystemPrompt, avoid) {
@@ -365,9 +365,9 @@ func TestBuildPromptMainAgentBehavioralGuidance(t *testing.T) {
 		"## Accuracy and communication",
 		"Never claim a file was inspected",
 		"Be concise and direct",
-		"never guess at code you have not inspected",
-		"Keep changes proportional to the request",
-		"instead of muting assertions",
+		"inspect the sources needed for the answer",
+		"Verify the requested outcome through the affected entry points",
+		"load deep-work with skill_load",
 	} {
 		if !strings.Contains(built.StaticPrefix, want) {
 			t.Errorf("StaticPrefix missing behavioral rule %q", want)

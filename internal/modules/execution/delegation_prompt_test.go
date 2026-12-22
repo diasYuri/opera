@@ -31,36 +31,10 @@ func TestDelegationPromptFollowsRunAccess(t *testing.T) {
 			if tc.avoid != "" && strings.Contains(built.SystemPrompt, tc.avoid) {
 				t.Fatalf("prompt unexpectedly contains %q", tc.avoid)
 			}
-			if tc.name == "enabled" && (!strings.Contains(built.SystemPrompt, "subagent_review") || !strings.Contains(built.SystemPrompt, "complete DAG")) {
+			if tc.name == "enabled" && (!strings.Contains(built.SystemPrompt, "subagent_review") || !strings.Contains(built.SystemPrompt, "scoped assignments and dependencies")) {
 				t.Fatal("enabled prompt does not require planned work and explicit review")
 			}
 		})
-	}
-}
-
-func TestDelegationPromptTakeoverRulesIncludeFullReadiness(t *testing.T) {
-	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
-	profile, _ := ResolveAgentProfile(AgentProfileDefault)
-	prompt := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationPlanned}).SystemPrompt
-	for _, start := range []string{"After two invalid deliveries", "To assume an assignment with subagent_takeover"} {
-		startIndex := strings.Index(prompt, start)
-		if startIndex < 0 {
-			t.Fatalf("prompt omitted takeover rule starting with %q", start)
-		}
-		endOffset := strings.Index(prompt[startIndex:], ".")
-		if endOffset < 0 {
-			t.Fatalf("takeover rule %q has no ending punctuation", start)
-		}
-		rule := prompt[startIndex : startIndex+endOffset]
-		requirements := []string{"child-owned", "blocked or rejected", "settled", "pending or uncertain durable effects"}
-		if strings.HasPrefix(start, "After two invalid deliveries") {
-			requirements = append(requirements, "for the same assignment")
-		}
-		for _, requirement := range requirements {
-			if !strings.Contains(rule, requirement) {
-				t.Errorf("takeover rule %q omitted %q: %q", start, requirement, rule)
-			}
-		}
 	}
 }
 
@@ -81,45 +55,37 @@ func TestDelegationRequiresCompatibleToolGeneration(t *testing.T) {
 	}
 }
 
-func TestDelegationPromptStructureAndBriefingRules(t *testing.T) {
+func TestDelegationPromptKeepsObligationsAndLinksProcedure(t *testing.T) {
 	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
 	profile, _ := ResolveAgentProfile(AgentProfileDefault)
-
-	planned := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationPlanned}).SystemPrompt
-	for _, want := range []string{
-		"# Delegation",
-		"## Planning the DAG and scopes",
-		"## Writing child briefs",
-		"## Review, retry, takeover, and close",
-		"## Handling stalled progress",
-		"## Delegation recovery",
-		"Fresh child runs cannot see your conversation",
-		"never delegate understanding",
-		"never predict or fabricate results",
-		"| Situation | Action |",
-		"subagent_plan",
-		"subagent_review",
-		"subagent_retry",
-		"subagent_takeover",
-		"subagent_close",
-		"subagent_list",
-	} {
-		if !strings.Contains(planned, want) {
-			t.Errorf("planned delegation prompt missing %q", want)
+	for _, access := range []delegationAccess{delegationPlanned, delegationLegacy} {
+		prompt := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: access}).SystemPrompt
+		if !strings.Contains(prompt, "load work-coordination references/delegation.md") || !strings.Contains(prompt, "split work into independent assignments") || strings.Contains(prompt, "| Situation | Action |") {
+			t.Fatal("expected delegation procedure to be discoverable and loaded on demand")
+		}
+		if access == delegationPlanned {
+			for _, want := range []string{"subagent_review", "pending or uncertain effects", "## Delegation recovery"} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("missing supervision obligation %q", want)
+				}
+			}
 		}
 	}
+}
 
-	legacy := BuildPrompt(PromptInput{RuntimeMode: mode, AgentProfile: profile, DelegationMode: delegationLegacy}).SystemPrompt
-	for _, want := range []string{
-		"# Delegation",
-		"## When to delegate",
-		"## Writing child briefs",
-		"## Tracking and integration",
-		"Fresh children cannot see your conversation",
-		"never predict or fabricate results",
-	} {
-		if !strings.Contains(legacy, want) {
-			t.Errorf("legacy delegation prompt missing %q", want)
-		}
+func TestTaskRecoveryPromptFollowsOpenPlan(t *testing.T) {
+	mode, _ := ResolveRuntimeMode(RuntimeModeDefault)
+	profile, _ := ResolveAgentProfile(AgentProfileDefault)
+	input := PromptInput{RuntimeMode: mode, AgentProfile: profile}
+	idle := BuildPrompt(input)
+	input.HasOpenTasks = true
+	active := BuildPrompt(input)
+	if idle.StaticPrefix != active.StaticPrefix || strings.Contains(idle.SystemPrompt, "# Active task plan") {
+		t.Fatal("task recovery should be specific to an active run")
+	}
+	if !strings.Contains(active.DynamicSuffix, "Read task_list to recover") ||
+		!strings.Contains(idle.SystemPrompt, "work-coordination references/tasks.md") ||
+		strings.Contains(active.SystemPrompt, "task_refine") {
+		t.Fatal("expected recovery guidance in the prompt and task procedures in the skill")
 	}
 }

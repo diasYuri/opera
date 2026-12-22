@@ -74,47 +74,6 @@ func TestInvestigationGitFreshnessRealRepository(t *testing.T) {
 	}
 }
 
-func TestInvestigationContractClassifiesPointAndBroadRequests(t *testing.T) {
-	cases := []struct {
-		name   string
-		prompt string
-		want   string
-	}{
-		{name: "point lookup", prompt: "Encontre o easter egg no codebase", want: pointInvestigationContractV1},
-		{name: "onde fica", prompt: "Onde fica o handler no repositório?", want: pointInvestigationContractV1},
-		{name: "where's", prompt: "Where's the handler in the codebase?", want: pointInvestigationContractV1},
-		{name: "explicitly broad", prompt: "Find all easter eggs in the codebase", want: broadInvestigationContractV1},
-		{name: "plural findings", prompt: "Find vulnerabilities in the codebase", want: broadInvestigationContractV1},
-		{name: "broad English search", prompt: "Find where the old setting is used throughout the codebase", want: broadInvestigationContractV1},
-		{name: "broad Portuguese search", prompt: "Encontre onde a configuração antiga é usada no repositório", want: broadInvestigationContractV1},
-		{name: "ambiguous English request", prompt: "Find the old setting in codebase", want: pointInvestigationContractV1},
-		{name: "ambiguous Portuguese request", prompt: "Encontre a configuração antiga no repositório", want: pointInvestigationContractV1},
-		{name: "compound mutation in English", prompt: "Find and remove the deprecated flag in the codebase", want: ""},
-		{name: "update noun", prompt: "Find the update handler in the codebase", want: pointInvestigationContractV1},
-		{name: "update verb", prompt: "Find and update the handler in the codebase", want: ""},
-		{name: "compound mutation in Portuguese", prompt: "Encontre e remova a flag obsoleta no codebase", want: ""},
-		{name: "clean up mutation", prompt: "Find and clean up the deprecated flag in the codebase", want: ""},
-		{name: "prune mutation", prompt: "Find the stale helper throughout the codebase and prune it", want: ""},
-		{name: "refactor mutation", prompt: "Find and refactor the helper in the codebase", want: ""},
-		{name: "repair mutation", prompt: "Find and repair the helper in the codebase", want: ""},
-		{name: "Portuguese refactor mutation", prompt: "Encontre e refatore a função no repositório", want: ""},
-		{name: "deprecate mutation", prompt: "Find the old command in the codebase and deprecate it", want: ""},
-		{name: "Portuguese cleanup mutation", prompt: "Encontre e limpe a flag obsoleta no repositório", want: ""},
-		{name: "audit remains separate", prompt: "Find an easter egg", want: ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := substantialWorkContract(tc.prompt)
-			if got == "" {
-				got = investigationContract(tc.prompt)
-			}
-			if got != tc.want {
-				t.Fatalf("investigationContract(%q) = %q, want %q", tc.prompt, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestInvestigationUntrackedQuotedPaths(t *testing.T) {
 	paths := investigationUntrackedPaths("## main\n?? \"dir/\\303\\251 space.txt\"\n?? plain name \n")
 	if len(paths) != 2 || paths[0] != "dir/é space.txt" || paths[1] != "plain name " {

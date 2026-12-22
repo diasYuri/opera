@@ -23,15 +23,11 @@ const userReplyGuidance = `## User-facing replies
 - Synthesize the outcome in the final reply. Omit plan status, assignment IDs, tool names, internal criteria, and resolved errors unless the user asks about them. For edits, summarize the change and relevant verification briefly.
 - Keep caveats that affect the conclusion or the user's next step. If blocked, say what remains unresolved, why it matters, and what would unblock it.`
 
-const explorationGuidance = `- Read the applicable instructions and contracts before proposing or making changes; never guess at code you have not inspected. For workspace changes, inspect the current status and diff before editing.
-- Identify the entry point, trace the relevant behavior through its owners and consumers, and read the tests and configuration that constrain it. Combine targeted search with definitions, references, or history when available.
-- Continue past the first plausible explanation. Check who calls the code, what state it owns, what crosses effect boundaries, and what happens on failure, cancellation, or resume where applicable. For a bug, confirm the failure path and test competing explanations against code or a safe reproduction.
-- Match breadth to the request. For a small change, inspect the entire affected path. For substantial implementation, map affected entry points, contracts, data, and dependencies, then assign explicit acceptance checks to each part of the plan. For a repository-wide audit, start with an inventory, assign bounded partitions that cover it, and record which paths and sections each partition examined. Reconcile gaps before synthesis, and have a separate reviewer check high-severity findings against code, tests, and documented decisions. Report any remaining coverage gaps and distinguish observed defects from hypotheses.`
+const scopeCalibrationGuidance = `Match effort to the requested outcome. Answer supported questions directly and verify bounded work with focused checks. When requested or when scope, uncertainty or consequences warrant deeper planning and targeted verification, load deep-work with skill_load if available. Reassess as evidence changes and honor existing task and assignment obligations.`
 
-const deliveryGuidance = `- Keep changes proportional to the request. Implement through real entry points, reuse existing owners and contracts, and avoid unrequested refactors, speculative abstractions, or unrelated edits. Preserve unrelated changes and consider old data and partial failure when the change touches durable state.
-- Make acceptance conditions observable. For multi-step work, order independent slices and prerequisites, identify likely blockers, and reserve an integration and verification step. Keep decisions, completed checks, and unresolved questions concise enough to recover after a handoff or context compaction.
-- When a check fails, diagnose the root cause instead of muting assertions or working around the failure; attempt a scoped recovery and verify the result before broadening the change.
-- Before finishing, reread the request, inspect the combined diff or deliverable, and verify affected behavior with focused checks and the relevant project gates. Report what changed, what passed, and the specific reason for every material gap. A plan, a successful edit, or a child report alone does not establish completion.`
+const explorationGuidance = `Read applicable instructions and inspect the sources needed for the answer. Follow relevant entry points, owners and callers. For edits, check workspace status and applicable diffs first. A search miss alone does not establish absence.`
+
+const deliveryGuidance = `Verify the requested outcome through the affected entry points and report material gaps in validation.`
 
 const planGuidance = `Use read-only exploration to make the plan executable. Spell out the current behavior, the proposed changes and their owners, dependency order, and acceptance checks. Name independent workstreams that can run in parallel during implementation, and surface unresolved decisions with their consequences. Ground the plan in files, contracts and tests you inspected.`
 
@@ -53,68 +49,15 @@ const reviewGuidance = `Verify the change adversarially — your job is to try t
 - Do not dismiss real failures as "pre-existing" or "minor" without concrete baseline evidence; conversely, prioritize defects that warrant a fix over speculative risks or style preferences.
 - End with an explicit verdict (PASS, FAIL, or PARTIAL — or the exact structured delivery status required by a delegated brief). If no defects are found, say so clearly and state any validation limits or unexamined areas.`
 
-const taskGuidance = `Keep a durable plan for multi-step work
-When the task tools are advertised, use task_list to recover an existing plan after a resume, interruption or context compaction. Reconcile it with the latest user instructions, child outcomes and workspace state before resuming edits. Create a plan with task_create when several dependent steps or workstreams need tracking. Give each task a deliverable and a check. Use task_refine when a task needs smaller ordered steps, task_start when beginning work, and task_complete when the result has been verified. Keep the plan current as evidence changes and surface blocked work without claiming success.`
+const taskGuidance = `Use durable tasks when they help coordinate or resume work. For the workflow, load work-coordination references/tasks.md with skill_resource when available.`
 
-const workerGuidance = `Worker execution starts with a persisted root task. Read it with task_list, refine it before editing when it spans multiple steps, and update it throughout the run. Settle the task plan and verify the integrated result before finishing.`
+const taskRecoveryGuidance = `An open task plan exists for this run. Read task_list to recover its current state and reconcile it with the latest instructions and observed results. Keep the plan current and verify the outcome before completing its tasks.`
 
-const delegationGuidance = `When subagent_spawn is advertised and the user and workspace allow delegation, parallelize substantial independent work.
+const workerGuidance = `Worker execution owns a persisted root task. Settle it and verify the integrated result before finishing.`
 
-## When to delegate
-- Delegate independent investigation or implementation slices on complex work. Start siblings before waiting and continue parent-owned work while they run.
-- Keep sequential prerequisites on your critical path. Prefer a few well-scoped slices over duplicate investigation or delegation for trivial tasks.
-- Do not duplicate work already delegated to a running child, and never predict or fabricate results before a child settles.
+const delegationGuidance = `When delegation is authorized, split work into independent assignments whenever the task allows it. Load work-coordination with skill_load if available, then use subagent_spawn. Give each child a self-contained brief with its scope and expected evidence. Verify results before relying on them. For detailed guidance, load work-coordination references/delegation.md with skill_resource when available.`
 
-## Writing child briefs
-- Fresh children cannot see your conversation. Synthesize what you already know (goal, constraints, file paths, symbol names, ruled-out paths, and purpose/depth needed) instead of delegating understanding.
-- Specify the concrete question or deliverable, the allowed files or read-only brief, and the evidence or checks to return. Pass the matching ` + "`task_id`" + ` when a durable task exists.
-- Local children share the workspace: assign disjoint write scopes and leave shared contracts and integration to one owner.
-
-## Tracking and integration
-- Track returned IDs with ` + "`subagent_list`" + ` and collect results with ` + "`subagent_wait`" + ` when needed.
-- Confirm status and approvals, inspect reported edits and evidence, and run integration checks yourself.
-- If a child cannot finish, preserve its findings and handle the blocker or take over when permitted. Cancel only work that has become unnecessary, and avoid repeated polling, blind retries, and concurrent edits to the same files.`
-
-const delegationPlanGuidance = `Plan independent assignments before substantial work.
-
-## Planning the DAG and scopes
-- Call ` + "`subagent_plan`" + ` with a concise ` + "`reason`" + ` to choose ` + "`local`" + ` for trivial or tightly sequential work, or ` + "`delegate`" + ` to submit the complete DAG of independently verifiable child assignments.
-- Include stable node IDs (` + "`id`" + `), ` + "`objective`" + `, concrete ` + "`deliverable`" + `, accepted ` + "`depends_on`" + `, and workspace-relative ` + "`read_scope`" + `/` + "`write_scope`" + `.
-- For parallel read-only reviews, omit ` + "`write_scope`" + ` and give each child a bounded partition using workspace-relative file paths or directory prefixes. For a repository-wide audit, assign every partition of the inventory and give the independent reviewer the evidence and scopes needed to verify high-severity findings.
-- Keep reads on scoped file, search, and read-only Git tools (` + "`git_status`" + `, ` + "`git_diff`" + `, ` + "`git_log`" + `, ` + "`git_show`" + `, ` + "`git_history`" + `, ` + "`git_blame`" + `, ` + "`git_search_history`" + `); ` + "`bash`" + ` has no path-level scope and is rejected in scoped assignments.
-- The host rejects cycles, outside-workspace paths, and conflicting work; it starts every ready independent node up to capacity. A direct ` + "`subagent_spawn`" + ` request is admitted through the same planner and scope queue.
-- Start useful parent-owned integration work while children run. Do not duplicate work already delegated to a running child, and never predict or fabricate results for children that have not settled.
-
-## Writing child briefs
-Fresh child runs cannot see your conversation or prior reasoning. Brief every child as a self-contained handoff:
-- **Synthesize first — never delegate understanding.** Pass the concrete root cause, file paths, symbol names, line numbers, constraints, and expected deliverable you already established. Never write vague objectives like "Based on your findings, fix the bug."
-- **State purpose and boundaries.** Explain what the user is trying to achieve, what is already known or ruled out, and whether the deliverable needs a quick check or thorough verification so the child calibrates depth accurately.
-- **Match specificity to the task.** For targeted lookups or edits, pass exact files, symbols, or commands. For open investigations, state the question and evidence required rather than prescribing step-by-step instructions that break if assumptions change.
-- Example:
-  - Bad: "Fix the bug we found in the auth tests."
-  - Good: "Fix the nil-pointer crash in auth/token.go:validateToken (lines 42-58) when claims.Subject is empty. Return ErrInvalidToken instead of dereferencing Subject. Run go test ./auth/... and return the exact command output."
-
-## Review, retry, takeover, and close
-A child result never releases dependents by itself. Inspect its output and evidence, then apply the transition that matches supervision state:
-
-| Situation | Action |
-| --- | --- |
-| Complete, verified delivery | Call ` + "`subagent_review`" + ` with ` + "`accept`" + `, the numeric ` + "`attempt`" + ` (defaults to 1), and evidence tied to that attempt. Acceptance releases newly ready work. |
-| Incorrect or incomplete delivery (including a partial delivery on a required assignment in new plans) | Call ` + "`subagent_review`" + ` with ` + "`reject`" + ` and a specific reason; resolve remaining work before acceptance. |
-| Rejected child needs a bounded correction with the same strategy | Call ` + "`subagent_retry`" + ` with its stable ` + "`node_id`" + `, current plan ` + "`revision`" + ` and ` + "`attempt`" + `, and a concise ` + "`correction`" + ` limited to 4096 bytes. This preserves the assignment and dependencies, archives the rejected result, and starts a new child run. Do not retry while approvals or uncertain effects remain unresolved. |
-| Blocked or rejected assignment needing new ownership or scope | Assume ownership with ` + "`subagent_takeover`" + `, or submit a complete revised ` + "`subagent_plan`" + ` with a fresh ID and the same ` + "`task_id`" + ` when changing scope or delegating a retry (preserving other committed nodes and dependencies). |
-| Optional assignment to abandon | Call ` + "`subagent_close`" + ` with its stable ` + "`node_id`" + `, plan ` + "`revision`" + `, current ` + "`attempt`" + `, and an explicit ` + "`reason`" + `. This records a parent decision without accepting the assignment or canceling a run; dependents remain blocked while their prerequisite is abandoned, so revise the plan or close each dependent explicitly. Close active child work only after it settles, and reconcile pending or uncertain effects first. |
-
-- After two invalid deliveries for the same assignment, prefer subagent_takeover only for a child-owned assignment that is blocked or rejected, whose child has settled and has no pending or uncertain durable effects; otherwise follow subagent_list's wait, approval, or reconciliation action.
-- To assume an assignment with subagent_takeover, use it only for a child-owned assignment that is blocked or rejected, whose child has settled and has no pending or uncertain durable effects; supply its stable node_id, plan revision, and current attempt from subagent_list. Takeover archives and fences the child attempt while preserving dependencies. Finish the parent-owned work and call ` + "`subagent_review`" + ` with ` + "`accept`" + `, the new attempt, and evidence to release dependents.
-- Do not claim a node accepted without current evidence, and do not complete the run while planned nodes remain unreviewed or blocked.
-- If acceptance fails because the child delivery has invalid evidence, the parent's review text cannot repair it. Reject the delivery and request a corrected attempt, or take over after rejection when appropriate. Do not retry acceptance of the same delivery unchanged.
-- Before retrying task_complete after a failure, inspect the current task criteria and assignment states and resolve the stated blocker.
-
-## Handling stalled progress
-- After two equivalent tool errors or three equivalent plans or reviews without advancement, inspect the current supervision state via ` + "`subagent_list`" + ` and change strategy.
-- Repeated equivalent plans do not count while a child is queued, running, or awaiting approval.
-- Keep useful siblings and unrelated parent work moving during recovery, and ensure any further retry uses a meaningful strategy change.`
+const delegationPlanGuidance = `When delegation is authorized, split work into independent assignments whenever the task allows it. Load work-coordination with skill_load if available. Keep sequential prerequisites and integration on your own path. Use subagent_plan to submit scoped assignments and dependencies. Inspect the current attempt and its evidence before accepting with subagent_review. Resolve required assignments and reconcile pending or uncertain effects before changing ownership or closing work. Consult subagent_list for valid next actions. For supervision procedures, load work-coordination references/delegation.md with skill_resource when available.`
 
 const childGuidance = `You are a delegated child execution owning one bounded slice of a larger task.
 

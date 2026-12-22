@@ -31,22 +31,24 @@ type Memory struct {
 }
 
 type Context struct {
-	Markdown   string
-	Projection Projection
-	Rewritten  Projection `json:",omitzero"`
-	HeadRun    string     `json:",omitempty"`
-	CommitID   string     `json:",omitempty"`
-	Base       string     `json:",omitempty"`
-	Version    uint64     `json:"-"`
+	Markdown     string
+	SeedMarkdown string `json:"seed_markdown,omitempty"`
+	Projection   Projection
+	Rewritten    Projection `json:",omitzero"`
+	HeadRun      string     `json:",omitempty"`
+	CommitID     string     `json:",omitempty"`
+	Base         string     `json:",omitempty"`
+	Version      uint64     `json:"-"`
 }
 
 // ContentID binds a private projection to the shared context it summarized.
 func (c Context) ContentID() string {
 	raw, _ := json.Marshal(struct {
-		Markdown   string
-		Projection Projection
-		Rewritten  Projection
-	}{c.Markdown, c.Projection, c.Rewritten})
+		Markdown     string
+		SeedMarkdown string `json:"seed_markdown,omitempty"`
+		Projection   Projection
+		Rewritten    Projection
+	}{c.Markdown, c.SeedMarkdown, c.Projection, c.Rewritten})
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
@@ -92,7 +94,14 @@ func (m Memory) Materialize(ctx context.Context, session string) error {
 		if err != nil {
 			return err
 		}
-		if err := m.File.WriteContext(ctx, session, value.Markdown); err != nil {
+		content := value.Markdown
+		if value.SeedMarkdown != "" {
+			content = value.SeedMarkdown
+			if value.Markdown != "" {
+				content += "\n\n" + value.Markdown
+			}
+		}
+		if err := m.File.WriteContext(ctx, session, content); err != nil {
 			return fmt.Errorf("publish context.md: %w", err)
 		}
 		latest, err := m.Read(ctx, session)

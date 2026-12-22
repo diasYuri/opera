@@ -7,7 +7,7 @@ type Command struct{ Name, Usage, Description string }
 var Commands = []Command{
 	{"/new", "/new", "Start a clean conversation"},
 	{"/clear", "/clear", "Clear the current conversation and start a new one"},
-	{"/fork", "/fork", "Start a new session with a summary of this conversation"},
+	{"/fork", "/fork", "Start a clean session with compact hidden context"},
 	{"/mode", "/mode [name]", "Choose the runtime mode for future requests"},
 	{"/plan", "/plan", "Toggle the plan runtime mode for future requests"},
 	{"/review", "/review [task]", "Review workspace changes using the reviewer agent profile"},

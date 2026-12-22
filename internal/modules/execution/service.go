@@ -401,6 +401,14 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 	if metadata.ParentID != "" {
 		childTaskID = metadata.TaskID
 	}
+	hasOpenTasks := false
+	if metadata.ParentID == "" && s.Work != nil && toolAllowed(mode.Tools, "task_list") && toolAllowed(profile.Tools, "task_list") {
+		var err error
+		hasOpenTasks, err = s.Work.hasOpenTasks(ctx, id)
+		if err != nil {
+			return agent.RunRequest{}, 1, fmt.Errorf("inspect active task plan: %w", err)
+		}
+	}
 	builtPrompt := BuildPrompt(PromptInput{
 		WorkspaceRoot:     s.Workspace,
 		Environment:       s.collectPromptEnvironment(),
@@ -413,6 +421,7 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		WorkContract:      metadata.WorkContract,
 		IndependentReview: metadata.IndependentReview,
 		SessionContext:    sessionContext,
+		HasOpenTasks:      hasOpenTasks,
 		Worker:            metadata.Worker && s.Work != nil,
 		Child:             metadata.ParentID != "",
 		ChildTaskID:       childTaskID,

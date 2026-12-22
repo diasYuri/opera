@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/diasYuri/opera/internal/modules/summarizer"
 	"github.com/diasYuri/y/pkg/ai"
@@ -264,55 +263,4 @@ func (w *Work) prepareAgentRequest(ctx context.Context, request *providers.Strea
 	}
 	request.Context.SystemPrompt = applyOperationFeedback(request.Context.SystemPrompt, feedback)
 	return nil
-}
-
-func clearlyBoundedTask(task string) bool {
-	task = strings.TrimSpace(task)
-	if task == "" || len([]rune(task)) > 220 || strings.ContainsAny(task, ",;\r\n") {
-		return false
-	}
-	words := strings.Fields(task)
-	if len(words) > 32 {
-		return false
-	}
-	tokens := make([]string, 0, len(words))
-	for _, word := range words {
-		cleaned := strings.TrimFunc(strings.ToLower(word), func(r rune) bool {
-			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-		})
-		if cleaned != "" {
-			tokens = append(tokens, cleaned)
-		}
-	}
-	for i, token := range tokens {
-		if slices.Contains([]string{
-			"and", "then", "also", "plus", "e", "depois", "também", "tambem",
-			"multiple", "several", "every", "all", "across", "throughout",
-			"entire", "whole", "todos", "todas", "cada", "inteiro", "abrangente",
-			"compare", "review", "audit", "investigate", "analyze", "analyse",
-		}, token) {
-			return false
-		}
-		if i+1 < len(tokens) {
-			bigram := token + " " + tokens[i+1]
-			if bigram == "all of" || bigram == "além disso" || bigram == "alem disso" {
-				return false
-			}
-		}
-	}
-	sentenceEndings := 0
-	for _, word := range words {
-		word = strings.TrimRight(word, "\"')]")
-		if strings.HasSuffix(word, ".") || strings.HasSuffix(word, "?") || strings.HasSuffix(word, "!") {
-			sentenceEndings++
-		}
-	}
-	return sentenceEndings <= 1
-}
-
-func simpleTaskGuidance(task string) string {
-	if !clearlyBoundedTask(task) {
-		return ""
-	}
-	return "For this bounded request, scale exploration, retained context, edits, and verification to what the request needs. Inspect the directly relevant code and contract, keep only context needed to support the result, and stop when the answer or change is backed by sufficient evidence. Expand only when ambiguity, dependencies, or a failing check requires it. For truncated output, narrow the next read instead of repeating the same broad call."
 }

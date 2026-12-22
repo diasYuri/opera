@@ -107,6 +107,9 @@ func TestContextMeasurementHydratedAccountsOnceAndBuildsUsage(t *testing.T) {
 	if got.Usage.ContextTokens != 200_000 {
 		t.Fatalf("Usage.ContextTokens = %d, want 200000", got.Usage.ContextTokens)
 	}
+	if got.Usage.OperationalContextTokens != got.Window.OperationalContextTokens() {
+		t.Fatalf("Usage.OperationalContextTokens = %d, want %d", got.Usage.OperationalContextTokens, got.Window.OperationalContextTokens())
+	}
 	if !got.Usage.Estimated {
 		t.Fatal("expected local heuristic usage to report Estimated=true")
 	}

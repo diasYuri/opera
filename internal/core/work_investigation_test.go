@@ -58,7 +58,7 @@ func TestRepositoryInvestigationRequiresDirectEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeRuntime(t, runtime)
-			result, err := runtime.Service.Execute(t.Context(), app.Request{Prompt: "Investigue o codebase para encontrar o easter egg de heroi"}, nil)
+			result, err := executeLegacyWork(t, t.Context(), runtime, "Investigue o codebase para encontrar o easter egg de heroi", "investigation.coverage.v1", false)
 			if result.Completion == nil || result.Completion.Contract != "investigation.coverage.v1" {
 				t.Fatalf("request did not activate investigation: %+v, %v", result, err)
 			}
@@ -109,7 +109,7 @@ func TestPointRepositoryLookupCompletesFromPositiveEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeRuntime(t, runtime)
-	result, err := runtime.Service.Execute(t.Context(), app.Request{Prompt: "Encontre o easter egg no codebase"}, nil)
+	result, err := executeLegacyWork(t, t.Context(), runtime, "Encontre o easter egg no codebase", "investigation.point.v1", false)
 	if err != nil || result.State != "completed" || result.Completion == nil || result.Completion.Contract != "investigation.point.v1" || result.Completion.VerifiedCount() != 1 {
 		t.Fatalf("point lookup completion: %+v, %v, tool outcomes: %s", result, err, runToolErrors(t.Context(), runtime, result.ID))
 	}
@@ -153,7 +153,7 @@ func TestBroadInvestigationReportsVerifiedPartialCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, firstErr := firstRuntime.Service.Execute(ctx, app.Request{Prompt: "Find all references in the codebase"}, nil)
+	first, firstErr := executeLegacyWork(t, ctx, firstRuntime, "Find all references in the codebase", "investigation.coverage.v1", false)
 	if firstErr == nil || first.State != "recoverable" {
 		t.Fatalf("initial checkpoint = %+v, %v", first, firstErr)
 	}
@@ -204,7 +204,7 @@ func TestPreInvestigationCriteriaCheckpointResumesWithLegacyRecordArguments(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := firstRuntime.Service.Execute(ctx, app.Request{Prompt: "Encontre a flag principal no codebase"}, nil)
+	first, err := executeLegacyWork(t, ctx, firstRuntime, "Encontre a flag principal no codebase", "investigation.point.v1", false)
 	if err == nil || first.State != "recoverable" || first.Completion == nil || first.Completion.Contract != appPointInvestigationContract {
 		closeRuntime(t, firstRuntime)
 		t.Fatalf("initial checkpoint = %+v, %v", first, err)
@@ -260,7 +260,7 @@ func TestPreCriteriaBroadCheckpointRetainsGitTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, _ := firstRuntime.Service.Execute(ctx, app.Request{Prompt: "Find batman in codebase"}, nil)
+	first, _ := executeLegacyWork(t, ctx, firstRuntime, "Find batman in codebase", "investigation.v1", false)
 	metadata, err := firstRuntime.Service.Metadata(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)

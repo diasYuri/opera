@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/diasYuri/y/pkg/agent"
 	"github.com/diasYuri/y/pkg/tools"
@@ -48,23 +47,6 @@ type AuditChange struct {
 	Revision uint64 `json:"revision"`
 	Path     string `json:"path"`
 	Kind     string `json:"kind"`
-}
-
-func auditContract(prompt string) string {
-	words := strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool { return !unicode.IsLetter(r) })
-	review := slices.ContainsFunc(words, func(word string) bool {
-		return slices.Contains([]string{"audit", "auditoria", "audite", "auditar", "review", "analise", "analisar", "revise", "revisar"}, word)
-	})
-	total := slices.ContainsFunc(words, func(word string) bool {
-		return slices.Contains([]string{"todo", "toda", "inteiro", "inteira", "whole", "entire", "all", "completa", "completo"}, word)
-	})
-	repository := slices.ContainsFunc(words, func(word string) bool {
-		return slices.Contains([]string{"repositório", "repository", "repo", "codebase", "workspace"}, word)
-	})
-	if review && total && repository {
-		return auditContractV1
-	}
-	return ""
 }
 
 func (s *Service) refreshAudit(ctx context.Context, runID string) error {

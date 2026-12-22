@@ -119,10 +119,11 @@ func ContextUsageFromWindow(window summarizer.Window) ContextUsage {
 	spec := window.Counter
 	version := formatCounterVersion(spec)
 	return ContextUsage{
-		InputTokens:    window.InputTokens,
-		ContextTokens:  window.ContextTokens,
-		Estimated:      !spec.Exact || window.UnknownWindow,
-		CounterVersion: version,
+		InputTokens:              window.InputTokens,
+		ContextTokens:            window.ContextTokens,
+		OperationalContextTokens: window.OperationalContextTokens(),
+		Estimated:                !spec.Exact || window.UnknownWindow,
+		CounterVersion:           version,
 	}
 }
 

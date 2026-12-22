@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/diasYuri/opera/internal/adapters/context/filesystem"
+	"github.com/diasYuri/opera/internal/adapters/platform"
 	"github.com/diasYuri/opera/internal/modules/configuration"
 	"github.com/diasYuri/opera/internal/modules/execution"
 )
@@ -35,10 +35,7 @@ func (r *Runtime) Steer(id, text string) error { return r.Service.Steer(id, text
 
 // RunShell executes an explicitly submitted composer command in the configured workspace.
 func (r *Runtime) RunShell(ctx context.Context, command string) (string, error) {
-	cmd := exec.CommandContext(ctx, "bash", "-c", command)
-	cmd.Dir = r.cfg.Paths.Workspace
-	output, err := cmd.CombinedOutput()
-	return string(output), err
+	return platform.RunShell(ctx, r.cfg.Paths.Workspace, command)
 }
 
 func (r *Runtime) SetContextPaths(paths []string) {

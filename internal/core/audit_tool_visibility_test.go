@@ -15,12 +15,11 @@ import (
 
 func TestOrdinaryAndNonAuditCheckpointResumeHideAuditToolsFromProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		prompt     string
-		workActive bool
+		name   string
+		prompt string
 	}{
 		{name: "ordinary checkpoint", prompt: "Corrija uma linha de texto."},
-		{name: "non-audit work checkpoint", prompt: "Corrija o defeito substancial no cálculo.", workActive: true},
+		{name: "complex request checkpoint", prompt: "Corrija o defeito substancial no cálculo."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -40,13 +39,10 @@ func TestOrdinaryAndNonAuditCheckpointResumeHideAuditToolsFromProvider(t *testin
 				t.Fatalf("initial checkpoint = %+v, %v", initial, err)
 			}
 			metadata, err := first.Service.Metadata(ctx, initial.ID)
-			if err != nil || (metadata.WorkContract != "") != tc.workActive {
+			if err != nil || metadata.WorkContract != "" {
 				t.Fatalf("checkpoint work contract = %q, error = %v", metadata.WorkContract, err)
 			}
 			assertNoAuditToolsInProviderRequest(t, firstProvider.Requests())
-			if tc.workActive {
-				assertProviderRequestHasTool(t, firstProvider.Requests(), "task_criteria")
-			}
 			closeRuntime(t, first)
 
 			resumeProvider := &visibilityCapturingProvider{FakeProvider: providertest.NewFakeProvider()}
@@ -65,9 +61,6 @@ func TestOrdinaryAndNonAuditCheckpointResumeHideAuditToolsFromProvider(t *testin
 				t.Fatalf("resume = %+v, %v", result, err)
 			}
 			assertNoAuditToolsInProviderRequest(t, resumeProvider.requests)
-			if tc.workActive {
-				assertProviderRequestHasTool(t, resumeProvider.requests, "task_criteria")
-			}
 		})
 	}
 }
@@ -82,18 +75,6 @@ func (*visibilityCapturingProvider) ID() string { return "openai" }
 func (p *visibilityCapturingProvider) Stream(ctx context.Context, request providers.StreamRequest) (providers.EventStream, error) {
 	p.requests = append(p.requests, request)
 	return fakeEvents(ctx, request, ai.TextDelta{Text: "A alteração aprovada foi concluída."})
-}
-
-func assertProviderRequestHasTool(t *testing.T, requests []providers.StreamRequest, name string) {
-	t.Helper()
-	for _, request := range requests {
-		for _, tool := range request.Context.Tools {
-			if tool.Name == name {
-				return
-			}
-		}
-	}
-	t.Fatalf("provider did not receive required tool %q", name)
 }
 
 func assertNoAuditToolsInProviderRequest(t *testing.T, requests []providers.StreamRequest) {

@@ -77,6 +77,19 @@ func (w *Work) Tasks(ctx context.Context, id string) (taskmanager.Snapshot, erro
 	err = json.Unmarshal(doc.Data, &snap)
 	return snap, err
 }
+func (w *Work) hasOpenTasks(ctx context.Context, id string) (bool, error) {
+	snapshot, err := w.Tasks(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	for _, task := range snapshot.Tasks {
+		if task.Status != taskmanager.StatusCompleted {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (w *Work) CopyTasks(ctx context.Context, from, to string) error {
 	snap, err := w.Tasks(ctx, from)
 	if err != nil {

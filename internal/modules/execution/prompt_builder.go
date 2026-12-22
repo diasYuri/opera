@@ -36,6 +36,7 @@ type PromptInput struct {
 	WorkContract      string
 	IndependentReview bool
 	SessionContext    SessionContextPrompt
+	HasOpenTasks      bool
 	Worker            bool
 	Child             bool
 	ChildTaskID       string
@@ -80,6 +81,7 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	builder.addStatic("runtime-mode", "# Runtime mode", mode.PromptInstructions)
 	builder.addStatic("agent-profile:"+profile.ID, "# Agent profile", profile.PromptInstructions)
 	builder.addStatic("agent-profile-context:"+profile.ID, "## Profile context", profile.ContextInstructions)
+	builder.addStaticWhen(!input.Child, "scope-calibration", "# Scope calibration", scopeCalibrationGuidance)
 	builder.addStatic("exploration", "# Exploration", explorationGuidance)
 	if workflowID, workflowHeading, workflowBody := workflowSection(input); workflowID != "" {
 		builder.addStatic(workflowID, workflowHeading, workflowBody)
@@ -102,6 +104,7 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 		env.WorkspaceRoot = input.WorkspaceRoot
 	}
 	builder.addDynamic("environment", "# Environment", formatPromptEnvironment(env))
+	builder.addDynamicWhen(hasTasks && !input.Child && input.HasOpenTasks, "task-recovery", "# Active task plan", taskRecoveryGuidance)
 	if contractBody := workContractGuidance(input.WorkContract); contractBody != "" {
 		builder.addDynamic("work-contract:"+input.WorkContract, "# Work contract", contractBody)
 	}
@@ -112,12 +115,6 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	builder.addDynamic("skill-catalog", "# Available skills", input.SkillCatalog)
 	builder.addDynamic("skill-instructions", "# Active skill instructions", input.SkillInstructions)
 	builder.addDynamicWhen(input.SessionContext.Enabled, "session-context", sessionContextSectionHeading, sessionContextGuidanceBody(input.SessionContext.AllowNoteTool, input.SessionContext.AllowReadTool))
-	if !input.Child && input.WorkContract != broadInvestigationContractV1 && input.WorkContract != auditContractV1 {
-		if scopeGuidance := simpleTaskGuidance(input.Task); scopeGuidance != "" {
-			builder.addDynamic("scope-calibration", "# Scope calibration", scopeGuidance)
-		}
-	}
-
 	task := input.Task
 	if task != "" {
 		task = mode.PromptPrefix + profile.PromptPrefix + task

@@ -94,13 +94,13 @@ func TestBuildPromptFollowsExecutionRoleAndToolAccess(t *testing.T) {
 		delegation  delegationAccess
 		want        string
 	}{
-		{"coding", defaultMode, defaultProfile, false, false, "", delegationPlanned, "exploration,delivery,tasks,delegation-plan,delegation-recovery,scope-calibration"},
-		{"worker", defaultMode, defaultProfile, true, false, "", delegationPlanned, "exploration,delivery,tasks,worker,delegation-plan,delegation-recovery,scope-calibration"},
+		{"coding", defaultMode, defaultProfile, false, false, "", delegationPlanned, "scope-calibration,exploration,delivery,tasks,delegation-plan,delegation-recovery"},
+		{"worker", defaultMode, defaultProfile, true, false, "", delegationPlanned, "scope-calibration,exploration,delivery,tasks,worker,delegation-plan,delegation-recovery"},
 		{"child", defaultMode, defaultProfile, false, true, "", delegationPlanned, "exploration,child,child-delegation"},
 		{"child-leaf", defaultMode, defaultProfile, false, true, "", delegationBoardOnly, "exploration,child"},
 		{"child-independent-review", defaultMode, defaultProfile, false, true, independentReviewCriterion, delegationBoardOnly, "exploration,review,child"},
-		{"planning", planMode, defaultProfile, false, false, "", delegationPlanned, "exploration,planning,scope-calibration"},
-		{"review", defaultMode, reviewer, false, false, "", delegationPlanned, "exploration,review,scope-calibration"},
+		{"planning", planMode, defaultProfile, false, false, "", delegationPlanned, "scope-calibration,exploration,planning"},
+		{"review", defaultMode, reviewer, false, false, "", delegationPlanned, "scope-calibration,exploration,review"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			built := BuildPrompt(PromptInput{RuntimeMode: tc.mode, AgentProfile: tc.profile, Worker: tc.worker, Child: tc.child, ChildTaskID: tc.childTaskID, DelegationMode: tc.delegation, Task: "user task"})

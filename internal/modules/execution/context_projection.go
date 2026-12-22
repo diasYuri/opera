@@ -341,6 +341,7 @@ func assembleProjectedMessages(
 	readToolAllowed bool,
 	scopeLabel string,
 	counter summarizer.Counter,
+	seedMarkdown ...string,
 ) ([]ai.Message, summarizer.ProjectionStats) {
 	prefixCount := 0
 	tailStart := 0
@@ -403,8 +404,14 @@ func assembleProjectedMessages(
 		stats.IsEmpty = true
 	}
 
-	out := make([]ai.Message, 0, len(durable)-tailStart+len(hookResources)+2)
-	if !stats.IsEmpty {
+	out := make([]ai.Message, 0, len(durable)-tailStart+len(hookResources)+3)
+	if len(seedMarkdown) > 0 && seedMarkdown[0] != "" {
+		seed := summarizer.SummaryMessage(seedMarkdown[0])
+		out = append(out, seed)
+		stats.Tokens += counter.CountMessage(seed)
+		stats.IsEmpty = false
+	}
+	if shouldRenderBlock {
 		out = append(out, cmMsg)
 	}
 	if pinnedIdx >= 0 && pinnedIdx < len(durable) {

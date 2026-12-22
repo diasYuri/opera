@@ -793,11 +793,12 @@ func TestBackstageOfflineInspectionStartsZeroWorkers(t *testing.T) {
 	svc := &Service{
 		Workspace:     "/ws",
 		SessionMemory: &summarizer.Memory{Store: store},
+		ModelInfo:     ai.Model{ID: "test-model", ContextWindow: 64_000, MaxTokens: 4096},
 	}
 	usage := svc.CheckpointUsage(context.Background(), "run-1", Metadata{SessionID: "sess-1", Workspace: "/ws"}, []ai.Message{
 		{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "hello world"}}},
 	})
-	if !usage.Estimated || usage.InputTokens <= 0 || usage.CounterVersion == "" {
+	if !usage.Estimated || usage.InputTokens <= 0 || usage.CounterVersion == "" || usage.OperationalContextTokens != 64_000 {
 		t.Fatalf("unexpected passive CheckpointUsage: %+v", usage)
 	}
 	if svc.Backstage != nil {
