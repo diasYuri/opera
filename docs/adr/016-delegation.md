@@ -19,6 +19,13 @@ composição que o inclui. Não há opção de ativação. O modo de execução,
 e a profundidade limitam as operações disponíveis. Filhos no limite de
 profundidade podem colaborar pelo quadro sem criar novos descendentes.
 
+O modelo do pai calibra a profundidade de cada pedido com o contexto da conversa
+na inferência normal, antes de montar tarefas ou propor atribuições. Buscas
+pontuais param na primeira resposta confirmada que satisfaça o pedido. Trabalho
+profundo pode ser decomposto em entregas verificáveis. A decisão orienta o uso
+das ferramentas existentes e está sujeita aos contratos de trabalho e às
+permissões vigentes.
+
 O pai pode trabalhar localmente ou propor um grafo de atribuições. O Opera valida IDs, dependências,
 ciclos, escopos e referências a tasks antes de gravar a revisão por CAS. Só nós
 prontos e sem conflito de escopo entram na fila. Resultado de filho não libera

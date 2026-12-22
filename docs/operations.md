@@ -110,49 +110,21 @@ with. See [ADR 017](adr/017-audit-coverage.md).
 
 ### Deep work
 
-When an execution activates a work contract, its result and
-`opera sessions inspect <run-id>` include a `completion` record with criteria,
-observed operation IDs and remaining work. `task_criteria` lists the current
-revision, decomposes an open criterion into required slices and records
-observed evidence. Numbered or bulleted outcomes in a substantial change
-become required criteria. A subsequent prompt supplied on resume appears in
-the durable instruction history.
+Use `$deep-work` to explicitly load the bundled guidance. The model can also
+load it with `skill_load` when the scope, uncertainty or consequences warrant it.
+New runs use targeted evidence chosen for the requested outcome. For example,
+an architecture map follows composition and representative flows, and an audit
+checks specific risks against their sources. Expand the scope when the findings
+justify it and report material gaps.
 
-Checks are tied to observed operations and the current contents of edited
-files. `task_criteria` can record why an original check failed or was
-unavailable and compare an observed alternative. A Go test with caching
-disabled can demonstrate the same behavior as its original invocation.
-Compilation alone leaves native test behavior unverified. An execution
-that stalls or exhausts its budget keeps its open criteria and can continue
-with `opera resume <run-id>`.
-
-Repository lookup requests can activate a read-only investigation contract.
-The root tracks the investigation with `task_list` and checks the workspace
-Git status and local diffs. Delegated searches should vary hypotheses and
-sources rather than repeating keyword variants. To confirm a target, the root
-reads its identifying line and records the observed operation and exact
-source fragment in `task_criteria`. A keyword miss or failed read leaves the
-investigation incomplete and resumable.
-
-Explicitly broad searches also require full, current reads of every tracked and
-non-ignored untracked Git path in the workspace. This demonstrates file coverage,
-not that a particular search strategy found every semantic match. Ignored files
-are outside that inventory. Binary, symlinked and oversized paths can be
-classified twice as exclusions; the result records each path and reason and
-marks the coverage criterion partial, never fully verified. Other inaccessible
-or truncated files leave coverage open. Classifications are rechecked on resume;
-they do not constitute an atomic filesystem snapshot. Untracked
-directories in Git status are expanded to individual files before their reads
-are checked.
-
-For an audit contract, `task_audit_inventory` lists inventoried Git paths and
-`task_audit_read` returns a page of file content with the next byte offset.
-Evidence of coverage follows the content version. The audit gate rechecks
-the inventory before completion and records added, changed and removed
-paths. Revised files need fresh coverage, and assignments in new audit plans
-require bounded, read-only scopes. `task_audit_findings` lets the independent
-reviewer classify serious claims against observed source or contract reads.
-A change to the integrated result invalidates the earlier review.
+Use `$work-coordination` for durable tasks or scoped parallel assignments.
+The main agent is encouraged to delegate independent slices when authorized
+and can load the coordination skill directly. Its task and delegation
+references load separately according to the workflow. Loading either skill
+keeps the run's tool permissions and does not create a mandatory completion
+contract. Existing checkpoints preserve their original contracts.
+On those runs, `task_criteria` and the session's `completion` record continue
+to show observed evidence and remaining obligations.
 
 For a rejected delivery, `subagent_retry` accepts the current plan revision and
 attempt with a correction context capped at 4096 bytes. It archives the rejected

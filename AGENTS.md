@@ -5,9 +5,9 @@
 ### opera-skills: orientação embarcada do Opera
 
 `opera-skills` é o conjunto versionado de skills embarcadas nos binários padrão do
-Opera. Hoje seu ponto de entrada é a skill reservada `opera`, com referências
-especializadas carregadas sob demanda. O nome identifica o conjunto; use `opera`
-como nome da skill nos comandos e ferramentas.
+Opera. O conjunto inclui as skills reservadas `opera`, para orientação sobre o produto,
+`deep-work`, para investigação e verificação pontual, e `work-coordination`, para
+tarefas duráveis e delegação. Use o nome da skill nos comandos e ferramentas.
 
 Ao desenvolver o Opera, use progressive disclosure para chegar rápido à fonte
 certa:

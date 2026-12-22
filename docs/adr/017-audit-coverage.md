@@ -1,6 +1,7 @@
 # ADR 017 — Cobertura e aceite de auditorias
 
-Status: aceita e implementada.
+Status: substituída para novas sessões pela [ADR 018](018-deep-work-on-demand.md).
+Checkpoints existentes preservam o contrato desta decisão.
 
 ## Contexto
 

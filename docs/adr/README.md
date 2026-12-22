@@ -22,3 +22,4 @@ mean its future execution capability is already implemented.
 15. [Sessões de navegador isoladas por agente](015-browser-session-ownership.md)
 16. [Delegação local e supervisão por padrão](016-delegation.md)
 17. [Cobertura e aceite de auditorias](017-audit-coverage.md)
+18. [Trabalho profundo sob demanda](018-deep-work-on-demand.md)

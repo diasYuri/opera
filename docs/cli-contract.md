@@ -97,9 +97,10 @@ and Ctrl+D on an empty editor will exit. No job is detached from its CLI.
   `reduced`, `warning`, `checkpoint_version`, and `archive_key` when set).
   Repeat the command to finish an interrupted compaction. Use `sessions branch`
   to work from an earlier checkpoint.
-- `ForkSummary` runs with execution composition and Backstage; with no eligible
-  prefix it creates an isolated intact copy and reports that no reduction
-  occurred.
+- Chat `/fork` creates a new checkpoint with an empty transcript and a compact
+  hidden context seed (bounded to 20,000 estimated tokens). The seed retains the
+  parent run, session and checkpoint references; any archived context is copied
+  only through the selected parent checkpoint.
 - Backstage updates derived rules and task state below 60% without inference
   and starts automatic Context Mode consolidation at 60% of the operational
   window (38,400 on the default 64,000 budget). The main agent and its

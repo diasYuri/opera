@@ -5,17 +5,15 @@ YAML frontmatter and Markdown instructions, with optional references, scripts,
 assets, and other bundled files.
 
 The built-in collection is named `opera-skills`. It is versioned with Opera and
-embedded in standard binaries. Today it contains the reserved `opera` skill,
-which acts as a short entry point to operational, development and extension
-references. `opera-skills` names the collection; `opera` is the skill name used
-by the catalog and tools.
+embedded in standard binaries. It contains the reserved skills `opera`, an entry
+point for operating, developing and extending Opera, `deep-work` for targeted
+investigation and verification, and `work-coordination` for durable tasks and
+delegation. The catalog lists them as `builtin`.
 
 ## Locations and precedence
 
-Every standard Opera binary includes the `opera` skill and its references.
-It covers operating, developing and extending Opera without installation or
-network access. The catalog lists it first as `builtin`. The name `opera`
-is reserved, and copies on disk are ignored.
+Built-in skills are available without installation or network access. Copies
+on disk with a reserved name are ignored.
 
 Opera also discovers immediate child directories in:
 
@@ -60,7 +58,7 @@ absolute paths, traversal, oversized files, and binary files other than common
 image formats are rejected. `SKILL.md` is capped at 128 KiB, each resource at
 1 MiB, the package at 8 MiB and 1024 files, and discovery at 256 skills.
 The total discovered package bytes are capped at 16 MiB per workspace catalog.
-The bundled skill is available independently of those discovery limits.
+The bundled skills are available independently of those discovery limits.
 `scripts/` files can be read as resources; Opera
 does not execute scripts automatically. The `allowed-tools` metadata is exposed
 as metadata only and never bypasses Opera's operation policy or approvals.
@@ -69,8 +67,8 @@ Skill tools are read-only and remain available in plan and review runs with
 the standard tool packs. Skill text cannot grant permissions or override
 the user, workspace instructions or tool policy.
 
-A checkpoint pins the catalog, including the bundled skill and references.
-When resuming a checkpoint created before the bundled skill was introduced,
-Opera verifies the original disk catalog before pinning the new catalog.
+A checkpoint pins the catalog, including the bundled skills and references.
+For known compatible built-in catalog updates, Opera verifies the previous
+catalog before pinning the new one.
 Resolving a catalog mismatch requires the original skill contents and, for
 changes to the bundled skill, the original Opera build.
