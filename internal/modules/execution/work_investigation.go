@@ -274,11 +274,10 @@ func investigationGitCurrent(ctx context.Context, workspace, runID string, ops [
 			continue
 		}
 		var details struct {
-			CWD         string
-			Args        []string
-			StderrBytes int64 `json:"stderr_bytes"`
+			CWD  string
+			Args []string
 		}
-		if json.Unmarshal(op.Response.Details, &details) != nil || filepath.Clean(details.CWD) != filepath.Clean(workspace) || details.StderrBytes != 0 || investigationTruncated(op.Response) {
+		if json.Unmarshal(op.Response.Details, &details) != nil || filepath.Clean(details.CWD) != filepath.Clean(workspace) || investigationTruncated(op.Response) {
 			continue
 		}
 		for i, args := range sets {

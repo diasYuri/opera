@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	ysqlite "github.com/diasYuri/y/pkg/storage/sqlite"
@@ -301,6 +302,9 @@ func TestInspectionReadsWALWithoutCreatingSHMSidecar(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Remove(path + "-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows keeps the shared-memory sidecar locked after close: %v", err)
+		}
 		t.Fatal(err)
 	}
 	walInfo, err := os.Stat(path + "-wal")

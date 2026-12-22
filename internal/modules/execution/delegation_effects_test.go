@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -220,6 +221,9 @@ func TestGuardedEffectsResolveRelativeSymlinkTargetsFromCanonicalParent(t *testi
 		{name: "absolute missing leaf through symlink and parent", canonical: "routed/new-dir/missing.go", alias: "alias/absolute-new-dir-link/missing.go", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.HasPrefix(tc.name, "absolute ") {
+				t.Skip("Windows resolves .. lexically before following symlinks in absolute targets")
+			}
 			canonicalPath := filepath.Join(workspace, tc.canonical)
 			aliasPath := filepath.Join(workspace, tc.alias)
 			if tc.missing {
