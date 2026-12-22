@@ -38,7 +38,7 @@ func TestDiscoverParsesMetadataAndWorkspaceWins(t *testing.T) {
 	writeSkill(t, globalRoot, "writing", validSkill("writing", "Write clear docs"), "Writing instructions")
 
 	catalog := Discover(workspace, home)
-	if len(catalog.Skills) != 3 || len(catalog.Issues) != 0 {
+	if len(catalog.Skills) != 5 || len(catalog.Issues) != 0 {
 		t.Fatalf("unexpected catalog: %+v", catalog)
 	}
 	review, ok := catalog.Find("review")
@@ -53,11 +53,20 @@ func TestDiscoverParsesMetadataAndWorkspaceWins(t *testing.T) {
 func TestBuiltinSkillIsReservedAndWorksWithoutLocalFiles(t *testing.T) {
 	workspace, home := t.TempDir(), t.TempDir()
 	fresh := Discover(workspace, "")
-	if len(fresh.Skills) != 1 || fresh.Skills[0].Source != "builtin" || fresh.LegacyDigest == nil || *fresh.LegacyDigest != "" {
+	if len(fresh.Skills) != 3 || fresh.Skills[0].Source != "builtin" || fresh.LegacyDigest == nil || *fresh.LegacyDigest != "" {
 		t.Fatalf("unexpected empty workspace catalog: %+v", fresh)
 	}
 	writeSkill(t, filepath.Join(workspace, ".agents", "skills"), "opera", "invalid", "")
 	writeSkill(t, filepath.Join(home, ".agents", "skills"), "opera", validSkill("opera", "User copy"), "User instructions")
+	writeSkill(t, filepath.Join(workspace, ".agents", "skills"), "work-coordination", "invalid", "")
+	for _, path := range []string{"references/delegation.md", "references/tasks.md"} {
+		manager := NewManager(workspace, home)
+		current, err := manager.ReadResource("work-coordination", path)
+		previous, oldErr := manager.ReadResource("deep-work", path)
+		if err != nil || oldErr != nil || len(current) == 0 || string(previous) != string(current) {
+			t.Fatalf("reference %q unavailable through current or previous path: %v, %v", path, err, oldErr)
+		}
+	}
 	manager := NewManager(workspace, home)
 	catalog := manager.PinRun("run")
 	if catalog.Digest != fresh.Digest || len(catalog.Issues) != 0 {

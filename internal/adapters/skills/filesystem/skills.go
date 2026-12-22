@@ -64,7 +64,7 @@ scanSources:
 			continue
 		}
 		for _, entry := range entries {
-			if entry.Name() == builtinSkillName {
+			if entry.Name() == builtinSkillName || entry.Name() == deepWorkSkillName || entry.Name() == workCoordinationSkillName {
 				continue
 			}
 			if len(seen) >= MaxSkills && !seen[entry.Name()] {
@@ -107,7 +107,7 @@ scanSources:
 		}
 		return catalog.Issues[i].Name < catalog.Issues[j].Name
 	})
-	builtin, err := loadBuiltinSkill()
+	builtin, err := loadBuiltinSkill(builtinSkillName)
 	if err != nil {
 		catalog.Issues = append(catalog.Issues, Issue{Name: builtinSkillName, Source: builtinSource, Error: err.Error()})
 	} else {
@@ -117,12 +117,29 @@ scanSources:
 		priorBuiltin := builtin
 		priorBuiltin.Digest = priorBuiltinSkillDigest
 		priorCatalogDigest := digestCatalog(append([]Skill{priorBuiltin}, diskOnly...))
-		catalog.LegacyDigests = []string{legacyDigest}
+		catalog.LegacyDigests = []string{legacyDigest, digestCatalog(append([]Skill{builtin}, diskOnly...))}
 		if priorCatalogDigest != legacyDigest {
 			catalog.LegacyDigests = append(catalog.LegacyDigests, priorCatalogDigest)
 		}
-		// Keep the native entry visible even when the prompt catalog is truncated.
-		catalog.Skills = append([]Skill{builtin}, diskOnly...)
+		embedded := []Skill{builtin}
+		deepWork, err := loadBuiltinSkill(deepWorkSkillName)
+		if err != nil {
+			catalog.Issues = append(catalog.Issues, Issue{Name: deepWorkSkillName, Source: builtinSource, Error: err.Error()})
+		} else {
+			embedded = append(embedded, deepWork)
+			for _, digest := range []string{priorDeepWorkSkillDigest, preCoordinationDeepWorkDigest} {
+				priorDeepWork := deepWork
+				priorDeepWork.Digest = digest
+				catalog.LegacyDigests = append(catalog.LegacyDigests, digestCatalog(append([]Skill{builtin, priorDeepWork}, diskOnly...)))
+			}
+		}
+		coordination, err := loadBuiltinSkill(workCoordinationSkillName)
+		if err != nil {
+			catalog.Issues = append(catalog.Issues, Issue{Name: workCoordinationSkillName, Source: builtinSource, Error: err.Error()})
+		} else {
+			embedded = append(embedded, coordination)
+		}
+		catalog.Skills = append(embedded, diskOnly...)
 	}
 	catalog.Digest = digestCatalog(catalog.Skills)
 	return catalog
@@ -634,7 +651,10 @@ func (m *Manager) readResource(runID, name, relative string) ([]byte, error) {
 		return nil, errors.New("resource path escapes the skill directory")
 	}
 	if skill.Source == builtinSource {
-		return readBuiltinResource(relative)
+		if skill.Name == deepWorkSkillName && (relative == "references/delegation.md" || relative == "references/tasks.md") {
+			return readBuiltinResource(workCoordinationSkillName, relative)
+		}
+		return readBuiltinResource(skill.Name, relative)
 	}
 	path := filepath.Join(skill.Dir, clean)
 	rel, err := filepath.Rel(skill.Dir, path)
