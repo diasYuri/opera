@@ -267,6 +267,9 @@ func investigationGitCurrent(ctx context.Context, workspace, runID string, ops [
 			observed = ""
 		} else {
 			observed = strings.TrimPrefix(observed, "stdout:\n")
+			if stdout, _, found := strings.Cut(observed, "\n\nstderr:\n"); found {
+				observed = stdout
+			}
 		}
 		current, err := readGit(ctx, workspace, sets[i])
 		if err != nil || ctx.Err() != nil || current != observed {
