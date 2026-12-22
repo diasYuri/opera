@@ -35,7 +35,7 @@ func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegat
 			for _, node := range append(plan.Nodes, plan.RejectedHistory...) {
 				if node.ChildID == runID {
 					scope.node = node
-					scope.constrained = len(node.ReadScope)+len(node.WriteScope) > 0
+					scope.constrained = len(node.ReadScope)+len(node.WriteScope) > 0 || node.AlternativeGroup != ""
 					break
 				}
 			}
@@ -82,15 +82,21 @@ func (w *Work) delegationScopeForRun(ctx context.Context, runID string) (delegat
 }
 
 func (g *Guard) validateDelegationScope(ctx context.Context, request tools.ToolRequest) error {
-	if isWorkspaceControlTool(request.Name) {
-		return nil
-	}
 	if g.Work == nil {
 		return nil
 	}
 	scope, err := g.Work.delegationScopeForRun(ctx, request.RunID)
-	if err != nil || !scope.constrained && !scope.localWriteRestricted {
+	if err != nil {
 		return err
+	}
+	if scope.node.AlternativeGroup != "" && !alternativeSearchReadTool(request.Name) {
+		return fmt.Errorf("tool %q is not read-only for an alternative search assignment", request.Name)
+	}
+	if isWorkspaceControlTool(request.Name) {
+		return nil
+	}
+	if !scope.constrained && !scope.localWriteRestricted {
+		return nil
 	}
 	write := IsWorkspaceMutation(request.Name)
 	if !write && (!scope.inherited || !scope.constrained) && isWorkspaceScopeTool(request.Name) {
@@ -155,6 +161,11 @@ func validatePathInScope(workspace, name, relative string, allowed []string, wri
 }
 
 func delegationScopeAllowsTool(scope delegationRunScope, name string) bool {
+	if scope.node.AlternativeGroup != "" {
+		if !alternativeSearchReadTool(name) || len(scope.node.ReadScope) == 0 && isWorkspaceScopeTool(name) {
+			return false
+		}
+	}
 	if !scope.constrained && !scope.localWriteRestricted {
 		return true
 	}
@@ -177,6 +188,22 @@ func delegationScopeAllowsTool(scope delegationRunScope, name string) bool {
 		return false
 	}
 	return true
+}
+
+func alternativeSearchReadTool(name string) bool {
+	if IsGitReadTool(name) {
+		return true
+	}
+	switch name {
+	case SessionContextReadToolName,
+		"read_file", "list_directory", "list_files", "search", "search_text", "search_ast", "outline", "find_files",
+		"definition", "references", "implementations", "hover", "document_symbols", "workspace_symbols", "callers", "callees", "type_definition",
+		"web_search", "memory.search", "memory.read", "memory.list", "task_list", "skill_catalog", "skill_load", "skill_resource",
+		auditInventoryTool, auditReadTool:
+		return true
+	default:
+		return false
+	}
 }
 
 func workspaceScopePath(workspace, scope string) (string, error) {

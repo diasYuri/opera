@@ -46,15 +46,20 @@ func (s *Service) captureWorkArtifacts(ctx context.Context, id string) (workArti
 	}
 	slices.Sort(names)
 	digests := make([]string, 0, 2*len(names))
+	allReadable := true
 	for _, name := range names {
 		chunk, err := s.AuditRead(ctx, s.Workspace, name, 0, 1)
 		if ctx.Err() != nil {
 			return workArtifacts{}, ctx.Err()
 		}
 		if err != nil {
-			return workArtifacts{}, nil
+			allReadable = false
+			break
 		}
 		digests = append(digests, name, chunk.Digest)
+	}
+	if !allReadable {
+		return workArtifacts{}, nil
 	}
 	raw, _ := json.Marshal(digests)
 	return workArtifacts{Version: fmt.Sprintf("%x", sha256.Sum256(raw))}, nil

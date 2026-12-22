@@ -2,6 +2,8 @@ package execution
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -48,6 +50,199 @@ func TestGuardFiltersAdvertisedToolsByBothModeAndProfile(t *testing.T) {
 	filtered := guard.FilterTools("run-1", []ai.Tool{{Name: "read_file"}, {Name: "write_file"}, {Name: "subagent_spawn"}})
 	if len(filtered) != 1 || filtered[0].Name != "read_file" {
 		t.Fatalf("reviewer advertised tools = %#v", filtered)
+	}
+}
+
+func TestGuardScopesAuditToolsToActiveAuditAndReviewerAssignments(t *testing.T) {
+	ctx := context.Background()
+	store := newMemExecStore()
+	service := &Service{Store: store}
+	work := NewWork(newMemArchiveRecords(), 1, 1)
+	work.Service = service
+	service.Work = work
+	guard := &Guard{Work: work}
+
+	for runID, metadata := range map[string]Metadata{
+		"ordinary":            {WorkContract: diagnosisContractV1, ToolGeneration: "work-tools-v1"},
+		"audit-root":          {WorkContract: auditContractV1, ToolGeneration: "work-tools-v1"},
+		"audit-assignment":    {WorkContract: assignmentContractV1, AuditRoot: "audit-root", ToolGeneration: "work-tools-v1"},
+		"audit-reviewer":      {WorkContract: assignmentContractV1, AuditRoot: "audit-root", WorkReviewMark: "review-mark", ToolGeneration: "work-tools-v1"},
+		"historical-no-audit": {ToolGeneration: "work-tools-v1"},
+	} {
+		if err := service.saveMetadata(ctx, runID, metadata); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	advertised := []ai.Tool{
+		{Name: "read_file"},
+		{Name: auditInventoryTool},
+		{Name: auditReadTool},
+		{Name: auditFindingsTool},
+	}
+	for _, tc := range []struct {
+		runID string
+		want  []string
+	}{
+		{runID: "ordinary", want: []string{"read_file"}},
+		{runID: "audit-root", want: []string{"read_file", auditInventoryTool, auditReadTool, auditFindingsTool}},
+		{runID: "audit-assignment", want: []string{"read_file", auditInventoryTool, auditReadTool}},
+		{runID: "audit-reviewer", want: []string{"read_file", auditInventoryTool, auditReadTool, auditFindingsTool}},
+		{runID: "historical-no-audit", want: []string{"read_file"}},
+		{runID: "missing-metadata", want: []string{"read_file"}},
+	} {
+		filtered := guard.FilterToolsContext(ctx, tc.runID, advertised)
+		got := make([]string, 0, len(filtered))
+		for _, tool := range filtered {
+			got = append(got, tool.Name)
+		}
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("run %q advertised tools = %v, want %v", tc.runID, got, tc.want)
+		}
+	}
+
+	for _, name := range []string{auditInventoryTool, auditReadTool, auditFindingsTool} {
+		called := false
+		_, err := guard.Middleware(ctx, tools.ToolRequest{RunID: "ordinary", Name: name}, tools.ToolDescriptor{Name: name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			called = true
+			return tools.ToolResponse{}, nil
+		})
+		if err == nil || called {
+			t.Errorf("ordinary run executed %s: called=%v err=%v", name, called, err)
+		}
+	}
+	called := false
+	_, err := guard.Middleware(ctx, tools.ToolRequest{RunID: "audit-assignment", Name: auditFindingsTool}, tools.ToolDescriptor{Name: auditFindingsTool}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	})
+	if err == nil || called {
+		t.Fatalf("non-reviewer audit assignment accessed findings: called=%v err=%v", called, err)
+	}
+	for _, tc := range []struct {
+		runID string
+		name  string
+	}{{runID: "audit-root", name: auditInventoryTool}, {runID: "audit-reviewer", name: auditFindingsTool}} {
+		called = false
+		_, err := guard.Middleware(ctx, tools.ToolRequest{RunID: tc.runID, Name: tc.name}, tools.ToolDescriptor{Name: tc.name}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+			called = true
+			return tools.ToolResponse{}, nil
+		})
+		if err != nil || !called {
+			t.Errorf("authorized audit run %q could not execute %s: called=%v err=%v", tc.runID, tc.name, called, err)
+		}
+	}
+}
+
+func TestGuardHidesAuditToolsWhenCheckpointMetadataCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	store := &auditMetadataFailureStore{memExecStore: newMemExecStore(), err: errors.New("injected metadata read failure")}
+	service := &Service{Store: store}
+	work := NewWork(newMemArchiveRecords(), 1, 1)
+	work.Service = service
+	service.Work = work
+	guard := &Guard{Work: work}
+	advertised := []ai.Tool{{Name: "read_file"}, {Name: auditInventoryTool}, {Name: auditReadTool}, {Name: auditFindingsTool}}
+
+	filtered := guard.FilterToolsContext(ctx, "audit-root", advertised)
+	if len(filtered) != 1 || filtered[0].Name != "read_file" {
+		t.Fatalf("metadata read failure advertised audit tools: %#v", filtered)
+	}
+	called := false
+	_, err := guard.Middleware(ctx, tools.ToolRequest{RunID: "audit-root", Name: auditReadTool}, tools.ToolDescriptor{Name: auditReadTool}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	})
+	if err == nil || called || !strings.Contains(err.Error(), "injected metadata read failure") {
+		t.Fatalf("metadata read failure did not fail closed: called=%v err=%v", called, err)
+	}
+}
+
+type auditMetadataFailureStore struct {
+	*memExecStore
+	err error
+}
+
+func (s *auditMetadataFailureStore) GetMetadata(context.Context, string) (json.RawMessage, error) {
+	return nil, s.err
+}
+
+func TestAuditAssignmentVisibilityIntersectsModeProfileAndReadScope(t *testing.T) {
+	ctx := context.Background()
+	serviceStore := newMemExecStore()
+	recordsStore := newMemArchiveRecords()
+	service := &Service{Store: serviceStore, Records: recordsStore, Workspace: "/workspace"}
+	work := NewWork(recordsStore, 1, 1)
+	work.Service = service
+	service.Work = work
+	childID := "audit-assignment"
+	for runID, metadata := range map[string]Metadata{
+		"audit-root": {WorkContract: auditContractV1},
+		childID:      {ParentID: "audit-root", WorkContract: assignmentContractV1, AuditRoot: "audit-root", WorkReviewMark: "review-mark"},
+	} {
+		if err := service.saveMetadata(ctx, runID, metadata); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := Child{ID: childID, ParentID: "audit-root", Status: ChildRunning, attempt: 1, owner: "active-owner"}
+	if err := recordsStore.Put(ctx, "children", childID, storedChild{Child: child}); err != nil {
+		t.Fatal(err)
+	}
+	work.activeClaims = map[string]Child{}
+	work.activeClaims[childID] = child
+	plan := DelegationPlan{ParentID: "audit-root", Nodes: []DelegationNode{{ID: "slice", Owner: "child", ChildID: childID, State: "running", ReadScope: []string{"slice-0.txt"}}}}
+	if err := recordsStore.Put(ctx, delegationPlanKind, "audit-root", plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordsStore.Put(ctx, workAuditBucket, "audit-root", auditInventory{Revision: 1, Files: []AuditFile{{Path: "slice-0.txt", Digest: "one", Size: 3}, {Path: "slice-1.txt", Digest: "two", Size: 3}}}); err != nil {
+		t.Fatal(err)
+	}
+	service.AuditRead = func(_ context.Context, _ string, path string, offset int64, _ int) (AuditChunk, error) {
+		return AuditChunk{Path: path, Digest: "digest", Start: offset, End: 3, Size: 3, Text: "txt"}, nil
+	}
+
+	planMode, err := ResolveRuntimeMode(RuntimeModePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := ResolveAgentProfile(AgentProfileReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := &Guard{Work: work}
+	guard.SetMode(childID, planMode)
+	guard.SetProfile(childID, reviewer)
+	filtered := guard.FilterToolsContext(ctx, childID, []ai.Tool{{Name: auditInventoryTool}, {Name: auditReadTool}, {Name: auditFindingsTool}, {Name: "write_file"}})
+	got := make([]string, 0, len(filtered))
+	for _, tool := range filtered {
+		got = append(got, tool.Name)
+	}
+	if strings.Join(got, ",") != strings.Join([]string{auditInventoryTool, auditReadTool}, ",") {
+		t.Fatalf("plan/reviewer audit tools = %v", got)
+	}
+	called := false
+	if _, err := guard.Middleware(ctx, tools.ToolRequest{RunID: childID, Name: auditReadTool, Arguments: json.RawMessage(`{"path":"slice-0.txt","offset":0}`)}, tools.ToolDescriptor{Name: auditReadTool}, func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		called = true
+		return tools.ToolResponse{}, nil
+	}); err != nil || !called {
+		t.Fatalf("read-only audit assignment was blocked by mode/profile: called=%v err=%v", called, err)
+	}
+
+	page, err := work.auditList(ctx, tools.ToolRequest{RunID: childID, Arguments: json.RawMessage(`{"offset":0}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed struct {
+		Files []AuditFile `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(page.Content[0].Text), &listed); err != nil || len(listed.Files) != 1 || listed.Files[0].Path != "slice-0.txt" {
+		t.Fatalf("audit inventory escaped the child read scope: %+v, %v", listed.Files, err)
+	}
+	if _, err := work.auditRead(ctx, tools.ToolRequest{RunID: childID, Arguments: json.RawMessage(`{"path":"slice-1.txt","offset":0}`)}); err == nil || !strings.Contains(err.Error(), "outside this audit assignment") {
+		t.Fatalf("audit read escaped the child scope: %v", err)
+	}
+	if _, err := work.auditRead(ctx, tools.ToolRequest{RunID: childID, Arguments: json.RawMessage(`{"path":"slice-0.txt","offset":0}`)}); err != nil {
+		t.Fatalf("audit read inside the child scope failed: %v", err)
 	}
 }
 

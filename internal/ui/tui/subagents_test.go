@@ -156,6 +156,18 @@ func TestNoProgressDiagnosticRemainsReadableWithoutColor(t *testing.T) {
 	}
 }
 
+func TestSupersededAlternativeSubagentsAreNotShownAsOpen(t *testing.T) {
+	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
+	m.width, m.height = 100, 24
+	m.run.stream = testRunStream{id: "run"}
+	m.subagents = []SubagentItem{
+		{ID: "alt-loser", Name: "alt-loser", Status: "superseded", Owner: "child"},
+	}
+	if rows := m.agentRows(4, true); rows != "" {
+		t.Fatalf("superseded alternative rendered as open subagent:\n%s", rows)
+	}
+}
+
 func TestStaleSubagentSnapshotIsDiscarded(t *testing.T) {
 	m := newModel(context.Background(), terminalExecutor{}, execution.Request{}, true)
 	m.subagentRunID, m.subagentGeneration = "current-run", 4
@@ -234,7 +246,7 @@ func TestParentOwnedAssignmentShowsOwner(t *testing.T) {
 	}
 }
 
-func TestSubagentActivityFollowsChildEventsAcrossSnapshots(t *testing.T) {
+func TestSubagentDescriptionStaysStableAcrossChildEvents(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	m := newModel(t.Context(), terminalExecutor{}, execution.Request{}, true).withTestRun("root")
 	m.width, m.height = 80, 24
@@ -246,21 +258,17 @@ func TestSubagentActivityFollowsChildEventsAcrossSnapshots(t *testing.T) {
 	send("a", 1, "thinking_delta", `{"thinking_delta":"private"}`)
 	send("b", 1, "tool_started", `{"tool_call":{"name":"bash","arguments":{"command":"private"}}}`)
 	short, long := 10*time.Second, 80*time.Second
-	items := []SubagentItem{{ID: "a", Name: "実行", Status: "running", RunState: "running", DeliveryState: "in_progress", Owner: "child", Attempt: 1, Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
+	items := []SubagentItem{{ID: "a", Name: "実行", Description: "Check CLI\nprivate", Status: "running", RunState: "running", DeliveryState: "in_progress", Owner: "child", Attempt: 1, Elapsed: &short}, {ID: "b", Name: "tests", Status: "running", Elapsed: &long}}
 	next, _ := m.Update(subagentSnapshotMsg{runID: "root", generation: m.subagentGeneration, items: items})
 	m = next.(model)
-	want := "Subagents · 2 running\n  実行      10s · Reading stream.go\n  tests  1m 20s · Running command"
+	want := "Subagents · 2 running\n  実行      10s · Check CLI\n  tests  1m 20s"
 	if got := ansi.Strip(m.subagentListView(9)); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 	send("a", 3, "tool_completed", "{}")
-	if got := ansi.Strip(m.subagentListView(9)); !strings.Contains(got, "実行      10s\n") {
-		t.Fatalf("stale or generic activity: %q", got)
-	}
 	send("a", 4, "text_delta", `{"text_delta":"private"}`)
-	got := m.subagentListView(9)
-	if !strings.Contains(got, "Writing response") || strings.Contains(got, "private") || strings.Contains(got, "stream.go") {
-		t.Fatal(got)
+	if got := ansi.Strip(m.subagentListView(9)); got != want {
+		t.Fatalf("description changed: %q", got)
 	}
 }
 

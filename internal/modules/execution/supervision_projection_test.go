@@ -59,6 +59,13 @@ func TestSupervisionProjectionExposesOperationalStateWithoutPrivateContent(t *te
 	if len(view.Assignments) != 1 {
 		t.Fatalf("assignment count = %d", len(view.Assignments))
 	}
+	if view.Assignments[0].Objective != "" {
+		t.Fatal("objective exposed outside interactive view")
+	}
+	interactive, err := work.InteractiveSupervision(t.Context(), "root-run")
+	if err != nil || len(interactive.Assignments) != 1 || interactive.Assignments[0].Objective != plan.Nodes[0].Objective {
+		t.Fatalf("missing interactive objective: %v", err)
+	}
 	assignment := view.Assignments[0]
 	if assignment.State != "review" || assignment.AssignmentOwner != "child" || assignment.Reason != "awaiting_parent_review" || assignment.Attempt != 2 || !assignment.Evidence.Available || assignment.NextAction != "inspect_evidence_and_review" {
 		t.Fatalf("unexpected assignment projection: %+v", assignment)

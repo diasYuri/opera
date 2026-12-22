@@ -41,8 +41,20 @@ func (s *Service) preGitRead(generation string) bool {
 	return generation != "" && s.PreGitReadGenerationSource != nil && generation == s.PreGitReadGenerationSource()
 }
 
+func (s *Service) preAlternativeGroup(generation string) bool {
+	if generation == "" {
+		return false
+	}
+	return s.PreAlternativeGroupGenerationSource != nil && generation == s.PreAlternativeGroupGenerationSource() ||
+		s.PreAlternativeGroupWorkGenerationSource != nil && generation == s.PreAlternativeGroupWorkGenerationSource()
+}
+
 func (s *Service) preSubagentSchemas(generation string) bool {
 	return generation != "" && s.PreSubagentSchemasGenerationSource != nil && generation == s.PreSubagentSchemasGenerationSource()
+}
+
+func (s *Service) preWorkCriteria(generation string) bool {
+	return generation != "" && s.PreWorkCriteriaGenerationSource != nil && generation == s.PreWorkCriteriaGenerationSource()
 }
 
 func (s *Service) withoutContext(generation string) bool {
@@ -64,7 +76,9 @@ func (s *Service) prepare(ctx context.Context, id string, request Request) (agen
 			!s.preRetry(metadata.ToolGeneration) &&
 			!s.preClose(metadata.ToolGeneration) &&
 			!s.preGitRead(metadata.ToolGeneration) &&
+			!s.preAlternativeGroup(metadata.ToolGeneration) &&
 			!s.preSubagentSchemas(metadata.ToolGeneration) &&
+			!s.preWorkCriteria(metadata.ToolGeneration) &&
 			!s.withoutContext(metadata.ToolGeneration) &&
 			(s.LegacyToolGenerationSource == nil || metadata.ToolGeneration != s.LegacyToolGenerationSource()) {
 			return agent.Snapshot{}, metadata, false, errors.New("tool generation differs from checkpoint; restore the original tool configuration before resume")

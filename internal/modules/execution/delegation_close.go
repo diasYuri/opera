@@ -63,7 +63,7 @@ func (w *Work) CloseDelegationNode(ctx context.Context, parent, nodeID string, r
 		if node.Attempt != attempt {
 			return DelegationPlan{}, fmt.Errorf("close refers to attempt %d; current attempt is %d", attempt, node.Attempt)
 		}
-		if node.State == "accepted" || node.State == "rejected" || node.State == "abandoned" {
+		if node.State == "accepted" || node.State == "rejected" || node.State == "abandoned" || node.State == "superseded" {
 			return DelegationPlan{}, errors.New("delegation assignment already has a final decision")
 		}
 		if node.Owner == "child" && node.ChildID != "" {

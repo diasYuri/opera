@@ -61,7 +61,7 @@ func TestDefaultCompositionContracts(t *testing.T) {
 					t.Error(err)
 				}
 			}()
-			if got := r.Extensions.ToolGeneration(); got != "48f35a017f1ca33ddf20591bd4482a03a159f476b4ed46b6eb31e0b128ed3cb8" {
+			if got := r.Extensions.ToolGeneration(); got != "42def419ec13559e9972914f13459a820cdc8999b808d3f39e838ed2a213f0a8" {
 				t.Errorf("default tool generation = %s", got)
 			}
 			if got := r.Extensions.PreSubagentSchemasGeneration(); got != "5cec33a219bed194586e11cb8e70d0baf4e4667c5747023f04b9c1f1c92d4eec" {

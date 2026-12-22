@@ -123,7 +123,10 @@ func inspectionOpenTarget(path string) (string, bool, string, error) {
 	if shmErr == nil {
 		return path, false, "", nil
 	}
-	if walErr != nil || walInfo.Size() == 0 {
+	if errors.Is(walErr, os.ErrNotExist) {
+		return path, true, "", nil
+	}
+	if walInfo.Size() == 0 {
 		return path, true, "", nil
 	}
 	tempDir, err := os.MkdirTemp("", "opera-inspect-*")

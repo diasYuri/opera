@@ -34,7 +34,7 @@ func (s *Service) delegationModeFor(metadata Metadata, mode RuntimeMode, profile
 	if s.preDelegation(metadata.ToolGeneration) || (metadata.ToolGeneration != "" && s.LegacyToolGenerationSource != nil && metadata.ToolGeneration == s.LegacyToolGenerationSource()) {
 		return delegationLegacy
 	}
-	if s.preSubagentSchemas(metadata.ToolGeneration) || s.preGitRead(metadata.ToolGeneration) || s.preOptionalPlan(metadata.ToolGeneration) {
+	if s.preSubagentSchemas(metadata.ToolGeneration) || s.preGitRead(metadata.ToolGeneration) || s.preOptionalPlan(metadata.ToolGeneration) || s.preAlternativeGroup(metadata.ToolGeneration) || s.preWorkCriteria(metadata.ToolGeneration) {
 		return delegationPlanned
 	}
 	if s.preTakeover(metadata.ToolGeneration) || s.preContextRead(metadata.ToolGeneration) {
@@ -315,6 +315,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 			node.AbandonReason = prior.AbandonReason
 			node.AbandonRevision = prior.AbandonRevision
 			node.CorrectionContext = prior.CorrectionContext
+			node.SupersededBy = prior.SupersededBy
 		}
 	}
 	rejectedByTask := make(map[string]int)
@@ -351,7 +352,7 @@ func preserveDelegationNodeState(proposed *DelegationPlan, current DelegationPla
 
 func committedDelegationState(state string) bool {
 	switch state {
-	case "queued", "running", "review", "accepted", "rejected", "abandoned", "blocked", "blocked_approval":
+	case "queued", "running", "review", "accepted", "rejected", "abandoned", "superseded", "blocked", "blocked_approval":
 		return true
 	default:
 		return false
@@ -388,6 +389,7 @@ func sameDelegationAssignment(left, right DelegationNode) bool {
 	left.AbandonReason, right.AbandonReason = "", ""
 	left.AbandonRevision, right.AbandonRevision = 0, 0
 	left.CorrectionContext, right.CorrectionContext = "", ""
+	left.SupersededBy, right.SupersededBy = "", ""
 	left.History, right.History = nil, nil
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)

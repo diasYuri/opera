@@ -34,6 +34,13 @@ or sandbox arbitrary executables. `doctor` reports missing programs and supporte
 fallbacks. Inspection never installs programs. See [operations](operations.md) for
 large-output archives, filtering and explicit recovery.
 
+Audit-only tools (`task_audit_inventory`, `task_audit_read` and
+`task_audit_findings`) appear only in an active audit and its admitted audit
+assignments. Findings are available to the root auditor and an authorized
+independent reviewer. The captured Y tool registry and checkpoint generation stay
+pinned; Opera filters these schemas per run before sending a request and blocks
+direct calls that do not match the persisted audit contract.
+
 For multi-step work the default agent can persist a plan, refine dependent
 steps, and delegate independent slices to local children. `worker` starts
 with a persisted root task. Children share the workspace, so concurrent edits

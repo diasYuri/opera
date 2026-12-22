@@ -155,7 +155,7 @@ func (w *Work) spawnIdempotentWithDeliveryContract(ctx context.Context, parent, 
 	if taskID == "" && len(tasks.Tasks) > 0 {
 		taskID = tasks.Tasks[0].ID
 	}
-	if taskID != "" && !(taskID == independentReviewCriterion && deliveryContractVersion == observedDeliveryVersion) {
+	if taskID != "" && (taskID != independentReviewCriterion || deliveryContractVersion != observedDeliveryVersion) {
 		found := false
 		for _, task := range tasks.Tasks {
 			if task.ID == taskID {
@@ -489,6 +489,44 @@ func (w *Work) waitChildWithEvents(ctx context.Context, parent, childID string) 
 	return err
 }
 
+func (w *Work) waitAnyChildWithEvents(ctx context.Context, parent string, childIDs []string) error {
+	if len(childIDs) == 0 {
+		return nil
+	}
+	if len(childIDs) == 1 {
+		return w.waitChildWithEvents(ctx, parent, childIDs[0])
+	}
+
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, len(childIDs))
+	for _, childID := range childIDs {
+		childID := childID
+		go func() {
+			results <- w.waitChildWithEvents(waitCtx, parent, childID)
+		}()
+	}
+
+	var errs []error
+	for received := 1; received <= len(childIDs); received++ {
+		err := <-results
+		if err == nil {
+			cancel()
+			for remaining := received + 1; remaining <= len(childIDs); remaining++ {
+				if drainErr := <-results; drainErr != nil {
+					errs = append(errs, drainErr)
+				}
+			}
+			return nil
+		}
+		errs = append(errs, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(errs...)
+}
+
 func settledChildError(child Child) error {
 	if child.Outcome.ExitCode == 4 || child.Outcome.State == "in_doubt" {
 		return agent.ErrOperationInDoubt
@@ -727,10 +765,10 @@ func (w *Work) Close(ctx context.Context) error {
 func (w *Work) AgentOption() agent.Option {
 	return func(a *agent.Agent) {
 		agent.WithRuntimeHooks(agent.RuntimeHooks{BeforeRequest: func(ctx context.Context, request *providers.StreamRequest) (*agent.HookedResponse, error) {
-			if err := w.acquire(ctx, request.Options.RunID); err != nil {
+			if err := w.prepareAgentRequest(ctx, request); err != nil {
 				return nil, err
 			}
-			return nil, w.checkWorkToolProgress(ctx, request.Options.RunID)
+			return nil, nil
 		},
 			BeforeComplete: func(ctx context.Context, _ agent.RunResult) (agent.CompletionDecision, error) {
 				id := a.Snapshot().RunID
@@ -754,6 +792,14 @@ func (w *Work) AgentOption() agent.Option {
 					return agent.CompletionAllow, err
 				}
 				if len(snap.Tasks) > 0 && !manager.AllComplete() {
+					mark, _ := json.Marshal(snap.Tasks)
+					diagnostic, err := w.recordDelegationNoProgress(ctx, id, delegationCompletionKind, "task_plan", delegationCompletionThreshold, "resume_work", string(mark))
+					if err != nil {
+						return agent.CompletionAllow, err
+					}
+					if diagnostic != nil {
+						return agent.CompletionAllow, fmt.Errorf("%w: persisted task plan remains incomplete: %w", errWorkIncomplete, agent.ErrRetry)
+					}
 					a.Steer(summarizer.TagMessageDetails(
 						ai.Message{Role: ai.RoleUser, Content: []ai.ContentBlock{{Type: ai.ContentText, Text: "Finish the persisted task plan using task tools before completing."}}},
 						summarizer.OriginEnvelope{Origin: summarizer.OriginRuntimeSteer, Version: 1, Kind: "task_plan"},

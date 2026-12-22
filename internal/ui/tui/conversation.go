@@ -476,7 +476,6 @@ func (m *model) markAssistantCommentary() {
 // of appearing as parent assistant speech.
 func (m *model) updateTypedVisualEvent(event *execution.Event, payload eventPayload) (handled, changed bool) {
 	if event.ParentRunID != "" {
-		m.run.observeChild(event, payload)
 		switch event.Type {
 		case "agent_started", "agent_completed", "agent_settled", "completed":
 		default:

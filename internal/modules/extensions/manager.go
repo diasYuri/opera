@@ -66,28 +66,30 @@ func withoutGitReadDescriptors(descriptors []tools.ToolDescriptor) []tools.ToolD
 }
 
 type Manager struct {
-	safePoint              func(context.Context, string, func() error) error
-	PreDelegationView      func(context.Context, string, string) bool
-	PreTakeoverView        func(context.Context, string, string) bool
-	PreOptionalPlanView    func(context.Context, string, string) bool
-	PreRetryView           func(context.Context, string, string) bool
-	PreCloseView           func(context.Context, string, string) bool
-	PreGitReadView         func(context.Context, string, string) bool
-	PreSubagentSchemasView func(context.Context, string, string) bool
-	WorkContractView       func(context.Context, string, string) bool
-	LegacyContextView      func(context.Context, string, string) bool
-	IsChildRun             func(context.Context, string) bool
-	Host                   *extensionhost.Host
-	Registry               *tools.Registry
-	WASM                   wasm.Manager
-	Memory                 *memoryext.Extension
-	Settings               Settings
-	Config                 config.Resolved
-	Secret                 SecretLookup
-	DiscoveryError         string
-	Offline                bool
-	mu                     sync.Mutex
-	grants                 map[string]map[wasm.Capability]bool
+	safePoint               func(context.Context, string, func() error) error
+	PreDelegationView       func(context.Context, string, string) bool
+	PreTakeoverView         func(context.Context, string, string) bool
+	PreOptionalPlanView     func(context.Context, string, string) bool
+	PreRetryView            func(context.Context, string, string) bool
+	PreCloseView            func(context.Context, string, string) bool
+	PreGitReadView          func(context.Context, string, string) bool
+	PreAlternativeGroupView func(context.Context, string, string) bool
+	PreSubagentSchemasView  func(context.Context, string, string) bool
+	PreWorkCriteriaView     func(context.Context, string, string) bool
+	WorkContractView        func(context.Context, string, string) bool
+	LegacyContextView       func(context.Context, string, string) bool
+	IsChildRun              func(context.Context, string) bool
+	Host                    *extensionhost.Host
+	Registry                *tools.Registry
+	WASM                    wasm.Manager
+	Memory                  *memoryext.Extension
+	Settings                Settings
+	Config                  config.Resolved
+	Secret                  SecretLookup
+	DiscoveryError          string
+	Offline                 bool
+	mu                      sync.Mutex
+	grants                  map[string]map[wasm.Capability]bool
 }
 
 func New(ctx context.Context, cfg config.Resolved, registry *tools.Registry, secret SecretLookup, offline bool) (*Manager, error) {
@@ -344,6 +346,20 @@ func (m *Manager) WorkToolGeneration() string {
 	return m.toolGenerationLocked(m.Registry.List())
 }
 
+func (m *Manager) PreWorkCriteriaGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preWorkCriteriaLocked(m.Registry.List())
+}
+
+func (m *Manager) preWorkCriteriaLocked(descriptors []tools.ToolDescriptor) string {
+	historical, changed := execution.RestorePreWorkCriteriaDescriptors(descriptors)
+	if !changed {
+		return ""
+	}
+	return m.toolGenerationLocked(historical)
+}
+
 func withoutWorkContractTools(descriptors []tools.ToolDescriptor) []tools.ToolDescriptor {
 	return slices.DeleteFunc(slices.Clone(descriptors), func(tool tools.ToolDescriptor) bool {
 		return execution.IsWorkContractTool(tool.Name)
@@ -392,6 +408,29 @@ func (m *Manager) PreSubagentSchemasGeneration() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.preSubagentSchemasLocked(withoutWorkContractTools(m.Registry.List()))
+}
+
+func (m *Manager) PreAlternativeGroupGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preAlternativeGroupLocked(withoutWorkContractTools(m.Registry.List()))
+}
+
+func (m *Manager) PreAlternativeGroupWorkGeneration() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preAlternativeGroupLocked(m.Registry.List())
+}
+
+func (m *Manager) preAlternativeGroupLocked(descriptors []tools.ToolDescriptor) string {
+	if m.PreAlternativeGroupView == nil {
+		return ""
+	}
+	historical, changed := execution.RestorePreAlternativeGroupDescriptors(descriptors)
+	if !changed {
+		return ""
+	}
+	return m.toolGenerationLocked(historical)
 }
 
 func (m *Manager) preSubagentSchemasLocked(descriptors []tools.ToolDescriptor) string {
@@ -699,15 +738,23 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	m.mu.Lock()
 	fullGeneration := m.toolGenerationLocked(descriptors)
 	workView := m.WorkContractView
+	preAlternativeGroupWork := m.preAlternativeGroupLocked(descriptors)
+	preAlternativeGroupView := m.PreAlternativeGroupView
+	preWorkCriteriaWork := m.preWorkCriteriaLocked(descriptors)
+	preWorkCriteriaView := m.PreWorkCriteriaView
 	m.mu.Unlock()
 	baseDescriptors := withoutWorkContractTools(descriptors)
-	if len(baseDescriptors) != len(descriptors) && (identity.RunID == "" || workView == nil || !workView(ctx, identity.RunID, fullGeneration)) {
+	workContractView := identity.RunID != "" && workView != nil && workView(ctx, identity.RunID, fullGeneration)
+	historicalWorkContractView := identity.RunID != "" && preAlternativeGroupWork != "" && preAlternativeGroupView != nil && preAlternativeGroupView(ctx, identity.RunID, preAlternativeGroupWork)
+	historicalWorkCriteriaView := identity.RunID != "" && preWorkCriteriaWork != "" && preWorkCriteriaView != nil && preWorkCriteriaView(ctx, identity.RunID, preWorkCriteriaWork)
+	if len(baseDescriptors) != len(descriptors) && !workContractView && !historicalWorkContractView && !historicalWorkCriteriaView {
 		descriptors = baseDescriptors
 		runtimeTools = historicalRuntimeTools{ToolRegistry: runtimeTools, descriptors: descriptors}
 	}
 	m.mu.Lock()
 	generation := m.toolGenerationLocked(descriptors)
 	preSubagentSchemas := m.preSubagentSchemasLocked(descriptors)
+	preAlternativeGroup := m.preAlternativeGroupLocked(descriptors)
 	preGitRead := m.preGitReadLocked(descriptors)
 	preContextRead := m.preContextReadLocked(descriptors)
 	preTakeover := m.preTakeoverLocked(descriptors)
@@ -719,6 +766,7 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	withoutContext := m.withoutContextDescriptorsLocked(descriptors)
 	legacyView := m.LegacyContextView
 	preSubagentSchemasView := m.PreSubagentSchemasView
+	preAlternativeGroupView = m.PreAlternativeGroupView
 	preGitReadView := m.PreGitReadView
 	preTakeoverView := m.PreTakeoverView
 	preOptionalPlanView := m.PreOptionalPlanView
@@ -730,8 +778,16 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 	historicalSubagentSchemas := false
 	historicalPlanSchema := false
 	historicalNoGitRead := false
+	historicalAlternativeGroup := false
+	historicalWorkCriteria := false
 	if identity.RunID != "" {
-		if preSubagentSchemas != "" && preSubagentSchemasView != nil && preSubagentSchemasView(ctx, identity.RunID, preSubagentSchemas) {
+		if historicalWorkCriteriaView {
+			generation = preWorkCriteriaWork
+			historicalWorkCriteria = true
+		} else if preAlternativeGroup != "" && preAlternativeGroupView != nil && preAlternativeGroupView(ctx, identity.RunID, preAlternativeGroup) {
+			generation = preAlternativeGroup
+			historicalAlternativeGroup = true
+		} else if preSubagentSchemas != "" && preSubagentSchemasView != nil && preSubagentSchemasView(ctx, identity.RunID, preSubagentSchemas) {
 			generation = preSubagentSchemas
 			historicalSubagentSchemas = true
 		} else if preGitRead != "" && preGitReadView != nil && preGitReadView(ctx, identity.RunID, preGitRead) {
@@ -775,8 +831,14 @@ func (m *Manager) AcquireRuntimeView(ctx context.Context) (*agent.RuntimeView, e
 			generation = withoutContext
 		}
 	}
-	if historicalSubagentSchemas || historicalPlanSchema || historicalNoGitRead {
+	if historicalSubagentSchemas || historicalPlanSchema || historicalNoGitRead || historicalAlternativeGroup || historicalWorkCriteria {
 		historicalDescriptors := descriptors
+		if historicalWorkCriteria {
+			historicalDescriptors, _ = execution.RestorePreWorkCriteriaDescriptors(historicalDescriptors)
+		}
+		if historicalAlternativeGroup {
+			historicalDescriptors, _ = execution.RestorePreAlternativeGroupDescriptors(historicalDescriptors)
+		}
 		if historicalSubagentSchemas {
 			historicalDescriptors = preSubagentSchemasDescriptors(historicalDescriptors)
 		}

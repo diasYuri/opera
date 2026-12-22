@@ -167,6 +167,24 @@ func (w *Work) auditOwner(ctx context.Context, runID string) (string, error) {
 	return "", errors.New("no audit is active for this execution")
 }
 
+func (w *Work) authorizeAuditTool(ctx context.Context, runID, tool string) error {
+	root, err := w.auditOwner(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if tool != auditFindingsTool || root == runID {
+		return nil
+	}
+	metadata, err := w.Service.Metadata(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if metadata.WorkReviewMark == "" {
+		return errors.New("only the independent reviewer can inspect other audit findings")
+	}
+	return nil
+}
+
 func (w *Work) auditList(ctx context.Context, request tools.ToolRequest) (tools.ToolResponse, error) {
 	root, err := w.auditOwner(ctx, request.RunID)
 	if err != nil {

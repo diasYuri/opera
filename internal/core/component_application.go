@@ -83,6 +83,10 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.ContextBudget = min(service.MaxTokens*2, cfg.Int("limits.attachment_bytes"), 256*1024)
 		service.LoadContext = contextfiles.Load
 		service.AuditInventory = contextfiles.AuditInventory
+		service.UntrackedInventory = contextfiles.UntrackedInventory
+		service.InvestigationInventory = contextfiles.InvestigationInventory
+		service.InvestigationGit = contextfiles.InvestigationGit
+		service.InvestigationExclusion = contextfiles.InvestigationExclusion
 		service.AuditRead = contextfiles.AuditRead
 		service.LoadImages = func(ctx context.Context, paths []string) ([]ai.ContentBlock, error) {
 			images, err := contextfiles.Images(ctx, cfg.Paths.Workspace, paths, visionProvider.Capabilities(cfg.String("model")).Vision, min(cfg.Int("limits.context_tokens")*2, cfg.Int("limits.attachment_bytes"), 256*1024))
@@ -102,7 +106,10 @@ func applicationDefinition(keys compositionKeys) component.Definition {
 		service.PreRetryGenerationSource = extensions.PreRetryGeneration
 		service.PreCloseGenerationSource = extensions.PreCloseGeneration
 		service.PreGitReadGenerationSource = extensions.PreGitReadGeneration
+		service.PreAlternativeGroupGenerationSource = extensions.PreAlternativeGroupGeneration
+		service.PreAlternativeGroupWorkGenerationSource = extensions.PreAlternativeGroupWorkGeneration
 		service.PreSubagentSchemasGenerationSource = extensions.PreSubagentSchemasGeneration
+		service.PreWorkCriteriaGenerationSource = extensions.PreWorkCriteriaGeneration
 		if !opts.Management {
 			service.ModelInfo = resolveModelInfo(ctx, opts.ProviderCatalog, visionProvider, cfg.String("provider"), cfg.String("model"))
 			service.Summarizer = summaryProvider{provider: visionProvider, credential: opts.Credential, timeout: cfg.String("limits.process_timeout")}

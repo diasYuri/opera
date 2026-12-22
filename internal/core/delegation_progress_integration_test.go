@@ -116,7 +116,7 @@ func TestScriptedParentReadsListBetweenPlansAndActsOnDiagnostic(t *testing.T) {
 	defer closeRuntime(t, runtime)
 	result, err := runtime.Service.Execute(ctx, execmod.Request{Prompt: "coordinate a small change"}, nil)
 	if err != nil || result.ExitCode != 0 {
-		t.Fatalf("scripted recovery run = %+v, %v; saw=%t acted=%t requests=%d", result, err, provider.sawDiagnostic, provider.acted, len(provider.ScriptProvider.Requests()))
+		t.Fatalf("scripted recovery run = %+v, %v; saw=%t acted=%t requests=%d", result, err, provider.sawDiagnostic, provider.acted, len(provider.Requests()))
 	}
 	if !provider.sawDiagnostic || !provider.acted || !provider.inspected {
 		t.Fatalf("provider did not receive and act on the recovery diagnostic: saw=%t acted=%t inspected=%t", provider.sawDiagnostic, provider.acted, provider.inspected)

@@ -86,6 +86,42 @@ func TestSubagentToolDescriptorsHaveDedicatedSchemasAndDescriptions(t *testing.T
 	}
 }
 
+func TestAlternativeGroupSchemaPreservesHistoricalPlanCheckpoints(t *testing.T) {
+	spec := subagentDescriptorSpecs["subagent_plan"]
+	var current struct {
+		Properties map[string]struct {
+			Items struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"items"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(spec.schema, &current); err != nil {
+		t.Fatal(err)
+	}
+	nodes, ok := current.Properties["nodes"]
+	if !ok {
+		t.Fatal("current plan schema is missing nodes")
+	}
+	if _, ok := nodes.Items.Properties["alternative_group"]; !ok {
+		t.Fatal("current plan schema does not expose alternative_group")
+	}
+
+	var historical struct {
+		Properties map[string]struct {
+			Items struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"items"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(spec.historicalSchema, &historical); err != nil {
+		t.Fatal(err)
+	}
+	oldNodes := historical.Properties["nodes"]
+	if _, ok := oldNodes.Items.Properties["alternative_group"]; ok {
+		t.Fatal("historical checkpoint schema was changed by alternative groups")
+	}
+}
+
 func TestRestorePreSubagentSchemasDescriptors(t *testing.T) {
 	registry := tools.NewRegistry()
 	defer func() { _ = registry.Close(t.Context()) }()
@@ -120,5 +156,56 @@ func TestRestorePreSubagentSchemasDescriptors(t *testing.T) {
 	}
 	if string(out[0].InputSchema) != `{"type":"object"}` {
 		t.Fatalf("synthetic descriptor mutated: %s", out[0].InputSchema)
+	}
+}
+
+func TestRestorePreAlternativeGroupDescriptors(t *testing.T) {
+	registry := tools.NewRegistry()
+	defer func() { _ = registry.Close(t.Context()) }()
+	registerSubagentToolsForTest(t, registry)
+
+	current := registry.List()
+	restored, changed := RestorePreAlternativeGroupDescriptors(current)
+	if !changed {
+		t.Fatal("expected the alternative group field to restore the prior plan descriptor")
+	}
+	var found bool
+	for i := range restored {
+		if restored[i].Name != "subagent_plan" {
+			continue
+		}
+		found = true
+		if restored[i].Description != preAlternativeGroupDescription {
+			t.Fatalf("restored plan description = %q", restored[i].Description)
+		}
+		var schema struct {
+			Properties map[string]struct {
+				Items struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"items"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(restored[i].InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := schema.Properties["nodes"].Items.Properties["alternative_group"]; ok {
+			t.Fatal("restored plan schema still exposes alternative_group")
+		}
+		if string(restored[i].InputSchema) == string(current[i].InputSchema) {
+			t.Fatal("restored plan schema did not change")
+		}
+	}
+	if !found {
+		t.Fatal("subagent_plan descriptor was not registered")
+	}
+
+	unchanged, changed := RestorePreAlternativeGroupDescriptors(restored)
+	if changed {
+		t.Fatal("restoring an already historical descriptor should be a no-op")
+	}
+	if !slices.EqualFunc(unchanged, restored, func(a, b tools.ToolDescriptor) bool {
+		return a.Name == b.Name && a.Description == b.Description && string(a.InputSchema) == string(b.InputSchema)
+	}) {
+		t.Fatal("historical descriptors changed during a no-op restore")
 	}
 }

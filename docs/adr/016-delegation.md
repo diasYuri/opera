@@ -110,6 +110,24 @@ plano ou seu próprio encerramento. Um filho ativo precisa terminar antes do
 encerramento, e aprovação pendente ou efeito `pending`/`in_doubt` exige resolução
 ou reconciliação explícita.
 
+Buscas alternativas são opt-in por `alternative_group` em nós de filho somente
+leitura, com `read_scope` explícito e sem `write_scope`. O Guard aplica uma lista
+de ferramentas de leitura tanto na composição quanto na chamada; ferramentas de
+mutação do workspace, do estado de trabalho ou externas são bloqueadas mesmo
+quando declaradas em um brief. Escopo de leitura vazio em registros malformados
+falha fechado. Cada grupo tem ao menos duas atribuições com o mesmo `task_id`,
+estado optional e pré-requisitos. A primeira entrega que o pai verificar e
+aceitar com `subagent_review` satisfaz o grupo; um resultado em revisão apenas encerra a
+espera desse grupo para o pai inspecioná-lo e ainda não libera dependentes. Uma
+dependência que referencia um membro do grupo é liberada quando qualquer membro
+é aceito. A aceitação é única por grupo. O Opera cancela e drena os demais
+filhos, verifica operações duráveis e só então persiste os nós como
+`superseded`, ligados ao vencedor. Um lock indisponível ou efeito `pending` /
+`in_doubt` mantém a reconciliação bloqueada; retomar a árvore tenta reconciliar
+novamente. Checkpoints e planos sem `alternative_group` mantêm a semântica
+all-required. A ferramenta atual expõe o novo campo, enquanto seu schema
+histórico continua disponível para checkpoints anteriores.
+
 ### Limites e autorização
 
 - Até 32 nós por plano e 64 filhos por pai; `agents.max_concurrent` começa em 4

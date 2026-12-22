@@ -1385,17 +1385,6 @@ func toolResultText(request providers.StreamRequest, tool string) string {
 	return result.String()
 }
 
-func toolResultFirstBlockText(request providers.StreamRequest, tool string) string {
-	for i := len(request.Context.Messages) - 1; i >= 0; i-- {
-		message := request.Context.Messages[i]
-		if message.ToolResult == nil || message.ToolResult.ToolName != tool || len(message.ToolResult.Content) == 0 {
-			continue
-		}
-		return message.ToolResult.Content[0].Text
-	}
-	return ""
-}
-
 func toolResultChildID(request providers.StreamRequest, tool string) string {
 	for _, message := range request.Context.Messages {
 		if message.ToolResult == nil || message.ToolResult.ToolName != tool {
@@ -2460,9 +2449,10 @@ func TestDelegationRecoveryAfterCompactionRejectsTwiceAndTakesOver(t *testing.T)
 	}
 	var node, baseline execmod.DelegationNode
 	for _, candidate := range plan.Nodes {
-		if candidate.ID == "repair" {
+		switch candidate.ID {
+		case "repair":
 			node = candidate
-		} else if candidate.ID == "baseline" {
+		case "baseline":
 			baseline = candidate
 		}
 	}

@@ -289,7 +289,7 @@ func (s *Service) prepareContextMode(ctx context.Context, request *providers.Str
 		hydrate:         hydrate,
 		readToolAllowed: readToolAllowed,
 	}.clone()
-	observation.request.Context.SystemPrompt = applySessionContextGuidance(
+	observation.request.Context.SystemPrompt = applyRuntimeSessionContextGuidance(
 		observation.request.Context.SystemPrompt,
 		hasAdvertisedTool(request.Context.Tools, SessionContextNote),
 		readToolAllowed && hasAdvertisedTool(request.Context.Tools, SessionContextReadToolName),
@@ -817,7 +817,7 @@ func (s *Service) prepareLegacyContext(ctx context.Context, request *providers.S
 		key.child = run
 	}
 	observation := contextObservation{request: *request, hydrate: hydrate}.clone()
-	observation.request.Context.SystemPrompt = applySessionContextGuidance(
+	observation.request.Context.SystemPrompt = applyRuntimeSessionContextGuidance(
 		observation.request.Context.SystemPrompt,
 		hasAdvertisedTool(request.Context.Tools, SessionContextNote),
 		false,

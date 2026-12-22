@@ -115,8 +115,8 @@ func (w *Work) readDelegationEventTrail(ctx context.Context, parent string) (del
 		return delegationEventTrail{}, delegationPersistenceError("read delegation event trail", err)
 	}
 	var trail delegationEventTrail
-	if err := json.Unmarshal(doc.Data, &trail); err != nil {
-		return delegationEventTrail{}, nil
+	if json.Unmarshal(doc.Data, &trail) != nil {
+		trail = delegationEventTrail{}
 	}
 	return trail, nil
 }
@@ -215,7 +215,7 @@ func safeDelegationEventCode(eventType, code string) (string, bool) {
 		}
 	case "assignment_resolved":
 		switch code {
-		case "canceled", "dependency_revised", "dependency_unblocked", "dependency_closed":
+		case "canceled", "dependency_revised", "dependency_unblocked", "dependency_closed", "alternative_satisfied":
 			return code, true
 		}
 	case "assignment_retried":
@@ -369,6 +369,8 @@ func delegationStateEvent(state, delivery string) (string, string) {
 		return "assignment_rejected", safeDeliveryCode(delivery)
 	case "abandoned":
 		return "assignment_closed", "abandoned"
+	case "superseded":
+		return "assignment_resolved", "alternative_satisfied"
 	case "blocked":
 		return "assignment_blocked", "child_blocked"
 	case "blocked_approval":
@@ -594,10 +596,6 @@ func findDelegationNodeAttempt(plan DelegationPlan, nodeID, runID string) (uint6
 		return delegationAttempt(node.Attempt), node.ChildID
 	}
 	return 0, ""
-}
-
-func (w *Work) appendDelegationLifecycleEvent(ctx context.Context, event DelegationLifecycleEvent) error {
-	return w.appendDelegationLifecycleEvents(ctx, event.PlanID, []DelegationLifecycleEvent{event})
 }
 
 func (w *Work) appendDelegationLifecycleEvents(ctx context.Context, parent string, events []DelegationLifecycleEvent) error {

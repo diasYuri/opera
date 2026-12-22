@@ -72,7 +72,11 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	var builder promptBuilder
 
 	// Static prefix (cacheable across workspaces and sessions).
-	builder.addStatic("opera", "# Opera", operaGuidance)
+	guidance := operaGuidance
+	if !input.Child {
+		guidance += "\n\n" + userReplyGuidance
+	}
+	builder.addStatic("opera", "# Opera", guidance)
 	builder.addStatic("runtime-mode", "# Runtime mode", mode.PromptInstructions)
 	builder.addStatic("agent-profile:"+profile.ID, "# Agent profile", profile.PromptInstructions)
 	builder.addStatic("agent-profile-context:"+profile.ID, "## Profile context", profile.ContextInstructions)
@@ -108,6 +112,11 @@ func BuildPrompt(input PromptInput) BuiltPrompt {
 	builder.addDynamic("skill-catalog", "# Available skills", input.SkillCatalog)
 	builder.addDynamic("skill-instructions", "# Active skill instructions", input.SkillInstructions)
 	builder.addDynamicWhen(input.SessionContext.Enabled, "session-context", sessionContextSectionHeading, sessionContextGuidanceBody(input.SessionContext.AllowNoteTool, input.SessionContext.AllowReadTool))
+	if !input.Child && input.WorkContract != broadInvestigationContractV1 && input.WorkContract != auditContractV1 {
+		if scopeGuidance := simpleTaskGuidance(input.Task); scopeGuidance != "" {
+			builder.addDynamic("scope-calibration", "# Scope calibration", scopeGuidance)
+		}
+	}
 
 	task := input.Task
 	if task != "" {
@@ -160,6 +169,10 @@ func workContractGuidance(contract string) string {
 		return diagnosisContractGuidance
 	case investigationContractV1:
 		return investigationGuidance
+	case broadInvestigationContractV1:
+		return investigationGuidance + " For broad requests, read every tracked and non-ignored untracked file in full; coverage cannot be inferred from one result. If task_criteria lists coverage_exclusions or a partial criterion, explicitly report each exclusion and its reason; do not claim complete coverage."
+	case pointInvestigationContractV1:
+		return pointInvestigationGuidance
 	case auditContractV1:
 		return auditContractGuidance
 	default:

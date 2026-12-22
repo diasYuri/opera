@@ -19,6 +19,141 @@ import (
 
 const auditMaxFile = 16 * 1024 * 1024
 
+func InvestigationExclusion(ctx context.Context, workspace, name string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !fs.ValidPath(name) || name == "." {
+		return "", errors.New("invalid path")
+	}
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	parts := strings.Split(name, "/")
+	for i := range parts {
+		info, err := root.Lstat(filepath.Join(parts[:i+1]...))
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return "path is missing: content unavailable", nil
+			}
+			if errors.Is(err, fs.ErrPermission) {
+				return "access denied: content unavailable", nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "symlink: content was not followed", nil
+		}
+		if i == len(parts)-1 && !info.Mode().IsRegular() {
+			return "special file: content was not read", nil
+		}
+	}
+	file, err := root.OpenFile(filepath.FromSlash(name), auditOpenFlags, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "path is missing: content unavailable", nil
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return "access denied: content unavailable", nil
+		}
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "special file: content was not read", nil
+	}
+	if info.Size() > auditMaxFile {
+		return fmt.Sprintf("file exceeds %d bytes; content was not read", auditMaxFile), nil
+	}
+	data, err := io.ReadAll(io.LimitReader(file, auditMaxFile+1))
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if len(data) > auditMaxFile {
+		return fmt.Sprintf("file exceeds %d bytes; content was not read", auditMaxFile), nil
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return "binary or invalid UTF-8: text coverage unavailable", nil
+	}
+	return "", nil
+}
+
+func InvestigationGit(ctx context.Context, workspace string, args []string) (string, error) {
+	git := exec.CommandContext(ctx, "git", args...)
+	git.Dir = workspace
+	pipe, err := git.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := git.Start(); err != nil {
+		return "", err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(pipe, auditMaxFile+1))
+	closeErr := pipe.Close()
+	waitErr := git.Wait()
+	if len(raw) > auditMaxFile {
+		return "", errors.New("git evidence exceeds the verification budget")
+	}
+	if err := errors.Join(readErr, closeErr, waitErr, ctx.Err()); err != nil {
+		return "", fmt.Errorf("verify Git evidence: %w", err)
+	}
+	return string(raw), nil
+}
+
+func UntrackedInventory(ctx context.Context, workspace string) ([]string, error) {
+	return investigationInventory(ctx, workspace, false)
+}
+
+func InvestigationInventory(ctx context.Context, workspace string) ([]string, error) {
+	return investigationInventory(ctx, workspace, true)
+}
+
+func investigationInventory(ctx context.Context, workspace string, tracked bool) ([]string, error) {
+	args := []string{"ls-files", "--others", "--exclude-standard", "-z"}
+	if tracked {
+		args = append(args, "--cached")
+	}
+	git := exec.CommandContext(ctx, "git", args...)
+	git.Dir = workspace
+	pipe, err := git.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := git.Start(); err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(pipe, 16*1024*1024+1))
+	closeErr := pipe.Close()
+	waitErr := git.Wait()
+	if len(raw) > 16*1024*1024 {
+		return nil, errors.New("untracked inventory exceeds the path budget")
+	}
+	if err := errors.Join(readErr, closeErr, waitErr, ctx.Err()); err != nil {
+		return nil, fmt.Errorf("enumerate untracked files: %w", err)
+	}
+	var paths []string
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		name := string(entry)
+		if !fs.ValidPath(name) || name == "." {
+			return nil, errors.New("invalid untracked path")
+		}
+		paths = append(paths, name)
+	}
+	return paths, nil
+}
+
 func AuditInventory(ctx context.Context, workspace string) ([]execution.AuditFile, error) {
 	git := exec.CommandContext(ctx, "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z")
 	git.Dir = workspace
@@ -34,7 +169,7 @@ func AuditInventory(ctx context.Context, workspace string) ([]execution.AuditFil
 	closeErr := paths.Close()
 	waitErr := git.Wait()
 	if len(raw) > limit {
-		return nil, errors.New("Git audit inventory exceeds the path budget")
+		return nil, errors.New("git audit inventory exceeds the path budget")
 	}
 	if err := errors.Join(readErr, closeErr, waitErr); err != nil {
 		return nil, fmt.Errorf("enumerate Git audit paths: %w", err)
@@ -43,7 +178,7 @@ func AuditInventory(ctx context.Context, workspace string) ([]execution.AuditFil
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	var result []execution.AuditFile
 	seen := make(map[string]bool)
 	for _, entry := range bytes.Split(raw, []byte{0}) {
@@ -84,11 +219,11 @@ func openAuditFile(root *os.Root, name string) ([]byte, error) {
 			return nil, errExcludedAuditFile
 		}
 	}
-	file, err := root.Open(filepath.FromSlash(name))
+	file, err := root.OpenFile(filepath.FromSlash(name), auditOpenFlags, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -117,7 +252,7 @@ func AuditRead(ctx context.Context, workspace, path string, offset int64, limit 
 	if err != nil {
 		return execution.AuditChunk{}, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	data, err := openAuditFile(root, path)
 	if err != nil {
 		return execution.AuditChunk{}, err

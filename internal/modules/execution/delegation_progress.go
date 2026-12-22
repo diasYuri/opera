@@ -139,8 +139,8 @@ func (w *Work) readDelegationNoProgress(ctx context.Context, parent, bucket stri
 		return nil, err
 	}
 	var state delegationProgressState
-	if err := json.Unmarshal(doc.Data, &state); err != nil {
-		return nil, nil
+	if json.Unmarshal(doc.Data, &state) != nil {
+		state = delegationProgressState{}
 	}
 	if state.Count < state.Threshold || state.Threshold == 0 {
 		return nil, nil
@@ -228,7 +228,7 @@ func (w *Work) recordDelegationToolError(ctx context.Context, requestName, paren
 func delegationCompletionMark(plan DelegationPlan) string {
 	assignments := make([]string, 0, len(plan.Nodes))
 	for _, node := range plan.Nodes {
-		assignments = append(assignments, fmt.Sprintf("%q %s %d %s", node.ID, node.Owner, node.Attempt, node.State))
+		assignments = append(assignments, fmt.Sprintf("%q %s %d %s %s", node.ID, node.Owner, node.Attempt, node.State, node.AlternativeGroup))
 	}
 	sort.Strings(assignments)
 	return strings.Join(assignments, "\n")
@@ -236,12 +236,13 @@ func delegationCompletionMark(plan DelegationPlan) string {
 
 func (w *Work) delegationProgressMark(ctx context.Context, parent string) string {
 	type assignmentMark struct {
-		ID            string `json:"id"`
-		Owner         string `json:"owner"`
-		State         string `json:"state"`
-		DeliveryState string `json:"delivery_state,omitempty"`
-		ChildID       string `json:"child_id,omitempty"`
-		Attempt       uint64 `json:"attempt,omitempty"`
+		ID               string `json:"id"`
+		Owner            string `json:"owner"`
+		State            string `json:"state"`
+		DeliveryState    string `json:"delivery_state,omitempty"`
+		AlternativeGroup string `json:"alternative_group,omitempty"`
+		ChildID          string `json:"child_id,omitempty"`
+		Attempt          uint64 `json:"attempt,omitempty"`
 	}
 	type childMark struct {
 		ID         string      `json:"id"`
@@ -262,7 +263,7 @@ func (w *Work) delegationProgressMark(ctx context.Context, parent string) string
 	if plan, err := w.GetDelegationPlan(ctx, parent); err == nil {
 		for _, node := range plan.Nodes {
 			mark.Assignments = append(mark.Assignments, assignmentMark{
-				ID: node.ID, Owner: node.Owner, State: node.State, DeliveryState: node.DeliveryState, ChildID: node.ChildID, Attempt: node.Attempt,
+				ID: node.ID, Owner: node.Owner, State: node.State, DeliveryState: node.DeliveryState, AlternativeGroup: node.AlternativeGroup, ChildID: node.ChildID, Attempt: node.Attempt,
 			})
 		}
 		sort.Slice(mark.Assignments, func(i, j int) bool { return mark.Assignments[i].ID < mark.Assignments[j].ID })
@@ -403,9 +404,10 @@ func (w *Work) reviewAlreadyRecorded(ctx context.Context, parent, nodeID, decisi
 		return false
 	}
 	state := ""
-	if decision == "accept" {
+	switch decision {
+	case "accept":
 		state = "accepted"
-	} else if decision == "reject" {
+	case "reject":
 		state = "rejected"
 	}
 	if state == "" {

@@ -675,7 +675,7 @@ func TestSubagentWaitYieldsCapacityAndCancelsOnParentContext(t *testing.T) {
 	cancel()
 	select {
 	case err := <-result:
-		if err != context.Canceled {
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled child wait returned %v", err)
 		}
 	case <-time.After(5 * time.Second):

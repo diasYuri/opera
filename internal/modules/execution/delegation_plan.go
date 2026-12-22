@@ -57,6 +57,7 @@ type DelegationNode struct {
 	Deliverable             string                `json:"deliverable"`
 	Owner                   string                `json:"owner"` // "parent" or "child".
 	Optional                bool                  `json:"optional,omitempty"`
+	AlternativeGroup        string                `json:"alternative_group,omitempty"`
 	DependsOn               []string              `json:"depends_on,omitempty"`
 	ReadScope               []string              `json:"read_scope,omitempty"`
 	WriteScope              []string              `json:"write_scope,omitempty"`
@@ -113,6 +114,7 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 		return errors.New("delegation plan requires a valid reason of at most 2048 bytes")
 	}
 	ids := make(map[string]bool, len(plan.Nodes))
+	groups := make(map[string][]DelegationNode)
 	for _, node := range plan.Nodes {
 		if !validDelegationID(node.ID) || ids[node.ID] {
 			return fmt.Errorf("delegation node has an empty, invalid, or duplicate ID %q", node.ID)
@@ -120,6 +122,15 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 		ids[node.ID] = true
 		if node.Owner != "parent" && node.Owner != "child" {
 			return fmt.Errorf("delegation node %q owner must be parent or child", node.ID)
+		}
+		if node.AlternativeGroup != "" {
+			if !validDelegationID(node.AlternativeGroup) {
+				return fmt.Errorf("delegation node %q has an invalid alternative group", node.ID)
+			}
+			if node.Owner != "child" || len(node.ReadScope) == 0 || len(node.WriteScope) > 0 {
+				return fmt.Errorf("alternative group %q must contain read-only child assignments with an explicit read scope", node.AlternativeGroup)
+			}
+			groups[node.AlternativeGroup] = append(groups[node.AlternativeGroup], node)
 		}
 		if strings.TrimSpace(node.Objective) == "" || strings.TrimSpace(node.Deliverable) == "" ||
 			!validDelegationText(node.Objective) || !validDelegationText(node.Deliverable) {
@@ -155,10 +166,80 @@ func ValidateDelegationPlan(plan DelegationPlan, workspace string) error {
 			seen[dependency] = true
 		}
 	}
+	for group, nodes := range groups {
+		if len(nodes) < 2 {
+			return fmt.Errorf("alternative group %q requires at least two assignments", group)
+		}
+		first := nodes[0]
+		for _, node := range nodes[1:] {
+			if node.TaskID != first.TaskID || node.Optional != first.Optional || !sameDelegationDependencies(node.DependsOn, first.DependsOn) {
+				return fmt.Errorf("alternative group %q assignments must share task ID, optional status, and prerequisites", group)
+			}
+		}
+		for _, node := range nodes {
+			for _, dependency := range node.DependsOn {
+				if byID, found := delegationNodeByID(plan, dependency); found && byID.AlternativeGroup == group {
+					return fmt.Errorf("alternative group %q assignments cannot depend on each other", group)
+				}
+			}
+		}
+	}
 	if hasDelegationCycle(plan.Nodes) {
 		return errors.New("delegation plan contains a dependency cycle")
 	}
 	return nil
+}
+
+func sameDelegationDependencies(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	leftSorted := append([]string(nil), left...)
+	rightSorted := append([]string(nil), right...)
+	sort.Strings(leftSorted)
+	sort.Strings(rightSorted)
+	for index := range leftSorted {
+		if leftSorted[index] != rightSorted[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func delegationDependencyAccepted(plan DelegationPlan, id string) bool {
+	_, accepted := acceptedDelegationDependency(plan, id)
+	return accepted
+}
+
+func acceptedDelegationDependency(plan DelegationPlan, id string) (DelegationNode, bool) {
+	node, found := delegationNodeByID(plan, id)
+	if !found {
+		return DelegationNode{}, false
+	}
+	if node.State == "accepted" {
+		return node, true
+	}
+	if node.AlternativeGroup == "" {
+		return DelegationNode{}, false
+	}
+	for _, candidate := range plan.Nodes {
+		if candidate.AlternativeGroup == node.AlternativeGroup && candidate.State == "accepted" {
+			return candidate, true
+		}
+	}
+	return DelegationNode{}, false
+}
+
+func delegationAlternativeGroupAccepted(plan DelegationPlan, group string) bool {
+	if group == "" {
+		return false
+	}
+	for _, node := range plan.Nodes {
+		if node.AlternativeGroup == group && node.State == "accepted" {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeDelegationScope(workspace, scope string) (string, error) {
@@ -337,18 +418,17 @@ func readyDelegationNodes(plan DelegationPlan, capacity int) []string {
 	if capacity < 1 || plan.Decision != "delegate" {
 		return nil
 	}
-	byID := make(map[string]DelegationNode, len(plan.Nodes))
-	for _, node := range plan.Nodes {
-		byID[node.ID] = node
-	}
 	var selected []DelegationNode
 	for _, candidate := range plan.Nodes {
 		if candidate.Owner != "child" || candidate.State != "" && candidate.State != "pending" {
 			continue
 		}
+		if delegationAlternativeGroupAccepted(plan, candidate.AlternativeGroup) {
+			continue
+		}
 		ready := true
 		for _, dependency := range candidate.DependsOn {
-			if byID[dependency].State != "accepted" {
+			if !delegationDependencyAccepted(plan, dependency) {
 				ready = false
 				break
 			}
@@ -359,6 +439,9 @@ func readyDelegationNodes(plan DelegationPlan, capacity int) []string {
 		conflict := false
 		for _, running := range plan.Nodes {
 			if running.State == "queued" || running.State == "running" {
+				if delegationAlternativeReadPeers(candidate, running) {
+					continue
+				}
 				if delegationScopesConflict(candidate, running) {
 					conflict = true
 					break
@@ -369,6 +452,9 @@ func readyDelegationNodes(plan DelegationPlan, capacity int) []string {
 			continue
 		}
 		for _, earlier := range selected {
+			if delegationAlternativeReadPeers(candidate, earlier) {
+				continue
+			}
 			if delegationScopesConflict(candidate, earlier) {
 				conflict = true
 				break
@@ -387,4 +473,8 @@ func readyDelegationNodes(plan DelegationPlan, capacity int) []string {
 		out[i] = selected[i].ID
 	}
 	return out
+}
+
+func delegationAlternativeReadPeers(left, right DelegationNode) bool {
+	return left.AlternativeGroup != "" && left.AlternativeGroup == right.AlternativeGroup && len(left.WriteScope) == 0 && len(right.WriteScope) == 0
 }

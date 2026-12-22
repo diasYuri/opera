@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 )
 
 type SubagentItem struct {
+	Description    string
 	ID             string
 	Name           string
 	Owner          string
@@ -90,72 +90,6 @@ func (m model) isSubagentToolCompletion(event *execution.Event) bool {
 	return strings.HasPrefix(payload.ToolResult.ToolName, "subagent_")
 }
 
-type subagentActivity struct {
-	sequence uint64
-	text     string
-}
-
-// Child events can arrive before the first supervision snapshot. Keep only
-// display labels, never message deltas, shell arguments or command output.
-func (r *runObservation) observeChild(event *execution.Event, payload eventPayload) {
-	if event.RunID == "" {
-		return
-	}
-	a := r.childActivity[event.RunID]
-	if event.Sequence != 0 && event.Sequence <= a.sequence {
-		return
-	}
-	switch event.Type {
-	case "thinking_delta":
-		a.text = "Thinking"
-	case "message_delta", "text_delta":
-		a.text = "Writing response"
-	case "tool_started":
-		a.text = childToolLabel(payload)
-	case "tool_completed", "message_started", "message_completed", "agent_started":
-		a.text = ""
-	case "agent_completed", "agent_settled", "completed":
-		a.text = "Finished"
-	default:
-		return
-	}
-	a.sequence = max(a.sequence, event.Sequence)
-	if r.childActivity == nil {
-		r.childActivity = make(map[string]subagentActivity)
-	}
-	r.childActivity[event.RunID] = a
-}
-
-func childToolLabel(payload eventPayload) string {
-	switch payload.ToolCall.Name {
-	case "read_file", "write_file", "edit":
-		var args struct{ Path string }
-		if json.Unmarshal(payload.ToolCall.Arguments, &args) == nil {
-			file := path.Base(strings.ReplaceAll(activityPreview(args.Path), "\\", "/"))
-			if file != "." && file != "/" {
-				switch payload.ToolCall.Name {
-				case "read_file":
-					return "Reading " + file
-				case "write_file":
-					return "Writing " + file
-				default:
-					return "Editing " + file
-				}
-			}
-		}
-	case "search", "search_text", "search_ast", "find_files":
-		return "Searching workspace"
-	case "bash", "run_command":
-		return "Running command"
-	case "list_directory":
-		return "Listing directory"
-	}
-	if name := activityPreview(payload.ToolCall.Name); name != "" {
-		return "Using " + name
-	}
-	return "Running tool"
-}
-
 func subagentTimer(t palette, elapsed *time.Duration) string {
 	if elapsed == nil {
 		return t.muted.Render("—")
@@ -197,7 +131,7 @@ func (m model) agentRows(rows int, header bool) string {
 			continue
 		}
 		switch item.Status {
-		case "accepted", "rejected", "canceled":
+		case "accepted", "rejected", "canceled", "superseded":
 			continue
 		case "running":
 			if item.Owner == "parent" {
@@ -234,7 +168,7 @@ func (m model) agentRows(rows int, header bool) string {
 	}
 	nameWidth = min(nameWidth, max(4, width/2), max(4, width-timerWidth-4))
 	for _, item := range open[:visible] {
-		label := m.subagentLabel(item.SubagentItem, t)
+		label := subagentLabel(item.SubagentItem, t)
 		labelWidth := 0
 		if item.Status != "running" || item.Owner == "parent" {
 			labelWidth = 3 + ansi.StringWidth(label)
@@ -257,13 +191,13 @@ func (m model) agentRows(rows int, header bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m model) subagentLabel(item SubagentItem, t palette) string {
+func subagentLabel(item SubagentItem, t palette) string {
 	switch item.Status {
 	case "running":
 		if item.Owner == "parent" {
 			return t.muted.Render("Parent owns assignment")
 		}
-		return t.muted.Render(m.run.childActivity[item.ID].text)
+		return t.muted.Render(ansi.Truncate(activityPreview(item.Description), 60, "…"))
 	case "review":
 		return t.muted.Render("Awaiting review")
 	case "blocked_approval":

@@ -151,6 +151,8 @@ func TestBuildPromptCentralizesWorkContractsAndIndependentReview(t *testing.T) {
 		{implementationContractV1, "requires verified implementation"},
 		{diagnosisContractV1, "requires a verified diagnosis"},
 		{investigationContractV1, "investigates a target in the workspace"},
+		{broadInvestigationContractV1, "investigates a target in the workspace"},
+		{pointInvestigationContractV1, "point lookup in the workspace"},
 		{auditContractV1, "coverage of the Git inventory"},
 	}
 
@@ -370,5 +372,17 @@ func TestBuildPromptMainAgentBehavioralGuidance(t *testing.T) {
 		if !strings.Contains(built.StaticPrefix, want) {
 			t.Errorf("StaticPrefix missing behavioral rule %q", want)
 		}
+	}
+}
+
+func TestUserReplyGuidanceStaysWithMainAgent(t *testing.T) {
+	input := PromptInput{DelegationMode: delegationPlanned}
+	if !strings.Contains(BuildPrompt(input).StaticPrefix, userReplyGuidance) {
+		t.Fatal("main agent missing user reply guidance")
+	}
+	input.Child = true
+	child := BuildPrompt(input).SystemPrompt
+	if strings.Contains(child, userReplyGuidance) || !strings.Contains(child, "## Reporting to the parent") {
+		t.Fatal("delegated child must retain its evidence reporting instructions")
 	}
 }

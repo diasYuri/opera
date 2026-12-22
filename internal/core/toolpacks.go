@@ -97,7 +97,7 @@ func registerGitRead(ctx context.Context, registry *tools.Registry, c ToolPackCo
 	for _, name := range names {
 		descriptor, handler, ok := gitRegistry.Get(name)
 		if !ok {
-			return errors.Join(fmt.Errorf("Y git registration omitted %s", name), gitRegistry.Close(context.WithoutCancel(ctx)))
+			return errors.Join(fmt.Errorf("git tool registration omitted %s", name), gitRegistry.Close(context.WithoutCancel(ctx)))
 		}
 		toolName := name
 		inner := handler
@@ -133,7 +133,7 @@ func registerBash(ctx context.Context, registry *tools.Registry, c ToolPackConte
 	}
 	descriptor, handler, ok := shellRegistry.Get("run_command")
 	if !ok {
-		return errors.Join(errors.New("Y shell registration omitted run_command"), shellRegistry.Close(context.WithoutCancel(ctx)))
+		return errors.Join(errors.New("shell tool registration omitted run_command"), shellRegistry.Close(context.WithoutCancel(ctx)))
 	}
 	if err := registry.AddCloser(shellRegistry.Close); err != nil {
 		return errors.Join(err, shellRegistry.Close(context.WithoutCancel(ctx)))

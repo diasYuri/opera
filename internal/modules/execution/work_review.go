@@ -31,7 +31,7 @@ func (w *Work) setChildWorkContract(ctx context.Context, parent, taskID string, 
 		if source.WorkContract == auditContractV1 {
 			target.AuditRoot = parent
 		}
-		if source.WorkContract == investigationContractV1 {
+		if isInvestigationContract(source.WorkContract) {
 			target.InvestigationRoot = parent
 		}
 		if taskID == independentReviewCriterion {

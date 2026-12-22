@@ -32,8 +32,8 @@ func run(args []string) error {
 	if runtime.Version() != toolchain {
 		return fmt.Errorf("use GOTOOLCHAIN=%s; running %s", toolchain, runtime.Version())
 	}
-	if len(args) != 1 {
-		return errors.New("usage: go run ./scripts <check|lint|matrix|inventory|package|package-smoke>")
+	if len(args) == 0 || len(args) > 1 && args[0] != "sizing-eval" {
+		return errors.New("usage: go run ./scripts <check|lint|matrix|inventory|package|package-smoke|sizing-eval>")
 	}
 	switch args[0] {
 	case "check":
@@ -77,6 +77,8 @@ func run(args []string) error {
 		return packageSmoke()
 	case "inventory":
 		return inventory()
+	case "sizing-eval":
+		return sizingEvaluation(args[1:])
 	default:
 		return errors.New("unknown development check")
 	}

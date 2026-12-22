@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/diasYuri/opera/internal/adapters/platform"
@@ -125,6 +126,101 @@ func TestHistoricalToolGenerationsMatchCompositionsWithPreClose(t *testing.T) {
 	if got := current.PreContextReadGeneration(); got != preContextRead.ToolGeneration() {
 		t.Fatalf("pre-context-read generation = %q, genuine pre-context-read composition = %q", got, preContextRead.ToolGeneration())
 	}
+}
+
+func TestPreAlternativeGroupCheckpointUsesHistoricalPlanDescriptor(t *testing.T) {
+	ctx := context.Background()
+	registry := tools.NewRegistry()
+	defer func() { _ = registry.Close(ctx) }()
+	if err := execution.NewWork(nil, 2, 1).Register(registry); err == nil || !strings.Contains(err.Error(), "subagent board requires a configured work service") {
+		t.Fatalf("register work descriptors before board setup: %v", err)
+	}
+	if err := registry.Add(tools.ToolDescriptor{Name: "task_criteria", InputSchema: json.RawMessage(`{"type":"object"}`)}, tools.ToolHandlerFunc(func(context.Context, tools.ToolRequest) (tools.ToolResponse, error) {
+		return tools.ToolResponse{}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := New(ctx, testConfig(t), registry, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := manager.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	manager.PreAlternativeGroupView = func(context.Context, string, string) bool { return true }
+	previous := manager.PreAlternativeGroupGeneration()
+	if previous == "" || previous == manager.ToolGeneration() {
+		t.Fatalf("pre-alternative generation = %q, current = %q", previous, manager.ToolGeneration())
+	}
+	previousWork := manager.PreAlternativeGroupWorkGeneration()
+	if previousWork == "" || previousWork == manager.WorkToolGeneration() {
+		t.Fatalf("pre-alternative work generation = %q, current = %q", previousWork, manager.WorkToolGeneration())
+	}
+	manager.PreAlternativeGroupView = func(_ context.Context, runID, generation string) bool {
+		return (runID == "pre-alternative" && generation == previous) || (runID == "pre-alternative-work" && generation == previousWork)
+	}
+	runCtx := agent.WithRuntimeIdentity(ctx, agent.RuntimeIdentity{RunID: "pre-alternative"})
+	view, err := manager.AcquireRuntimeView(runCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = view.Close() }()
+	if want := "opera:pre-alternative:" + previous; view.Info().ID != want {
+		t.Fatalf("runtime view ID = %q, want %q", view.Info().ID, want)
+	}
+	foundPlan := false
+	for _, descriptor := range view.Tools().List() {
+		if descriptor.Name != "subagent_plan" {
+			continue
+		}
+		foundPlan = true
+		if descriptor.Description != preAlternativeGroupDescriptionForTest() {
+			t.Fatalf("historical plan description = %q", descriptor.Description)
+		}
+		var schema struct {
+			Properties map[string]struct {
+				Items struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"items"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(descriptor.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := schema.Properties["nodes"].Items.Properties["alternative_group"]; ok {
+			t.Fatal("historical runtime view exposes alternative_group")
+		}
+		break
+	}
+	if !foundPlan {
+		t.Fatal("runtime view did not contain subagent_plan")
+	}
+
+	workCtx := agent.WithRuntimeIdentity(ctx, agent.RuntimeIdentity{RunID: "pre-alternative-work"})
+	workView, err := manager.AcquireRuntimeView(workCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = workView.Close() }()
+	if want := "opera:pre-alternative-work:" + previousWork; workView.Info().ID != want {
+		t.Fatalf("work runtime view ID = %q, want %q", workView.Info().ID, want)
+	}
+	foundWorkTool := false
+	for _, descriptor := range workView.Tools().List() {
+		if execution.IsWorkContractTool(descriptor.Name) {
+			foundWorkTool = true
+			break
+		}
+	}
+	if !foundWorkTool {
+		t.Fatal("historical work runtime view omitted work contract tools")
+	}
+}
+
+func preAlternativeGroupDescriptionForTest() string {
+	return "Record a local execution decision or submit a complete, validated DAG of independently verifiable assignments with disjoint workspace-relative scopes. Conflict-free ready nodes start automatically up to capacity."
 }
 
 func TestReloadRollbackAndSafePoint(t *testing.T) {

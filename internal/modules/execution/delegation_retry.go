@@ -74,9 +74,15 @@ func (w *Work) RetryDelegationNode(ctx context.Context, parent, nodeID string, r
 		if node.Owner != "child" || node.State != "rejected" {
 			return DelegationPlan{}, errors.New("only a rejected child assignment can receive a correction retry")
 		}
+		if node.AlternativeGroup != "" {
+			for _, sibling := range plan.Nodes {
+				if sibling.AlternativeGroup == node.AlternativeGroup && sibling.State == "accepted" {
+					return DelegationPlan{}, errors.New("alternative group already has an accepted assignment")
+				}
+			}
+		}
 		for _, dependencyID := range node.DependsOn {
-			dependency, found := delegationNodeByID(plan, dependencyID)
-			if !found || dependency.State != "accepted" {
+			if !delegationDependencyAccepted(plan, dependencyID) {
 				return DelegationPlan{}, errors.New("assignment dependencies have not been accepted")
 			}
 		}

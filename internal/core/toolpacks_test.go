@@ -783,6 +783,30 @@ func preSubagentSchemasWorkPack(id string, excluded ...string) ToolPack {
 	}}
 }
 
+func preAlternativeGroupWorkPack(id string) ToolPack {
+	return ToolPack{ID: id, Register: func(ctx context.Context, registry *tools.Registry, pack ToolPackContext) error {
+		legacy := tools.NewRegistry()
+		defer func() { _ = legacy.Close(ctx) }()
+		if err := pack.Work.Register(legacy); err != nil {
+			return err
+		}
+		descriptors, changed := execution.RestorePreAlternativeGroupDescriptors(legacy.List())
+		if !changed {
+			return errors.New("alternative group compatibility descriptor was not restored")
+		}
+		for _, descriptor := range descriptors {
+			_, handler, ok := legacy.Get(descriptor.Name)
+			if !ok {
+				return errors.New("legacy work handler disappeared during composition")
+			}
+			if err := registry.Add(descriptor, handler); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+}
+
 func compatibilityWorkPack(id string, excluded ...string) ToolPack {
 	omitted := make(map[string]bool, len(excluded))
 	for _, name := range excluded {
@@ -941,4 +965,84 @@ func TestPreSubagentSchemasCheckpointResumesWithHistoricalDescriptors(t *testing
 	if !foundList {
 		t.Fatal("resumed provider request omitted subagent_list")
 	}
+}
+
+func TestPreAlternativeGroupCheckpointResumesWithHistoricalTools(t *testing.T) {
+	ctx := context.Background()
+	cfg := compositionConfig(t)
+	if err := os.MkdirAll(cfg.Paths.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	firstProvider := agenttest.NewScriptProvider(t,
+		agenttest.ToolTurn("write_file", `{"path":"pre-alternative-group.txt","content":"resumed ok"}`),
+	)
+	oldRuntime, err := Open(ctx, cfg, Options{
+		Profile:           ProfileHeadless,
+		DisabledToolPacks: []string{"work"},
+		ToolPacks:         []ToolPack{preAlternativeGroupWorkPack("legacy-work-pre-alternative-group")},
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{firstProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGeneration := oldRuntime.Extensions.ToolGeneration()
+	first, err := oldRuntime.Service.Execute(ctx, execution.Request{Prompt: "write pre-alternative-group file"}, nil)
+	if err != nil || first.State != "waiting_approval" || first.Approval == nil {
+		t.Fatalf("initial run state=%q approval=%+v err=%v", first.State, first.Approval, err)
+	}
+	if err := oldRuntime.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	resumeProvider := agenttest.NewScriptProvider(t, agenttest.TextTurn("pre-alternative-group resumed cleanly"))
+	newRuntime, err := Open(ctx, cfg, Options{
+		Profile:  ProfileHeadless,
+		ResumeID: first.ID,
+		ProviderFactory: func(context.Context, config.Resolved) (providers.Provider, error) {
+			return fixtureModelProvider{resumeProvider}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = newRuntime.Close(context.Background()) })
+	if got := newRuntime.Extensions.PreAlternativeGroupGeneration(); got != oldGeneration {
+		t.Fatalf("PreAlternativeGroupGeneration() = %q, want %q", got, oldGeneration)
+	}
+	if newRuntime.Service.PreAlternativeGroupGenerationSource == nil || newRuntime.Service.PreAlternativeGroupGenerationSource() != oldGeneration {
+		t.Fatalf("PreAlternativeGroupGenerationSource() mismatch: want %q", oldGeneration)
+	}
+
+	resumed, err := newRuntime.Service.Execute(ctx, execution.Request{ID: first.ID, Approve: first.Approval.ID}, nil)
+	if err != nil || resumed.State != "completed" || resumed.Text != "pre-alternative-group resumed cleanly" {
+		t.Fatalf("resumed result=%+v err=%v", resumed, err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.Paths.Workspace, "pre-alternative-group.txt"))
+	if err != nil || string(data) != "resumed ok" {
+		t.Fatalf("approved write_file did not apply on resume: %q %v", data, err)
+	}
+	reqs := resumeProvider.Requests()
+	assertScriptProviderTools(t, reqs, []string{"git_diff", "subagent_plan"}, nil)
+	for _, tool := range reqs[0].Context.Tools {
+		if tool.Name != "subagent_plan" {
+			continue
+		}
+		var schema struct {
+			Properties map[string]struct {
+				Items struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				} `json:"items"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := schema.Properties["nodes"].Items.Properties["alternative_group"]; ok {
+			t.Fatal("resumed checkpoint advertised alternative_group to the historical provider request")
+		}
+		return
+	}
+	t.Fatal("resumed provider request omitted subagent_plan")
 }

@@ -33,7 +33,7 @@ func (w *Work) checkObservedDelivery(ctx context.Context, runID string, node Del
 	for _, id := range delivery.Evidence {
 		index := slices.IndexFunc(observations, func(o WorkObservation) bool { return id != "" && (o.Operation == id || o.ToolCall == id) })
 		if index < 0 {
-			return fmt.Errorf("assignment %q referenced an operation without successful evidence in the current attempt; reject and request a correction", node.ID)
+			return fmt.Errorf("assignment %q referenced an operation without successful evidence in the current attempt; delivery evidence must contain exact successful operation IDs from the current child attempt, one ID per item, without prose; reject the delivery and request a correction because parent review evidence cannot change the child delivery", node.ID)
 		}
 		if IsWorkspaceMutation(observations[index].Tool) {
 			current := slices.ContainsFunc(operations, func(op agent.OperationRecord) bool {
@@ -145,7 +145,7 @@ func validateStructuredDelivery(result Result) (structuredDelivery, string) {
 		return delivery, "Set findings to an array of up to 64 non-empty strings of at most 4096 bytes each. Use [] when there are no findings."
 	}
 	if json.Unmarshal(fields["evidence"], &delivery.Evidence) != nil || delivery.Evidence == nil || !validDeliveryTextSlice(delivery.Evidence) {
-		return delivery, "Set evidence to an array of up to 64 non-empty strings of at most 4096 bytes each. Describe each item as text."
+		return delivery, "Set evidence to an array of up to 64 non-empty strings of at most 4096 bytes each. Use one exact observed operation ID per item; put descriptions in findings."
 	}
 	if delivery.Status != "blocked" && len(delivery.Evidence) == 0 {
 		return delivery, "Include at least one evidence string for ready_for_review or partial."

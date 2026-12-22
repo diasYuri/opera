@@ -234,11 +234,21 @@ func (g *Guard) FilterToolsContext(ctx context.Context, runID string, advertised
 			hasScope = true
 		}
 	}
-	if !hasMode && !hasProfile && !legacy && !legacyRead && !legacyGit && !hasDelegationMode && !hasScope {
+	hasAuditTools := false
+	for _, tool := range advertised {
+		if IsAuditTool(tool.Name) {
+			hasAuditTools = true
+			break
+		}
+	}
+	if !hasMode && !hasProfile && !legacy && !legacyRead && !legacyGit && !hasDelegationMode && !hasScope && !hasAuditTools {
 		return advertised
 	}
 	filtered := make([]ai.Tool, 0, len(advertised))
 	for _, tool := range advertised {
+		if IsAuditTool(tool.Name) && (g.Work == nil || g.Work.authorizeAuditTool(ctx, runID, tool.Name) != nil) {
+			continue
+		}
 		if legacyGit && IsGitReadTool(tool.Name) {
 			continue
 		}
@@ -338,6 +348,14 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 			return tools.ToolResponse{}, err
 		}
 	}
+	if IsAuditTool(request.Name) {
+		if g.Work == nil {
+			return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable without an active audit", request.Name)
+		}
+		if err := g.Work.authorizeAuditTool(ctx, request.RunID, request.Name); err != nil {
+			return tools.ToolResponse{}, fmt.Errorf("tool %q is unavailable: %w", request.Name, err)
+		}
+	}
 	g.mu.Lock()
 	mode, configured := g.modes[request.RunID]
 	profile, hasProfile := g.profiles[request.RunID]
@@ -390,16 +408,12 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 			return tools.ToolResponse{}, fmt.Errorf("audit executions do not authorize workspace mutations")
 		}
 		if metadata, err := g.Work.Service.Metadata(ctx, request.RunID); err == nil &&
-			(metadata.WorkContract == investigationContractV1 || metadata.InvestigationRoot != "") {
+			(isInvestigationContract(metadata.WorkContract) || metadata.InvestigationRoot != "") {
 			return tools.ToolResponse{}, fmt.Errorf("investigation executions do not authorize workspace mutations")
 		}
 	}
-	// Board effects are confined to the authorized tree record, not the
-	// workspace path scopes used to serialize child file effects.
-	if !isBoardTool(request.Name) {
-		if err := g.validateDelegationScope(ctx, request); err != nil {
-			return tools.ToolResponse{}, err
-		}
+	if err := g.validateDelegationScope(ctx, request); err != nil {
+		return tools.ToolResponse{}, err
 	}
 	// Preserve the existing workspace mutation queue; the path queue below also
 	// orders reads against writes and makes those scopes explicit.
@@ -452,8 +466,8 @@ func (g *Guard) Middleware(ctx context.Context, request tools.ToolRequest, _ too
 				return response, artifactErr
 			}
 			response = workCheckArtifacts(response, artifact, after)
-		} else if request.Name == "read_file" && metadata.WorkContract == investigationContractV1 {
-			response = investigationReadResponse(g.Workspace, request, response)
+		} else if request.Name == "read_file" && isInvestigationContract(metadata.WorkContract) {
+			response = investigationReadResponse(ctx, g.Workspace, request, response, g.Work.Service.AuditRead)
 		} else if request.Name != "bash" && request.Name != "read_file" {
 			response = g.Work.Service.workEditResponse(ctx, request, response)
 		}

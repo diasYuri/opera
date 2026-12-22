@@ -123,7 +123,6 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 			})(a)
 		}
 		agentOptions := append(extensions.AgentOptions(),
-			work.AgentOption(),
 			agent.WithMaxTurns(execution.UnlimitedMaxTurns),
 			agent.WithMaxRetries(0),
 			agent.WithStreamDefaults(providers.StreamOptions{
@@ -131,6 +130,7 @@ func runnerDefinition(keys compositionKeys) component.Definition {
 				ThinkingBudgets: defaultThinkingBudgets(), ResponseFormat: opts.ResponseFormat,
 			}),
 			beforeRequestOption,
+			work.AgentOption(),
 		)
 		options := []agent.RunnerOption{
 			agent.WithRunnerStateStore(store),

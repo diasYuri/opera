@@ -266,7 +266,7 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 	if s.runtime == nil || s.runtime.Service == nil || s.runtime.Service.Work == nil {
 		return nil, nil
 	}
-	snapshot, err := s.runtime.Service.Work.Supervision(ctx, runID)
+	snapshot, err := s.runtime.Service.Work.InteractiveSupervision(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +280,7 @@ func (s *chatSession) SubagentSnapshot(ctx context.Context, runID string) ([]ui.
 			name = "Agent"
 		}
 		items = append(items, ui.SubagentItem{
-			ID: assignment.RunID, Name: name, Owner: assignment.AssignmentOwner,
+			ID: assignment.RunID, Name: name, Description: assignment.Objective, Owner: assignment.AssignmentOwner,
 			Status: assignment.State, RunState: assignment.RunState, DeliveryState: assignment.DeliveryState,
 			ReviewDecision: assignment.ReviewDecision, Attempt: assignment.Attempt, Elapsed: assignment.Elapsed,
 		})

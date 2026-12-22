@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -17,9 +18,29 @@ import (
 const workCriteriaTool = "task_criteria"
 const workCriteriaBucket = "work_criteria"
 const independentReviewCriterion = "independent_review"
+const workCriteriaDescription = "Inspect required criteria, subdivide an open criterion, record observed evidence for a slice, or compare an unavailable check with an observed alternative. Mutating actions require the current revision."
+const preInvestigationWorkCriteriaSchema = `{"type":"object","properties":{"action":{"type":"string","enum":["list","refine","record","compare_checks"]},"revision":{"type":"integer","minimum":0},"parent":{"type":"string"},"criterion":{"type":"string"},"operation_id":{"type":"string"},"original":{"type":"string"},"alternative":{"type":"string"},"reason":{"type":"string"},"slices":{"type":"array","minItems":2,"maxItems":16,"items":{"type":"object","properties":{"id":{"type":"string"},"objective":{"type":"string"}},"required":["id","objective"],"additionalProperties":false}}},"required":["action"],"additionalProperties":false}`
+const workCriteriaSchema = `{"type":"object","properties":{"action":{"type":"string","enum":["list","refine","record","compare_checks"]},"revision":{"type":"integer","minimum":0},"parent":{"type":"string"},"criterion":{"type":"string"},"operation_id":{"type":"string","description":"Legacy operation reference. For investigations, prefer observation_id from the current criteria."},"observation_id":{"type":"string","description":"Short ID of a successful read_file observation listed by task_criteria."},"fragment":{"type":"string","description":"Optional exact source fragment, separate from an explanatory reason."},"original":{"type":"string"},"alternative":{"type":"string"},"reason":{"type":"string","description":"Optional explanation when using observation_id. With legacy operation_id, this remains the exact source fragment; prefer fragment for new calls."},"slices":{"type":"array","minItems":2,"maxItems":16,"items":{"type":"object","properties":{"id":{"type":"string"},"objective":{"type":"string"}},"required":["id","objective"],"additionalProperties":false}}},"required":["action"],"additionalProperties":false}`
 
 func IsWorkContractTool(name string) bool {
 	return name == workCriteriaTool || name == auditReadTool || name == auditInventoryTool || name == auditFindingsTool
+}
+
+func IsAuditTool(name string) bool {
+	return name == auditReadTool || name == auditInventoryTool || name == auditFindingsTool
+}
+
+func RestorePreWorkCriteriaDescriptors(descriptors []tools.ToolDescriptor) ([]tools.ToolDescriptor, bool) {
+	historical := slices.Clone(descriptors)
+	changed := false
+	for i := range historical {
+		if historical[i].Name != workCriteriaTool || historical[i].Description != workCriteriaDescription || !bytes.Equal(historical[i].InputSchema, []byte(workCriteriaSchema)) {
+			continue
+		}
+		historical[i].InputSchema = json.RawMessage(preInvestigationWorkCriteriaSchema)
+		changed = true
+	}
+	return historical, changed
 }
 
 type workRefinement struct {
@@ -88,16 +109,18 @@ func loadWorkPlan(ctx context.Context, store Records, runID string) (workPlan, u
 func (w *Work) registerWorkCriteria(registry *tools.Registry) error {
 	return registry.Add(tools.ToolDescriptor{
 		Name:        workCriteriaTool,
-		Description: "Inspect required criteria, subdivide an open criterion, record observed evidence for a slice, or compare an unavailable check with an observed alternative. Mutating actions require the current revision.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["list","refine","record","compare_checks"]},"revision":{"type":"integer","minimum":0},"parent":{"type":"string"},"criterion":{"type":"string"},"operation_id":{"type":"string"},"original":{"type":"string"},"alternative":{"type":"string"},"reason":{"type":"string"},"slices":{"type":"array","minItems":2,"maxItems":16,"items":{"type":"object","properties":{"id":{"type":"string"},"objective":{"type":"string"}},"required":["id","objective"],"additionalProperties":false}}},"required":["action"],"additionalProperties":false}`),
+		Description: workCriteriaDescription,
+		InputSchema: json.RawMessage(workCriteriaSchema),
 	}, tools.ToolHandlerFunc(func(ctx context.Context, req tools.ToolRequest) (tools.ToolResponse, error) {
 		var input struct {
-			Action    string
-			Revision  *uint64
-			Parent    string
-			Criterion string
-			Operation string `json:"operation_id"`
-			Slices    []workRefinement
+			Action      string
+			Revision    *uint64
+			Parent      string
+			Criterion   string
+			Operation   string `json:"operation_id"`
+			Observation string `json:"observation_id"`
+			Fragment    string `json:"fragment"`
+			Slices      []workRefinement
 			workCheckAlternative
 		}
 		d := json.NewDecoder(strings.NewReader(string(req.Arguments)))
@@ -115,7 +138,7 @@ func (w *Work) registerWorkCriteria(registry *tools.Registry) error {
 		switch input.Action {
 		case "list":
 		case "refine", "record", "compare_checks":
-			if !writableWorkContract(completion.Contract) && !(completion.Contract == investigationContractV1 && input.Action == "record") {
+			if !writableWorkContract(completion.Contract) && (!isInvestigationContract(completion.Contract) || input.Action != "record") {
 				return tools.ToolResponse{}, errors.New("use the assigned audit partitions or delegated delivery to record this work")
 			}
 			if input.Revision == nil {
@@ -123,8 +146,8 @@ func (w *Work) registerWorkCriteria(registry *tools.Registry) error {
 			}
 			err := w.reviseWork(ctx, req.RunID, *input.Revision, completion, func(plan *workPlan) error {
 				if input.Action == "record" {
-					if completion.Contract == investigationContractV1 {
-						return w.recordInvestigationHit(ctx, req.RunID, plan, input.Criterion, input.Operation, input.Reason)
+					if isInvestigationContract(completion.Contract) {
+						return w.recordInvestigationHit(ctx, req.RunID, plan, input.Criterion, input.Operation, input.Observation, input.Fragment, input.Reason)
 					}
 					return recordWorkEvidence(plan, completion, input.Criterion, input.Operation)
 				}

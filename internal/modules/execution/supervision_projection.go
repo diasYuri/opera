@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -33,11 +34,14 @@ type SupervisionPlan struct {
 }
 
 type SupervisionAssignment struct {
+	Objective          string             `json:"-"`
 	Elapsed            *time.Duration     `json:"-"`
 	NodeID             string             `json:"node_id,omitempty"`
 	RunID              string             `json:"run_id,omitempty"`
 	AssignmentOwner    string             `json:"assignment_owner,omitempty"`
 	Optional           bool               `json:"optional,omitempty"`
+	AlternativeGroup   string             `json:"alternative_group,omitempty"`
+	SupersededBy       string             `json:"superseded_by,omitempty"`
 	State              string             `json:"state"`
 	RunState           string             `json:"run_state,omitempty"`
 	DeliveryState      string             `json:"delivery_state,omitempty"`
@@ -66,6 +70,14 @@ type EvidenceProjection struct {
 // Supervision returns only state and operational guidance. It is read-only and
 // does not reconcile, resume, migrate, or activate a provider.
 func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnapshot, error) {
+	return w.supervision(ctx, parent, false)
+}
+
+func (w *Work) InteractiveSupervision(ctx context.Context, parent string) (SupervisionSnapshot, error) {
+	return w.supervision(ctx, parent, true)
+}
+
+func (w *Work) supervision(ctx context.Context, parent string, includeObjectives bool) (SupervisionSnapshot, error) {
 	view := SupervisionSnapshot{RunID: parent, Assignments: []SupervisionAssignment{}}
 	if w == nil || w.Store == nil {
 		return view, nil
@@ -103,6 +115,9 @@ func (w *Work) Supervision(ctx context.Context, parent string) (SupervisionSnaps
 				usedChildren[child.ID] = true
 			}
 			assignment := projectDelegationAssignment(node, child, hasChild, hasAcceptedDependencies(node, plan.Nodes), hasAbandonedDependency(node, plan.Nodes), now)
+			if includeObjectives {
+				assignment.Objective = node.Objective
+			}
 			if plan.RequireCompleteDelivery && !node.Optional && assignment.DeliveryState == "partial" && assignment.NextAction == "inspect_evidence_and_review" {
 				assignment.NextAction = "reject_or_replan"
 			}
@@ -208,12 +223,9 @@ func safePlanReason(decision string) string {
 }
 
 func hasAcceptedDependencies(node DelegationNode, nodes []DelegationNode) bool {
-	byID := make(map[string]string, len(nodes))
-	for _, candidate := range nodes {
-		byID[candidate.ID] = candidate.State
-	}
+	plan := DelegationPlan{Nodes: nodes}
 	for _, dependency := range node.DependsOn {
-		if byID[dependency] != "accepted" {
+		if !delegationDependencyAccepted(plan, dependency) {
 			return false
 		}
 	}
@@ -225,9 +237,8 @@ func hasAbandonedDependency(node DelegationNode, nodes []DelegationNode) bool {
 	for _, candidate := range nodes {
 		byID[candidate.ID] = candidate
 	}
-	visited := make(map[string]bool, len(nodes))
-	var reachesAbandoned func(string) bool
-	reachesAbandoned = func(id string) bool {
+	var reachesAbandoned func(string, map[string]bool) bool
+	reachesAbandoned = func(id string, visited map[string]bool) bool {
 		if visited[id] {
 			return false
 		}
@@ -237,17 +248,28 @@ func hasAbandonedDependency(node DelegationNode, nodes []DelegationNode) bool {
 			return false
 		}
 		if dependency.State == "abandoned" {
+			if dependency.AlternativeGroup == "" {
+				return true
+			}
+			for _, sibling := range nodes {
+				if sibling.AlternativeGroup != dependency.AlternativeGroup {
+					continue
+				}
+				if sibling.State == "accepted" || sibling.State != "abandoned" && !reachesAbandoned(sibling.ID, maps.Clone(visited)) {
+					return false
+				}
+			}
 			return true
 		}
 		for _, ancestorID := range dependency.DependsOn {
-			if reachesAbandoned(ancestorID) {
+			if reachesAbandoned(ancestorID, visited) {
 				return true
 			}
 		}
 		return false
 	}
 	for _, dependencyID := range node.DependsOn {
-		if reachesAbandoned(dependencyID) {
+		if reachesAbandoned(dependencyID, make(map[string]bool, len(nodes))) {
 			return true
 		}
 	}
@@ -273,14 +295,16 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		childDelivery = "invalid"
 	}
 	assignment := SupervisionAssignment{
-		NodeID:          node.ID,
-		AssignmentOwner: node.Owner,
-		Optional:        node.Optional,
-		State:           state,
-		DeliveryState:   deliveryStateForPlanState(state),
-		AbandonedBy:     node.AbandonedBy,
-		AbandonReason:   node.AbandonReason,
-		Attempt:         attempt,
+		NodeID:           node.ID,
+		AssignmentOwner:  node.Owner,
+		Optional:         node.Optional,
+		AlternativeGroup: node.AlternativeGroup,
+		SupersededBy:     node.SupersededBy,
+		State:            state,
+		DeliveryState:    deliveryStateForPlanState(state),
+		AbandonedBy:      node.AbandonedBy,
+		AbandonReason:    node.AbandonReason,
+		Attempt:          attempt,
 	}
 	if node.Owner == "child" && node.DeliveryContractVersion > 0 && state == "review" {
 		assignment.DeliveryState = "invalid"
@@ -305,7 +329,7 @@ func projectDelegationAssignment(node DelegationNode, child Child, hasChild, dep
 		assignment.Reason = "parent_attempt_rejected"
 		assignment.NextAction = "review_or_replan"
 	}
-	if state != "abandoned" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
+	if state != "abandoned" && state != "superseded" && node.Owner == "child" && node.State != "accepted" && node.State != "rejected" {
 		if !requiredRecoveryAction(assignment.NextAction) {
 			switch childDelivery {
 			case "partial":
@@ -481,6 +505,8 @@ func deliveryStateForPlanState(state string) string {
 		return "ready_for_review"
 	case "abandoned":
 		return "abandoned"
+	case "superseded":
+		return "canceled"
 	case "blocked_dependency":
 		return "blocked"
 	case "rejected":
@@ -595,6 +621,9 @@ func childEvidenceForState(child Child, deliveryState string) EvidenceProjection
 }
 
 func assignmentReasonAction(state string, child Child, hasChild, dependenciesAccepted, optional bool, now time.Time) (string, string) {
+	if state == "superseded" {
+		return "alternative_satisfied", "continue_dependent_work"
+	}
 	if state == "abandoned" {
 		return "assignment_abandoned", "inspect_abandonment"
 	}
@@ -691,7 +720,7 @@ func projectPlanState(decision string, assignments []SupervisionAssignment) (str
 			anyAbandoned = true
 			continue
 		}
-		if assignment.State != "accepted" {
+		if assignment.State != "accepted" && assignment.State != "superseded" {
 			return "in_progress", assignment.NextAction
 		}
 	}

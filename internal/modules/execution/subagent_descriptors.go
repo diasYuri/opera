@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/diasYuri/y/pkg/tools"
 )
@@ -19,6 +20,9 @@ type subagentDescriptorSpec struct {
 const (
 	historicalChildToolDescription = "Manage process-owned local child executions. Spawn returns an ID; list/wait shows durable results and approvals. Children share the workspace."
 	historicalChildToolSchema      = `{"type":"object","properties":{"prompt":{"type":"string"},"name":{"type":"string"},"id":{"type":"string"},"task_id":{"type":"string"}},"additionalProperties":false}`
+	preAlternativeGroupDescription = "Record a local execution decision or submit a complete, validated DAG of independently verifiable assignments with disjoint workspace-relative scopes. Conflict-free ready nodes start automatically up to capacity."
+	preAlternativeGroupSchemaField = `,"alternative_group":{"type":"string","description":"Group read-only child assignments that search for alternative evidence for one result. Parent acceptance of the first verified delivery satisfies the group; other children are canceled and reconciled."}`
+	preAlternativeGroupDependsNote = " A dependency on a member of an alternative group is released when any member is accepted."
 )
 
 var subagentDescriptorSpecs = map[string]subagentDescriptorSpec{
@@ -52,8 +56,8 @@ var subagentDescriptorSpecs = map[string]subagentDescriptorSpec{
 	},
 	"subagent_plan": {
 		name:                  "subagent_plan",
-		description:           "Record a local execution decision or submit a complete, validated DAG of independently verifiable assignments with disjoint workspace-relative scopes. Conflict-free ready nodes start automatically up to capacity.",
-		schema:                json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"],"description":"Choose local for trivial or tightly sequential work, or delegate to schedule a DAG of assignments."},"reason":{"type":"string","description":"Concise justification for the local decision or delegation decomposition."},"nodes":{"type":"array","description":"Complete DAG of assignments when decision is delegate; preserve committed nodes and dependencies when revising.","items":{"type":"object","properties":{"id":{"type":"string","description":"Stable unique assignment node ID."},"task_id":{"type":"string","description":"Optional durable task or criterion ID (e.g. independent_review)."},"objective":{"type":"string","description":"Self-contained, synthesized brief stating concrete files, symbols, constraints, and goal."},"deliverable":{"type":"string","description":"Concrete, verifiable acceptance criteria and checks to return."},"owner":{"type":"string","enum":["parent","child"],"description":"Execution owner for this node."},"optional":{"type":"boolean","default":false,"description":"Whether the assignment may be abandoned with subagent_close if no longer needed."},"depends_on":{"type":"array","items":{"type":"string"},"description":"Node IDs that must be explicitly accepted before this node starts."},"read_scope":{"type":"array","items":{"type":"string"},"description":"Workspace-relative file paths or directory prefixes the assignment may read."},"write_scope":{"type":"array","items":{"type":"string"},"description":"Disjoint workspace-relative paths the assignment may modify. Omit for read-only assignments."}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`),
+		description:           "Record a local execution decision or submit a complete DAG of independently verifiable assignments with disjoint workspace-relative scopes. Use alternative_group for at least two read-only child searches with explicit read_scope, no write_scope, and matching task_id, optional status, and dependencies when one verified result satisfies the group. Conflict-free ready nodes start automatically up to capacity.",
+		schema:                json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"],"description":"Choose local for trivial or tightly sequential work, or delegate to schedule a DAG of assignments."},"reason":{"type":"string","description":"Concise justification for the local decision or delegation decomposition."},"nodes":{"type":"array","description":"Complete DAG of assignments when decision is delegate; preserve committed nodes and dependencies when revising.","items":{"type":"object","properties":{"id":{"type":"string","description":"Stable unique assignment node ID."},"task_id":{"type":"string","description":"Optional durable task or criterion ID (e.g. independent_review)."},"objective":{"type":"string","description":"Self-contained, synthesized brief stating concrete files, symbols, constraints, and goal."},"deliverable":{"type":"string","description":"Concrete, verifiable acceptance criteria and checks to return."},"owner":{"type":"string","enum":["parent","child"],"description":"Execution owner for this node."},"optional":{"type":"boolean","default":false,"description":"Whether the assignment may be abandoned with subagent_close if no longer needed."},"alternative_group":{"type":"string","description":"Group read-only child assignments that search for alternative evidence for one result. Parent acceptance of the first verified delivery satisfies the group; other children are canceled and reconciled."},"depends_on":{"type":"array","items":{"type":"string"},"description":"Node IDs that must be explicitly accepted before this node starts. A dependency on a member of an alternative group is released when any member is accepted."},"read_scope":{"type":"array","items":{"type":"string"},"description":"Workspace-relative file paths or directory prefixes the assignment may read."},"write_scope":{"type":"array","items":{"type":"string"},"description":"Disjoint workspace-relative paths the assignment may modify. Omit for read-only assignments."}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`),
 		historicalDescription: "Record a local decision or a complete, validated graph of independently deliverable assignments. Only conflict-free nodes are scheduled.",
 		historicalSchema:      json.RawMessage(`{"type":"object","properties":{"decision":{"type":"string","enum":["local","delegate"]},"reason":{"type":"string"},"nodes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"objective":{"type":"string"},"deliverable":{"type":"string"},"owner":{"type":"string","enum":["parent","child"]},"optional":{"type":"boolean","default":false},"depends_on":{"type":"array","items":{"type":"string"}},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}}},"required":["id","objective","deliverable","owner"],"additionalProperties":false}}},"required":["decision","reason"],"additionalProperties":false}`),
 	},
@@ -94,6 +98,25 @@ func subagentToolDescriptor(name string) tools.ToolDescriptor {
 		Description: spec.description,
 		InputSchema: append(json.RawMessage(nil), spec.schema...),
 	}
+}
+
+func RestorePreAlternativeGroupDescriptors(descriptors []tools.ToolDescriptor) ([]tools.ToolDescriptor, bool) {
+	historical := slices.Clone(descriptors)
+	changed := false
+	for i := range historical {
+		if historical[i].Name != "subagent_plan" || historical[i].Description != subagentDescriptorSpecs["subagent_plan"].description || !bytes.Equal(historical[i].InputSchema, subagentDescriptorSpecs["subagent_plan"].schema) {
+			continue
+		}
+		schema := strings.Replace(string(historical[i].InputSchema), preAlternativeGroupSchemaField, "", 1)
+		if len(schema) == len(historical[i].InputSchema) {
+			continue
+		}
+		schema = strings.Replace(schema, preAlternativeGroupDependsNote, "", 1)
+		historical[i].Description = preAlternativeGroupDescription
+		historical[i].InputSchema = json.RawMessage(schema)
+		changed = true
+	}
+	return historical, changed
 }
 
 // RestorePreSubagentSchemasDescriptors returns a cloned descriptor slice with

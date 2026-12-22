@@ -43,24 +43,28 @@ func (w *Work) pendingDelegatedWork(ctx context.Context, id, reason string) erro
 const correctionContractGuidance = "This run has a verified correction contract. Inspect it with task_criteria. Reproduce the reported failure with the relevant test command, change the affected source through workspace edit tools, and rerun the same test after the final edit. Use direct command arguments rather than a shell pipeline. A prose claim does not satisfy a criterion. If the required check is unavailable, explain the specific blocker so the unfinished work can be resumed."
 
 type WorkCompletion struct {
-	Contract          string                 `json:"contract"`
-	Revision          uint64                 `json:"revision"`
-	Criteria          []WorkCriterion        `json:"criteria"`
-	Observed          []WorkObservation      `json:"observed,omitempty"`
-	AuditChanges      []AuditChange          `json:"audit_changes,omitempty"`
-	Findings          []AuditFinding         `json:"findings,omitempty"`
-	Instructions      []WorkInstruction      `json:"instructions,omitempty"`
-	CheckReplacements []WorkCheckReplacement `json:"check_replacements,omitempty"`
-	ReviewContext     []WorkCriterion        `json:"review_context,omitempty"`
-	Located           *investigationHit      `json:"located,omitempty"`
-	evidence          map[string]string
-	evidenceRefs      map[string]string
+	Contract           string                   `json:"contract"`
+	Revision           uint64                   `json:"revision"`
+	Criteria           []WorkCriterion          `json:"criteria"`
+	Observed           []WorkObservation        `json:"observed,omitempty"`
+	AuditChanges       []AuditChange            `json:"audit_changes,omitempty"`
+	Findings           []AuditFinding           `json:"findings,omitempty"`
+	Instructions       []WorkInstruction        `json:"instructions,omitempty"`
+	CheckReplacements  []WorkCheckReplacement   `json:"check_replacements,omitempty"`
+	ReviewContext      []WorkCriterion          `json:"review_context,omitempty"`
+	Located            *investigationHit        `json:"located,omitempty"`
+	CoverageExclusions []InvestigationExclusion `json:"coverage_exclusions,omitempty"`
+	evidence           map[string]string
+	evidenceRefs       map[string]string
 }
 
 type WorkObservation struct {
-	Operation string `json:"operation_id"`
-	Tool      string `json:"tool"`
-	ToolCall  string `json:"tool_call_id,omitempty"`
+	Operation     string `json:"operation_id"`
+	Tool          string `json:"tool"`
+	ToolCall      string `json:"tool_call_id,omitempty"`
+	ObservationID string `json:"observation_id,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Line          int    `json:"line,omitempty"`
 }
 
 type WorkCriterion struct {
@@ -69,6 +73,12 @@ type WorkCriterion struct {
 	Objective string `json:"objective,omitempty"`
 	Remaining string `json:"remaining,omitempty"`
 	Operation string `json:"operation_id,omitempty"`
+	Partial   bool   `json:"partial,omitempty"`
+}
+
+type InvestigationExclusion struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 func (c *WorkCompletion) VerifiedCount() int {
@@ -77,7 +87,7 @@ func (c *WorkCompletion) VerifiedCount() int {
 	}
 	count := 0
 	for _, criterion := range c.Criteria {
-		if criterion.Remaining == "" {
+		if criterion.Remaining == "" && !criterion.Partial {
 			count++
 		}
 	}
@@ -146,7 +156,7 @@ func (s *Service) workCompletion(ctx context.Context, runID string, metadata Met
 	if contract == "" {
 		return nil, nil
 	}
-	if !writableWorkContract(contract) && contract != diagnosisContractV1 && contract != assignmentContractV1 && contract != auditContractV1 && contract != investigationContractV1 {
+	if !writableWorkContract(contract) && contract != diagnosisContractV1 && contract != assignmentContractV1 && contract != auditContractV1 && !isInvestigationContract(contract) {
 		return nil, fmt.Errorf("unsupported work completion contract %q", contract)
 	}
 	operations, err := s.Store.Operations(ctx, runID)
@@ -190,12 +200,24 @@ func (s *Service) workCompletion(ctx context.Context, runID string, metadata Met
 		result := observedDiagnosis(runID, operations)
 		return result, s.addWorkInstructions(ctx, runID, result)
 	}
-	if contract == investigationContractV1 {
+	if isInvestigationContract(contract) {
 		plan, _, err := loadWorkPlan(ctx, s.Records, runID)
 		if err != nil {
 			return nil, err
 		}
-		return investigationCompletion(s.Workspace, runID, plan, operations), nil
+		result := investigationCompletion(ctx, s.Workspace, runID, contract, plan, operations, s.AuditRead, s.UntrackedInventory, s.InvestigationInventory)
+		if contract == broadInvestigationContractV1 {
+			s.applyPartialInvestigation(ctx, runID, plan, operations, result)
+		}
+		if contract != pointInvestigationContractV1 && result.Criteria[0].Remaining == "" && !investigationGitCurrent(ctx, s.Workspace, runID, operations, s.InvestigationGit) {
+			result.Criteria[0].Remaining = "Git status or diff evidence changed or could not be rechecked. Repeat git_status and the complete staged and unstaged diffs."
+			result.Criteria[0].Operation = ""
+		}
+		if contract == broadInvestigationContractV1 && result.Located == nil && result.Criteria[0].Remaining == "" && (result.Criteria[2].Remaining == "" || result.Criteria[2].Partial) {
+			result.Criteria[1].Partial = true
+			result.Criteria[1].Remaining = "Inconclusive: no target was confirmed. The observed coverage does not prove absence."
+		}
+		return result, nil
 	}
 	if s.Work != nil {
 		accepted, err := s.Work.acceptedWorkEdits(ctx, runID)
@@ -419,10 +441,14 @@ func workObservations(id string, operations []agent.OperationRecord) []WorkObser
 			observation.ToolCall = op.ToolCallID
 		}
 		switch op.ToolName {
-		case "read_file", auditReadTool, "git_diff", "git_show", "search_text", "outline", "write_file", "edit", "patch":
+		case "write_file", "edit", "patch":
 			observed = append(observed, observation)
 		case "bash":
 			if _, exit, ok := observedTest(op); ok && exit == 0 {
+				observed = append(observed, observation)
+			}
+		default:
+			if alternativeSearchReadTool(op.ToolName) {
 				observed = append(observed, observation)
 			}
 		}
@@ -606,7 +632,7 @@ func pendingWork(work *WorkCompletion) (remaining, progress []string) {
 	}
 	progress = append(progress, fmt.Sprint(work.Revision))
 	for _, criterion := range work.Criteria {
-		if criterion.Remaining != "" {
+		if criterion.Remaining != "" && !criterion.Partial {
 			remaining = append(remaining, criterion.ID+": "+criterion.Remaining)
 		}
 		progress = append(progress, criterion.ID, criterion.Operation, criterion.Remaining)

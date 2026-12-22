@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -28,60 +29,67 @@ const HarnessVersion = "opera-f1-y1.3.1"
 const UnlimitedMaxTurns = math.MaxInt32
 
 type Service struct {
-	AuditInventory                     func(context.Context, string) ([]AuditFile, error)
-	AuditRead                          func(context.Context, string, string, int64, int) (AuditChunk, error)
-	ReadApprovalFile                   ApprovalFileReader
-	ResponseFormat                     *ai.ResponseFormat
-	controlMu                          sync.Mutex
-	ToolGenerationSource               func() string
-	WorkToolGenerationSource           func() string
-	LegacyToolGenerationSource         func() string
-	WithoutContextGenerationSource     func() string
-	PreDelegationGenerationSource      func() string
-	PreTakeoverGenerationSource        func() string
-	PreContextReadGenerationSource     func() string
-	PreOptionalPlanGenerationSource    func() string
-	PreRetryGenerationSource           func() string
-	PreCloseGenerationSource           func() string
-	PreGitReadGenerationSource         func() string
-	PreSubagentSchemasGenerationSource func() string
-	cursorKeyOnce                      sync.Once
-	cursorKey                          []byte
-	cursorKeyErr                       error
-	reconfiguring                      bool
-	Records                            Records
-	Work                               *Work
-	QuestionBroker                     *QuestionBroker
-	Summarizer                         compaction.Summarizer
-	SessionMemory                      *summarizer.Memory
-	ContextArchive                     *ContextArchive
-	ModelInfo                          ai.Model
-	SummaryTimeout                     time.Duration
-	WaitForContext                     bool
-	Backstage                          *Backstage
-	ContextBudget                      int
-	activeMu                           sync.Mutex
-	active                             map[string]activeOperation
-	activeWG                           sync.WaitGroup
-	closed                             bool
-	observers                          context.Context
-	stopObservers                      context.CancelFunc
-	Runner                             Runner
-	Orchestrators                      map[OrchestrationProfile]RuntimeModeOrchestrator
-	Store                              ExecutionStore
-	Guard                              *Guard
-	Workspace, Provider, Model, Mode   string
-	MaxTokens                          int
-	ContextLimitDefault                bool
-	ContextPaths                       []string
-	ContextPathSource                  ContextPathReader
-	LoadImages                         func(context.Context, []string) ([]ai.ContentBlock, error)
-	LoadContext                        func(context.Context, string, []string, int) (contextdata.Bundle, error)
-	ContextSummary                     []contextdata.Source
-	Skills                             RunSkills
-	headroomMu                         sync.Mutex
-	runHeadroom                        map[string]int64
-	runWarningKey                      map[string]string
+	AuditInventory                          func(context.Context, string) ([]AuditFile, error)
+	UntrackedInventory                      func(context.Context, string) ([]string, error)
+	InvestigationInventory                  func(context.Context, string) ([]string, error)
+	InvestigationGit                        func(context.Context, string, []string) (string, error)
+	InvestigationExclusion                  func(context.Context, string, string) (string, error)
+	AuditRead                               func(context.Context, string, string, int64, int) (AuditChunk, error)
+	ReadApprovalFile                        ApprovalFileReader
+	ResponseFormat                          *ai.ResponseFormat
+	controlMu                               sync.Mutex
+	ToolGenerationSource                    func() string
+	WorkToolGenerationSource                func() string
+	LegacyToolGenerationSource              func() string
+	WithoutContextGenerationSource          func() string
+	PreDelegationGenerationSource           func() string
+	PreTakeoverGenerationSource             func() string
+	PreContextReadGenerationSource          func() string
+	PreOptionalPlanGenerationSource         func() string
+	PreRetryGenerationSource                func() string
+	PreCloseGenerationSource                func() string
+	PreGitReadGenerationSource              func() string
+	PreAlternativeGroupGenerationSource     func() string
+	PreAlternativeGroupWorkGenerationSource func() string
+	PreSubagentSchemasGenerationSource      func() string
+	PreWorkCriteriaGenerationSource         func() string
+	cursorKeyOnce                           sync.Once
+	cursorKey                               []byte
+	cursorKeyErr                            error
+	reconfiguring                           bool
+	Records                                 Records
+	Work                                    *Work
+	QuestionBroker                          *QuestionBroker
+	Summarizer                              compaction.Summarizer
+	SessionMemory                           *summarizer.Memory
+	ContextArchive                          *ContextArchive
+	ModelInfo                               ai.Model
+	SummaryTimeout                          time.Duration
+	WaitForContext                          bool
+	Backstage                               *Backstage
+	ContextBudget                           int
+	activeMu                                sync.Mutex
+	active                                  map[string]activeOperation
+	activeWG                                sync.WaitGroup
+	closed                                  bool
+	observers                               context.Context
+	stopObservers                           context.CancelFunc
+	Runner                                  Runner
+	Orchestrators                           map[OrchestrationProfile]RuntimeModeOrchestrator
+	Store                                   ExecutionStore
+	Guard                                   *Guard
+	Workspace, Provider, Model, Mode        string
+	MaxTokens                               int
+	ContextLimitDefault                     bool
+	ContextPaths                            []string
+	ContextPathSource                       ContextPathReader
+	LoadImages                              func(context.Context, []string) ([]ai.ContentBlock, error)
+	LoadContext                             func(context.Context, string, []string, int) (contextdata.Bundle, error)
+	ContextSummary                          []contextdata.Source
+	Skills                                  RunSkills
+	headroomMu                              sync.Mutex
+	runHeadroom                             map[string]int64
+	runWarningKey                           map[string]string
 }
 
 func (s *Service) contextReadCursorKey() ([]byte, error) {
@@ -273,11 +281,11 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 		defer s.Guard.ClearDelegationMode(id)
 		if request.ID != "" && !request.newRun {
 			isPreRead := s.preContextRead(metadata.ToolGeneration)
-			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !s.preGitRead(metadata.ToolGeneration) && !isPreRead)
+			s.Guard.SetLegacyContext(id, metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.preDelegation(metadata.ToolGeneration) && !s.preTakeover(metadata.ToolGeneration) && !s.preOptionalPlan(metadata.ToolGeneration) && !s.preRetry(metadata.ToolGeneration) && !s.preClose(metadata.ToolGeneration) && !s.preGitRead(metadata.ToolGeneration) && !s.preAlternativeGroup(metadata.ToolGeneration) && !s.preWorkCriteria(metadata.ToolGeneration) && !isPreRead)
 			defer s.Guard.SetLegacyContext(id, false)
 			s.Guard.SetLegacyContextRead(id, isPreRead)
 			defer s.Guard.SetLegacyContextRead(id, false)
-			s.Guard.SetLegacyGitRead(id, metadata.ToolGeneration != "" && s.toolGeneration() != "" && metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.withoutContext(metadata.ToolGeneration))
+			s.Guard.SetLegacyGitRead(id, metadata.ToolGeneration != "" && s.toolGeneration() != "" && metadata.ToolGeneration != s.toolGenerationFor(metadata.WorkContract) && !s.withoutContext(metadata.ToolGeneration) && !s.preAlternativeGroup(metadata.ToolGeneration) && !s.preWorkCriteria(metadata.ToolGeneration))
 			defer s.Guard.SetLegacyGitRead(id, false)
 		}
 		s.Guard.SetProfile(id, profile)
@@ -357,7 +365,7 @@ func (s *Service) executeRun(ctx context.Context, cancel context.CancelFunc, id 
 }
 
 func (s *Service) buildRunRequest(ctx context.Context, id string, request Request, metadata Metadata, state agent.Snapshot, initial bool, mode RuntimeMode, profile AgentProfile, paths []string, delegationMode delegationAccess, resolution *policy.ApprovalResolution) (agent.RunRequest, int, error) {
-	if metadata.WorkContract == investigationContractV1 && s.Work != nil && mode.Tools.AllowTaskManagement && profile.Tools.AllowTaskManagement {
+	if (metadata.WorkContract == investigationContractV1 || metadata.WorkContract == broadInvestigationContractV1) && s.Work != nil && mode.Tools.AllowTaskManagement && profile.Tools.AllowTaskManagement {
 		if err := s.Work.ensureInvestigationTask(ctx, id, metadata.InitialPrompt); err != nil {
 			return agent.RunRequest{}, 1, err
 		}
@@ -387,6 +395,8 @@ func (s *Service) buildRunRequest(ctx context.Context, id string, request Reques
 		skillInstructions = s.Skills.InstructionsForNames(id, activations)
 	}
 	sessionContext := s.sessionContextPromptFor(id, mode, profile)
+	sessionContext.AllowNoteTool = false
+	sessionContext.AllowReadTool = false
 	var childTaskID string
 	if metadata.ParentID != "" {
 		childTaskID = metadata.TaskID
@@ -619,6 +629,24 @@ func (s *Service) finalizeRun(ctx context.Context, result Result, metadata Metad
 			return Result{ID: id, ExitCode: 1}, executionInfrastructureError("inspect work completion", err)
 		}
 		result.Completion = completion
+		if runErr == nil && completion != nil {
+			target := workCriterionByID(completion, investigationTarget)
+			if completion.Contract == broadInvestigationContractV1 && completion.Located == nil && target != nil && target.Partial {
+				if result.Text != "" {
+					result.Text += "\n\n"
+				}
+				result.Text += "Inconclusive: no target was confirmed; this does not prove absence."
+			}
+			if len(completion.CoverageExclusions) > 0 {
+				if result.Text != "" {
+					result.Text += "\n\n"
+				}
+				result.Text += "Partial workspace coverage; excluded paths:"
+				for _, exclusion := range completion.CoverageExclusions {
+					result.Text += fmt.Sprintf("\n- %q: %s", exclusion.Path, exclusion.Reason)
+				}
+			}
+		}
 	}
 	if err := s.saveMetadata(cleanupCtx, id, metadata); err != nil {
 		return Result{ID: id, ExitCode: 1}, executionInfrastructureError("persist final execution metadata", err)

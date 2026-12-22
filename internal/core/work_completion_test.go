@@ -408,6 +408,13 @@ func (p *auditCompletionProvider) Stream(ctx context.Context, request providers.
 		p.childTurns[id]++
 	}
 	p.mu.Unlock()
+	if !providerRequestHasTool(request, "task_audit_inventory") || !providerRequestHasTool(request, "task_audit_read") {
+		return nil, fmt.Errorf("audit execution %q did not receive its inventory and read tools", id)
+	}
+	wantsFindings := root || strings.Contains(requestText(request), "Assignment: review")
+	if providerRequestHasTool(request, "task_audit_findings") != wantsFindings {
+		return nil, fmt.Errorf("audit execution %q received findings tool outside the root or independent review", id)
+	}
 	if !root {
 		return auditChildTurn(ctx, request, turn)
 	}
@@ -456,6 +463,15 @@ func (p *auditCompletionProvider) Stream(ctx context.Context, request providers.
 	default:
 		return fakeEvents(ctx, request, ai.TextDelta{Text: "Auditoria verificada."})
 	}
+}
+
+func providerRequestHasTool(request providers.StreamRequest, name string) bool {
+	for _, tool := range request.Context.Tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func auditFixturePlan(refresh ...bool) string {

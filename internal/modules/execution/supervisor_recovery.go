@@ -17,6 +17,7 @@ import (
 
 const maxAutomaticChildRetries uint8 = 2
 
+// o batman está aqui
 func recoveryPersistenceError(operation string, err error) error {
 	if err == nil || errors.Is(err, ErrExecutionInfrastructure) {
 		return err

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -45,6 +46,14 @@ func (w *Work) ScheduleDelegationPlan(ctx context.Context, parent string) (Deleg
 	}
 	if plan.Decision != "delegate" {
 		return plan, nil
+	}
+	plan, err = w.refreshDelegationChildren(ctx, parent)
+	if err != nil {
+		return DelegationPlan{}, err
+	}
+	plan, err = w.reconcileAcceptedAlternativeGroups(ctx, parent, plan)
+	if err != nil {
+		return DelegationPlan{}, err
 	}
 	plan, err = w.refreshDelegationChildren(ctx, parent)
 	if err != nil {
@@ -486,8 +495,8 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 
 	evidenceBytes := 0
 	for _, dependencyID := range node.DependsOn {
-		dependency, found := delegationNodeByID(plan, dependencyID)
-		if !found || dependency.State != "accepted" {
+		dependency, accepted := acceptedDelegationDependency(plan, dependencyID)
+		if !accepted {
 			return "", fmt.Errorf("child brief dependency %q is not accepted", dependencyID)
 		}
 		selected := strings.TrimSpace(sanitizeBoardText(dependency.Evidence))
@@ -508,7 +517,16 @@ func delegationBrief(plan DelegationPlan, node DelegationNode) (string, error) {
 		return "", err
 	}
 	if node.DeliveryContractVersion == observedDeliveryVersion {
-		if err := appendDelegationBriefSection(&brief, "Observed evidence", "For a ready_for_review delivery, call task_criteria with action list and place the observed operation IDs from this attempt in evidence. Put prose and limitations in summary or findings. In an audit assignment, read the entire assigned partition using task_audit_inventory and task_audit_read. Prefix high-severity findings with [P0] or [P1]. A missing required observation means partial or blocked."); err != nil {
+		observedEvidence := "For a ready_for_review delivery, call task_criteria with action list and put each exact observed operation ID from this attempt in a separate evidence array item, with no prose, backticks, or other characters. Put descriptions and limitations in summary or findings. Use task_audit_inventory and task_audit_read only when an audit contract is active; for an audit assignment, read the entire assigned partition. Prefix high-severity findings with [P0] or [P1]. A missing required observation means partial or blocked."
+		if node.AlternativeGroup != "" {
+			observedEvidence = "For a ready_for_review delivery, put each exact successful read operation ID from this attempt in a separate evidence array item, with no prose, backticks, or other characters. Put descriptions and limitations in summary or findings. Do not call tools that record or change work state. A missing required observation means partial or blocked."
+		}
+		if err := appendDelegationBriefSection(&brief, "Observed evidence", observedEvidence); err != nil {
+			return "", err
+		}
+	}
+	if node.AlternativeGroup != "" {
+		if err := appendDelegationBriefSection(&brief, "Alternative search", fmt.Sprintf("This assignment belongs to alternative group %q. Search for evidence that satisfies the shared result and report exactly what you verified, including limitations. The parent will accept one verified candidate and cancel the remaining searches. Do not make changes or perform externally visible actions.", node.AlternativeGroup)); err != nil {
 			return "", err
 		}
 	}
@@ -574,8 +592,7 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 		if node.Owner == "parent" && (node.State == "" || node.State == "pending") {
 			ready := true
 			for _, id := range node.DependsOn {
-				dep, ok := delegationNodeByID(plan, id)
-				if !ok || dep.State != "accepted" {
+				if !delegationDependencyAccepted(plan, id) {
 					ready = false
 					break
 				}
@@ -651,6 +668,164 @@ func (w *Work) refreshDelegationChildren(ctx context.Context, parent string) (De
 	})
 }
 
+func (w *Work) reconcileAcceptedAlternativeGroups(ctx context.Context, parent string, plan DelegationPlan) (DelegationPlan, error) {
+	winners := make(map[string]DelegationNode)
+	for _, node := range plan.Nodes {
+		if node.AlternativeGroup == "" || node.State != "accepted" {
+			continue
+		}
+		if _, exists := winners[node.AlternativeGroup]; exists {
+			return DelegationPlan{}, fmt.Errorf("alternative group %q has more than one accepted assignment", node.AlternativeGroup)
+		}
+		winners[node.AlternativeGroup] = node
+	}
+	if len(winners) == 0 {
+		return plan, nil
+	}
+	losers := make(map[string]DelegationNode)
+	for _, loser := range plan.Nodes {
+		winner, found := winners[loser.AlternativeGroup]
+		if !found || loser.ID == winner.ID || loser.State == "abandoned" || loser.State == "superseded" && loser.SupersededBy == winner.ID {
+			continue
+		}
+		losers[loser.ID] = loser
+		if loser.ChildID != "" {
+			if err := w.cancelAndReconcileAlternativeChild(ctx, parent, loser.ChildID); err != nil {
+				return DelegationPlan{}, fmt.Errorf("reconcile alternative assignment %q after %q was accepted: %w", loser.ID, winner.ID, err)
+			}
+		}
+	}
+	if len(losers) == 0 {
+		return plan, nil
+	}
+	return w.updateDelegationPlan(ctx, parent, func(current *DelegationPlan) error {
+		for i := range current.Nodes {
+			loser := &current.Nodes[i]
+			winner, found := winners[loser.AlternativeGroup]
+			if !found || loser.ID == winner.ID || loser.State == "abandoned" {
+				continue
+			}
+			if loser.State == "superseded" && loser.SupersededBy == winner.ID {
+				continue
+			}
+			if winnerNow, ok := delegationNodeByID(*current, winner.ID); !ok || winnerNow.State != "accepted" || winnerNow.Attempt != winner.Attempt || winnerNow.ChildID != winner.ChildID {
+				return ErrDelegationPlanConflict
+			}
+			prior, existed := losers[loser.ID]
+			if !existed || loser.Attempt != prior.Attempt || loser.ChildID != prior.ChildID || loser.AlternativeGroup != prior.AlternativeGroup {
+				return ErrDelegationPlanConflict
+			}
+			loser.State = "superseded"
+			loser.SupersededBy = winner.ID
+			loser.Rejected = ""
+		}
+		return nil
+	})
+}
+
+func (w *Work) cancelAndReconcileAlternativeChild(ctx context.Context, parent, id string) error {
+	if w.Service == nil || w.Service.Store == nil {
+		return errors.New("alternative cancellation requires the execution store for effect reconciliation")
+	}
+	child, err := w.child(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && !w.childJobActive(id) {
+			ops, opsErr := w.Service.Store.Operations(ctx, id)
+			if opsErr != nil {
+				return fmt.Errorf("inspect missing alternative child operations: %w", opsErr)
+			}
+			for _, op := range ops {
+				if op.State == agent.OperationPending {
+					return agent.ErrOperationInDoubt
+				}
+			}
+			return nil
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("alternative child run is missing")
+		}
+		return err
+	}
+	if child.ParentID != parent {
+		return ErrDelegationPlanConflict
+	}
+	localActive := w.childJobActive(id)
+	if child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled && !localActive {
+		if !w.hasChildProcessLocker() {
+			return errors.New("safe alternative cancellation requires a process-lock-capable store for a child without a local worker")
+		}
+		release, acquired, lockErr := w.tryChildProcessLock(ctx, id)
+		if lockErr != nil {
+			return fmt.Errorf("acquire child process lock before alternative cancellation: %w", lockErr)
+		}
+		if !acquired {
+			return ErrChildrenPending
+		}
+		if release != nil {
+			defer release()
+		}
+		child, err = w.child(ctx, id)
+		if err != nil {
+			return fmt.Errorf("reload alternative child after acquiring process lock: %w", err)
+		}
+		if child.ParentID != parent {
+			return ErrDelegationPlanConflict
+		}
+	}
+	if child.Status != ChildQueued && child.Status != ChildRunning && child.Status != ChildInterrupted && child.Status != ChildWaitingApproval && child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
+		return fmt.Errorf("alternative child has unsupported state %q", child.Status)
+	}
+	if child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
+		if err := w.CancelChild(ctx, parent, id); err != nil {
+			current, loadErr := w.child(ctx, id)
+			if loadErr != nil || current.Status != ChildCompleted && current.Status != ChildFailed && current.Status != ChildCanceled {
+				return fmt.Errorf("cancel losing alternative child: %w", errors.Join(err, loadErr))
+			}
+		}
+	}
+	if localActive || child.Status != ChildCompleted && child.Status != ChildFailed && child.Status != ChildCanceled {
+		if err := w.Wait(ctx, id); err != nil && (!errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+			return fmt.Errorf("drain losing alternative child: %w", err)
+		}
+	}
+	child, err = w.child(ctx, id)
+	if err != nil {
+		return fmt.Errorf("reload losing alternative child after cancellation: %w", err)
+	}
+	if child.ParentID != parent || child.Status == ChildQueued || child.Status == ChildRunning || child.Status == ChildInterrupted {
+		return ErrChildrenPending
+	}
+	if err := settledChildError(child); err != nil {
+		return err
+	}
+	operations, err := w.Service.Store.Operations(ctx, id)
+	if err != nil {
+		return fmt.Errorf("inspect losing alternative effects: %w", err)
+	}
+	for _, operation := range operations {
+		if operation.State == agent.OperationPending {
+			return errors.Join(agent.ErrOperationInDoubt, fmt.Errorf("alternative child operation %s must be reconciled", operation.IdempotencyKey))
+		}
+	}
+	return nil
+}
+
+func (w *Work) childJobActive(id string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	job := w.jobs[id]
+	if job == nil {
+		return false
+	}
+	select {
+	case <-job.done:
+		delete(w.jobs, id)
+		return false
+	default:
+		return true
+	}
+}
+
 func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decision, evidence string, attempt uint64) (DelegationPlan, error) {
 	if decision != "accept" && decision != "reject" {
 		return DelegationPlan{}, errors.New("delegation review must accept or reject")
@@ -691,6 +866,9 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	if node.State == "abandoned" {
 		return DelegationPlan{}, errors.New("abandoned delegation assignment cannot be reviewed as accepted or rejected")
 	}
+	if node.State == "superseded" {
+		return DelegationPlan{}, errors.New("superseded delegation assignment cannot be reviewed because another alternative was accepted")
+	}
 	if node.State == "accepted" || node.State == "rejected" {
 		sameDecision := decision == "accept" && node.State == "accepted" && strings.TrimSpace(node.Evidence) == strings.TrimSpace(evidence) ||
 			decision == "reject" && node.State == "rejected" && strings.TrimSpace(node.Rejected) == strings.TrimSpace(evidence)
@@ -700,8 +878,7 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 		return DelegationPlan{}, errors.New("delegation node already has a final review with a different decision")
 	}
 	for _, dependency := range node.DependsOn {
-		prerequisite, found := delegationNodeByID(plan, dependency)
-		if !found || prerequisite.State != "accepted" {
+		if !delegationDependencyAccepted(plan, dependency) {
 			return DelegationPlan{}, errors.New("assignment dependencies have not been accepted")
 		}
 	}
@@ -726,6 +903,9 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 	}
 	if decision == "accept" && node.Owner == "child" && !deliveryReviewable(deliveryState) {
 		return DelegationPlan{}, fmt.Errorf("delivery type %q cannot be accepted; reject or replan the assignment", deliveryState)
+	}
+	if decision == "accept" && node.AlternativeGroup != "" && deliveryState != "ready_for_review" {
+		return DelegationPlan{}, errors.New("alternative search acceptance requires a complete delivery with verified evidence")
 	}
 	if decision == "accept" && plan.RequireCompleteDelivery && !node.Optional && deliveryState == "partial" {
 		return DelegationPlan{}, fmt.Errorf("required assignment %q has a partial delivery; reject it and resolve the remaining work before acceptance", node.ID)
@@ -792,6 +972,13 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 				return ErrDelegationPlanConflict
 			}
 			if decision == "accept" {
+				if current.Nodes[i].AlternativeGroup != "" {
+					for _, sibling := range current.Nodes {
+						if sibling.ID != nodeID && sibling.AlternativeGroup == current.Nodes[i].AlternativeGroup && sibling.State == "accepted" {
+							return fmt.Errorf("alternative group %q already has accepted assignment %q", current.Nodes[i].AlternativeGroup, sibling.ID)
+						}
+					}
+				}
 				preview := *current
 				preview.Nodes = append([]DelegationNode(nil), current.Nodes...)
 				preview.Nodes[i].State = "accepted"
@@ -828,13 +1015,12 @@ func (w *Work) ReviewDelegationNode(ctx context.Context, parent, nodeID, decisio
 func newlyReadyDelegationNodes(before, after DelegationPlan, acceptedID string) []DelegationNode {
 	var ready []DelegationNode
 	for _, candidate := range after.Nodes {
-		if candidate.Owner != "child" || candidate.State != "" && candidate.State != "pending" || !containsDelegationID(candidate.DependsOn, acceptedID) {
+		if candidate.Owner != "child" || candidate.State != "" && candidate.State != "pending" || !delegationDependencyMatchesAccepted(before, candidate.DependsOn, acceptedID) {
 			continue
 		}
 		wasReady := true
 		for _, dependencyID := range candidate.DependsOn {
-			prior, found := delegationNodeByID(before, dependencyID)
-			if !found || prior.State != "accepted" {
+			if !delegationDependencyAccepted(before, dependencyID) {
 				wasReady = false
 				break
 			}
@@ -844,8 +1030,7 @@ func newlyReadyDelegationNodes(before, after DelegationPlan, acceptedID string) 
 		}
 		isReady := true
 		for _, dependencyID := range candidate.DependsOn {
-			current, found := delegationNodeByID(after, dependencyID)
-			if !found || current.State != "accepted" {
+			if !delegationDependencyAccepted(after, dependencyID) {
 				isReady = false
 				break
 			}
@@ -857,9 +1042,17 @@ func newlyReadyDelegationNodes(before, after DelegationPlan, acceptedID string) 
 	return ready
 }
 
-func containsDelegationID(ids []string, target string) bool {
-	for _, id := range ids {
-		if id == target {
+func delegationDependencyMatchesAccepted(plan DelegationPlan, dependencyIDs []string, acceptedID string) bool {
+	accepted, found := delegationNodeByID(plan, acceptedID)
+	if !found {
+		return false
+	}
+	for _, dependencyID := range dependencyIDs {
+		if dependencyID == acceptedID {
+			return true
+		}
+		dependency, found := delegationNodeByID(plan, dependencyID)
+		if found && accepted.AlternativeGroup != "" && dependency.AlternativeGroup == accepted.AlternativeGroup {
 			return true
 		}
 	}
@@ -994,44 +1187,48 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	if err != nil {
 		return agent.CompletionAllow, childSupervisionError("schedule delegation plan before completion", err)
 	}
-	var waiting []string
-	for _, node := range plan.Nodes {
-		if node.ChildID != "" && (node.State == "queued" || node.State == "running") {
-			waiting = append(waiting, node.ChildID)
+	for {
+		waiting := delegationWaitTargets(plan)
+		if len(waiting) == 0 {
+			break
 		}
-	}
-	if len(waiting) > 0 {
 		w.yield(runID)
-		for _, childID := range waiting {
-			waitErr := w.waitChildWithEvents(ctx, runID, childID)
-			if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-				return agent.CompletionAllow, childSupervisionError("wait for delegated child before completion", waitErr)
-			}
-			if ctx.Err() != nil {
-				return agent.CompletionAllow, ctx.Err()
-			}
+		waitErr := w.waitAnyChildWithEvents(ctx, runID, waiting)
+		if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+			return agent.CompletionAllow, childSupervisionError("wait for delegated child before completion", waitErr)
+		}
+		if ctx.Err() != nil {
+			return agent.CompletionAllow, ctx.Err()
 		}
 		if err := w.acquire(ctx, runID); err != nil {
 			return agent.CompletionAllow, childSupervisionError("reacquire parent slot after child wait", err)
 		}
-		plan, err = w.refreshDelegationChildren(ctx, runID)
+		plan, err = w.ScheduleDelegationPlan(ctx, runID)
 		if err != nil {
-			return agent.CompletionAllow, childSupervisionError("refresh delegation results before completion", err)
+			return agent.CompletionAllow, childSupervisionError("reconcile delegation results before completion", err)
 		}
 	}
 	var needsReview, pending bool
 	var rejected, failed, blockedRequired, blockedOptional, parentWork, partialRequired []string
+	alternativeReviews := make(map[string]bool)
 	allAccepted := true
 	for _, node := range plan.Nodes {
 		switch node.State {
-		case "accepted", "abandoned":
+		case "accepted", "abandoned", "superseded":
 		case "review":
 			needsReview = true
 			allAccepted = false
+			if node.AlternativeGroup != "" {
+				alternativeReviews[node.AlternativeGroup] = true
+			}
 			if plan.RequireCompleteDelivery && !node.Optional && node.DeliveryState == "partial" {
 				partialRequired = append(partialRequired, node.ID)
 			}
 		case "queued", "running":
+			if node.AlternativeGroup != "" && alternativeGroupHasReview(plan, node.AlternativeGroup) {
+				allAccepted = false
+				continue
+			}
 			if node.Owner == "parent" {
 				parentWork = append(parentWork, fmt.Sprintf("%q (attempt %d)", node.ID, delegationAttempt(node.Attempt)))
 			} else {
@@ -1039,6 +1236,10 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			}
 			allAccepted = false
 		case "pending":
+			if node.AlternativeGroup != "" && alternativeGroupHasReview(plan, node.AlternativeGroup) {
+				allAccepted = false
+				continue
+			}
 			if hasAbandonedDependency(node, plan.Nodes) {
 				if node.Optional {
 					blockedOptional = append(blockedOptional, node.ID)
@@ -1050,11 +1251,23 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 			}
 			allAccepted = false
 		case "blocked_approval":
+			if node.AlternativeGroup != "" && alternativeGroupHasReview(plan, node.AlternativeGroup) {
+				allAccepted = false
+				continue
+			}
 			return agent.CompletionAllow, ErrChildrenPending
 		case "rejected":
+			if node.AlternativeGroup != "" && alternativeGroupHasReview(plan, node.AlternativeGroup) {
+				allAccepted = false
+				continue
+			}
 			rejected = append(rejected, node.ID)
 			allAccepted = false
 		case "blocked":
+			if node.AlternativeGroup != "" && alternativeGroupHasReview(plan, node.AlternativeGroup) {
+				allAccepted = false
+				continue
+			}
 			child, childErr := w.child(ctx, node.ChildID)
 			if childErr != nil {
 				return agent.CompletionAllow, childSupervisionError(fmt.Sprintf("inspect blocked delegation child %q", node.ID), childErr)
@@ -1087,6 +1300,14 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	}
 	if needsReview && !pending {
 		text = "The delegation plan has results or blockers awaiting parent review. Inspect the evidence, then accept or reject each node with subagent_review; replan only after resolving the blocker."
+	}
+	if len(alternativeReviews) > 0 {
+		groups := make([]string, 0, len(alternativeReviews))
+		for group := range alternativeReviews {
+			groups = append(groups, group)
+		}
+		sort.Strings(groups)
+		text += fmt.Sprintf(" For alternative groups %s, inspect a ready candidate and accept the first delivery whose evidence verifies the shared result. That acceptance satisfies the group and cancels the remaining searches after safe reconciliation. Reject an unverified candidate to continue the alternatives.", strings.Join(groups, ", "))
 	}
 	blockedHint := ""
 	var blockedGuidance []string
@@ -1191,6 +1412,35 @@ func (w *Work) beforeDelegationComplete(ctx context.Context, a *agent.Agent, run
 	return agent.CompletionContinue, nil
 }
 
+func delegationWaitTargets(plan DelegationPlan) []string {
+	readyGroups := make(map[string]bool)
+	for _, node := range plan.Nodes {
+		if node.AlternativeGroup != "" && (node.State == "review" || node.State == "accepted") {
+			readyGroups[node.AlternativeGroup] = true
+		}
+	}
+	var waiting []string
+	for _, node := range plan.Nodes {
+		if node.Owner != "child" || node.ChildID == "" || node.State != "queued" && node.State != "running" {
+			continue
+		}
+		if node.AlternativeGroup != "" && readyGroups[node.AlternativeGroup] {
+			continue
+		}
+		waiting = append(waiting, node.ChildID)
+	}
+	return waiting
+}
+
+func alternativeGroupHasReview(plan DelegationPlan, group string) bool {
+	for _, node := range plan.Nodes {
+		if node.AlternativeGroup == group && (node.State == "review" || node.State == "accepted") {
+			return true
+		}
+	}
+	return false
+}
+
 type delegationCompletionRecovery struct {
 	eligibleRejected  []string
 	repeatedRejected  []string
@@ -1224,9 +1474,10 @@ func completionRecoveryGuidance(snapshot SupervisionSnapshot) delegationCompleti
 			} else {
 				guidance.eligibleBlocked = append(guidance.eligibleBlocked, assignment.NodeID)
 			}
-			if assignment.Reason == "repeated_rejection" {
+			switch assignment.Reason {
+			case "repeated_rejection":
 				guidance.repeatedRejected = append(guidance.repeatedRejected, assignment.NodeID)
-			} else if assignment.Reason == "repeated_invalid_delivery" {
+			case "repeated_invalid_delivery":
 				guidance.repeatedInvalid = append(guidance.repeatedInvalid, assignment.NodeID)
 			}
 		case "takeover_or_replan":

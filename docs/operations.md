@@ -134,6 +134,17 @@ reads its identifying line and records the observed operation and exact
 source fragment in `task_criteria`. A keyword miss or failed read leaves the
 investigation incomplete and resumable.
 
+Explicitly broad searches also require full, current reads of every tracked and
+non-ignored untracked Git path in the workspace. This demonstrates file coverage,
+not that a particular search strategy found every semantic match. Ignored files
+are outside that inventory. Binary, symlinked and oversized paths can be
+classified twice as exclusions; the result records each path and reason and
+marks the coverage criterion partial, never fully verified. Other inaccessible
+or truncated files leave coverage open. Classifications are rechecked on resume;
+they do not constitute an atomic filesystem snapshot. Untracked
+directories in Git status are expanded to individual files before their reads
+are checked.
+
 For an audit contract, `task_audit_inventory` lists inventoried Git paths and
 `task_audit_read` returns a page of file content with the next byte offset.
 Evidence of coverage follows the content version. The audit gate rechecks
