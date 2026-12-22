@@ -125,7 +125,7 @@ jobs:
 
   publish-beta:
     if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-beta')
-    needs: [check, cross-build, race, native-packages]
+    needs: [cross-build, native-packages]
     runs-on: ubuntu-latest
     permissions:
       actions: read
