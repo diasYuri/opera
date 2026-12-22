@@ -31,6 +31,25 @@ func sessionConfig(t *testing.T) config.Resolved {
 	return cfg
 }
 
+func TestChatSessionRunsShellWithoutRuntime(t *testing.T) {
+	cfg := sessionConfig(t)
+	s := newChatSession(App{}, cfg, core.Options{}, nil)
+	command := "pwd"
+	if runtime.GOOS == "windows" {
+		command = "cd"
+	}
+	output, err := s.RunShell(context.Background(), command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.Clean(strings.TrimSpace(output)); !strings.EqualFold(got, filepath.Clean(cfg.Paths.Workspace)) {
+		t.Fatalf("shell ran in %q, want %q", got, cfg.Paths.Workspace)
+	}
+	if s.runtime != nil {
+		t.Fatal("running a shell command opened an execution runtime")
+	}
+}
+
 func TestChatLoginRegistryAndSelection(t *testing.T) {
 	cfg := sessionConfig(t)
 	cfg.Values["provider"] = config.Value{Value: "openai-compatible"}

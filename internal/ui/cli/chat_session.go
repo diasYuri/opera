@@ -45,6 +45,8 @@ type chatSession struct {
 	openBrowser         func(context.Context, string) error
 }
 
+var _ ui.ShellExecutor = (*chatSession)(nil)
+
 func newChatSession(a App, cfg config.Resolved, opts core.Options, r *core.Runtime) *chatSession {
 	if opts.ProviderCatalog == nil {
 		opts.ProviderCatalog = a.ProviderCatalog
@@ -238,6 +240,13 @@ func (s *chatSession) SessionInfo() (string, string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cfg.Paths.Workspace, s.cfg.String("provider"), s.cfg.String("model")
+}
+
+func (s *chatSession) RunShell(ctx context.Context, command string) (string, error) {
+	s.mu.Lock()
+	workspace := s.cfg.Paths.Workspace
+	s.mu.Unlock()
+	return platform.RunShell(ctx, workspace, command)
 }
 
 func (s *chatSession) TaskSnapshot(ctx context.Context, runID string) (ui.TaskSnapshot, error) {
@@ -1070,7 +1079,7 @@ func (s *chatSession) ForkSession(ctx context.Context, id string) (string, error
 		rt, release := s.acquireRuntimeLocked()
 		s.mu.Unlock()
 		defer release()
-		res, err := rt.Service.ForkSummaryWithResult(ctx, id)
+		res, err := rt.Service.ForkContextWithResult(ctx, id)
 		if err != nil {
 			return "", err
 		}
@@ -1082,7 +1091,7 @@ func (s *chatSession) ForkSession(ctx context.Context, id string) (string, error
 	s.mu.Unlock()
 
 	if opts.ProviderFactory == nil && (cfg.String("provider") == "" || cfg.String("model") == "") {
-		return "", errors.New("use /login to connect and choose a model with /model before creating a summarized session")
+		return "", errors.New("use /login to connect and choose a model with /model before creating a fork with hidden context")
 	}
 	opts.ResumeID = id
 	runtime, err := core.Open(ctx, cfg, opts)
@@ -1097,7 +1106,7 @@ func (s *chatSession) ForkSession(ctx context.Context, id string) (string, error
 			_ = runtime.Close(closeCtx)
 		}
 	}()
-	res, forkErr := runtime.Service.ForkSummaryWithResult(ctx, id)
+	res, forkErr := runtime.Service.ForkContextWithResult(ctx, id)
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	closeErr := runtime.Close(closeCtx)
 	cancel()

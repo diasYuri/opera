@@ -85,13 +85,12 @@ type customCLIProvider struct{ *agenttest.ScriptProvider }
 
 func (customCLIProvider) ID() string { return "custom-cli" }
 
-func TestHeadlessDeepWorkReportsIncompleteCriteria(t *testing.T) {
+func TestHeadlessRunLoadsDeepWorkWithoutCoverageCriteria(t *testing.T) {
 	f := newFixture(t)
 	providersCatalog, err := providercatalog.New(providercatalog.Entry{ID: "custom-cli", Factory: func(context.Context, config.Resolved, func(context.Context, string) (string, error)) (providers.Provider, error) {
 		return customCLIProvider{agenttest.NewScriptProvider(t,
-			agenttest.TextTurn("A plausible summary."),
-			agenttest.TextTurn("Still a plausible summary."),
-			agenttest.TextTurn("Nothing was changed."),
+			agenttest.ToolTurn("skill_load", `{"name":"deep-work"}`),
+			agenttest.TextTurn("Mapa dos componentes e fluxos."),
 		)}, nil
 	}})
 	if err != nil {
@@ -101,9 +100,9 @@ func TestHeadlessDeepWorkReportsIncompleteCriteria(t *testing.T) {
 	f.app.OpenStore = func(string, string) (credentials.Store, error) {
 		return &extensionSecrets{value: "fixture-credential"}, nil
 	}
-	code := f.app.Run([]string{"run", "Implemente a migração complexa.", "--provider=custom-cli", "--model=scripted"})
-	if output := f.out.String(); code != 1 || !strings.Contains(output, "Verified criteria: 0/2") || !strings.Contains(output, "Work incomplete · Resume: opera resume ") {
-		t.Fatalf("work completion was not reported: code %d, stdout %q, stderr %q", code, output, f.err.String())
+	code := f.app.Run([]string{"run", "Analise o codebase e me dê o desenho da arquitetura de código completa", "--provider=custom-cli", "--model=scripted"})
+	if output := f.out.String(); code != 0 || !strings.Contains(output, "Mapa dos componentes e fluxos.") || strings.Contains(output, "Verified criteria:") {
+		t.Fatalf("unexpected headless deep-work output: code %d, stdout %q, stderr %q", code, output, f.err.String())
 	}
 }
 

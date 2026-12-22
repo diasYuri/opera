@@ -403,7 +403,7 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 			if submitted := strings.TrimSpace(text); strings.HasPrefix(submitted, "!") {
 				command := strings.TrimSpace(strings.TrimPrefix(submitted, "!"))
 				if command == "" {
-					if !write("Usage: !<bash command>\nYou> ") {
+					if !write("Usage: !<shell command>\nYou> ") {
 						return 1
 					}
 					continue
@@ -507,7 +507,7 @@ func (a App) accessibleChat(ctx context.Context, activityDisplay string, r inter
 						continue
 					}
 					previous, retryPrevious = branch, true
-					if !write("Fork ready with a summary of the previous session.\nYou> ") {
+					if !write("Fork ready with compact hidden context from the previous session.\nYou> ") {
 						return 1
 					}
 					continue
